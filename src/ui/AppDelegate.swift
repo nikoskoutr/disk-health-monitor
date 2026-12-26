@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingRefreshDiskCache: Bool = false
     private var isMenuOpen: Bool = false
     private var pendingMenuRebuildAfterClose: Bool = false
+    private var dashboardSizeCancellable: AnyCancellable?
     private var lastStatusSymbolSeverity: HealthSeverity?
     private var statusSymbolCache: [HealthSeverity: NSImage] = [:]
 
@@ -108,9 +109,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Register IOPMrootDomain sleep listener whenever Pre-Sleep Shield or any .systemWillSleep rule is active
         PowerManagementService.shared.syncSleepListener(config: ConfigManager.shared.currentConfig)
 
-        // Auto-start Prometheus OpenMetrics Server if enabled
+        // Auto-start Prometheus OpenMetrics Server off main thread if enabled
         if ConfigManager.shared.currentConfig.metricsServerEnabled {
-            OpenMetricsServer.shared.start(port: ConfigManager.shared.currentConfig.metricsServerPort)
+            let port = ConfigManager.shared.currentConfig.metricsServerPort
+            DispatchQueue.global(qos: .utility).async {
+                OpenMetricsServer.shared.start(port: port)
+            }
+        }
+
+        // Resize open menu popover dynamically when selected drive or issue count changes
+        dashboardSizeCancellable = Publishers.CombineLatest(
+            DiskHealthMonitor.shared.$publishedSnapshot,
+            DiskHealthMonitor.shared.$selectedDashboardDriveKey
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _, _ in
+            guard let self = self, self.isMenuOpen, let menu = self.statusItem?.menu else { return }
+            self.resizeDashboardHostingView(in: menu)
         }
 
         // Dynamic timer polling
@@ -436,17 +451,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return self.selectDiskMenu
     }
 
+    private func resizeDashboardHostingView(in menu: NSMenu) {
+        guard let hostingView = menu.items.first?.view else { return }
+        hostingView.invalidateIntrinsicContentSize()
+        hostingView.layoutSubtreeIfNeeded()
+        let fitting = hostingView.fittingSize
+        let targetHeight = max(310, min(640, fitting.height))
+        if abs(hostingView.frame.height - targetHeight) > 2.0 {
+            hostingView.frame = NSRect(x: 0, y: 0, width: 385, height: targetHeight)
+        }
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
         pendingMenuRebuildAfterClose = false
+        let digestHour = ConfigManager.shared.currentConfig.dailyDigestHour
+        dailyDigestItem.title = String(format: "Daily Fleet Health Digest (%02d:00)", digestHour)
         dailyDigestItem.state = DiskHealthMonitor.shared.publishedDailySummaryEnabled ? .on : .off
         populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: false)
         refreshHealth(forceCanary: false, refreshDiskCache: true)
-        if let hostingView = menu.items.first?.view {
-            hostingView.invalidateIntrinsicContentSize()
-            let fitting = hostingView.fittingSize
-            hostingView.frame = NSRect(x: 0, y: 0, width: 385, height: max(310, fitting.height))
-        }
+        resizeDashboardHostingView(in: menu)
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -488,7 +512,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self, !DiskHealthMonitor.shared.isSystemSleeping else { return }
             let pathSuffix = volumePath.map { " [\($0)]" } ?? ""
             ConfigManager.shared.log("Processing settled volume mount change (\(note.name.rawValue)\(pathSuffix))")
-            self.refreshHealth(forceCanary: true)
+            self.refreshHealth(forceCanary: true, refreshDiskCache: true)
         }
         mountDebounceWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
@@ -745,6 +769,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         configRefreshWorkItem?.cancel()
         configCancellable?.cancel()
         configCancellable = nil
+        dashboardSizeCancellable?.cancel()
+        dashboardSizeCancellable = nil
+        DiskArbitrationMonitor.shared.stop()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         OpenMetricsServer.shared.stop()
         PowerManagementService.shared.stopPreSleepShield()

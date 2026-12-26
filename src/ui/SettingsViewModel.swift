@@ -9,6 +9,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import UserNotifications
 import Darwin
 
 // MARK: - Native macOS Settings Window Controller & ViewModel (Cmd+,)
@@ -60,6 +61,25 @@ final class SettingsViewModel: ObservableObject {
     // Prometheus / OpenMetrics Server (METRICS-01)
     @Published var metricsServerEnabled: Bool = ConfigManager.shared.currentConfig.metricsServerEnabled
     @Published var metricsServerPortString: String = String(ConfigManager.shared.currentConfig.metricsServerPort)
+    @Published var metricsServerBindAddress: String = ConfigManager.shared.currentConfig.metricsServerBindAddress
+    @Published var metricsServerAuthToken: String = ConfigManager.shared.resolvedMetricsServerAuthToken
+    @Published var showMetricsAuthToken: Bool = false
+    @Published var metricsServerRunning: Bool = OpenMetricsServer.shared.running
+    @Published var metricsServerError: String? = OpenMetricsServer.shared.lastStartError
+
+    // Multi-range History Charts (loaded off-main to keep SwiftUI body lock-free)
+    @Published var selectedHistoryRange: HistoryTimeRange = .twentyFourHours
+    @Published var historySeriesByDriveKey: [String: [TelemetryHistoryPoint]] = [:]
+    @Published var historyRatesByDriveKey: [String: HistoryRateMetrics] = [:]
+
+    // General / Diagnostics Controls (v3.6.0)
+    @Published var requiredSubpathsText: String = ConfigManager.shared.currentConfig.requiredSubpaths.joined(separator: ", ")
+    @Published var snapshotThinningTargetGB: UInt64 = 20
+    @Published var exportRedactedReports: Bool = false
+    @Published var throttleStatusMessage: String? = nil
+    @Published var throttleStatusIsError: Bool = false
+    @Published var notificationAuthStatus: String = "Checking..."
+    @Published var hasFullDiskAccess: Bool = false
 
     // APFS Local Snapshots (APFS-02)
     @Published var apfsSnapshots: [ApfsSnapshotInfo] = []
@@ -81,6 +101,7 @@ final class SettingsViewModel: ObservableObject {
     private var pendingSliderWorkItem: DispatchWorkItem?
     private var chatIdSaveWorkItem: DispatchWorkItem?
     private var alertScriptSaveWorkItem: DispatchWorkItem?
+    private var requiredSubpathsSaveWorkItem: DispatchWorkItem?
 
     init() {
         applyConfigFieldsOnMain()
@@ -94,7 +115,166 @@ final class SettingsViewModel: ObservableObject {
         self.alertScriptPathText = cfg.alertScriptPath
         self.metricsServerEnabled = cfg.metricsServerEnabled
         self.metricsServerPortString = String(cfg.metricsServerPort)
+        self.metricsServerBindAddress = cfg.metricsServerBindAddress
+        self.metricsServerAuthToken = ConfigManager.shared.resolvedMetricsServerAuthToken
+        self.metricsServerRunning = OpenMetricsServer.shared.running
+        self.metricsServerError = OpenMetricsServer.shared.lastStartError
+        self.requiredSubpathsText = cfg.requiredSubpaths.joined(separator: ", ")
         self.keychainState = SecretStore.shared.keychainState
+    }
+
+    /// Dispatches a configuration mutation off the main thread onto the serialized commit queue.
+    func commitConfigAsync(_ updater: @escaping (inout DiskHealthConfig) -> Void) {
+        configCommitQueue.async {
+            ConfigManager.shared.updateConfig(updater)
+        }
+    }
+
+    /// Updates a per-drive profile off the main thread.
+    func updateDriveProfileAsync(driveKey: String, _ mutator: @escaping (inout DriveProfile) -> Void) {
+        configCommitQueue.async {
+            ConfigManager.shared.updateDriveProfile(forDriveKey: driveKey, mutator)
+        }
+    }
+
+    /// Updates Pre-Sleep Shield configuration and syncs IOPMrootDomain listener off the main thread.
+    func setPreSleepShieldAsync(_ enabled: Bool) {
+        configCommitQueue.async {
+            ConfigManager.shared.setPreSleepShield(enabled: enabled)
+        }
+    }
+
+    /// Updates comma-separated required subpaths with debounced off-main persistence.
+    func updateRequiredSubpaths(_ rawText: String) {
+        self.requiredSubpathsText = rawText
+        let parsed = rawText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        debounceLock.lock()
+        requiredSubpathsSaveWorkItem?.cancel()
+        var workRef: DispatchWorkItem?
+        let work = DispatchWorkItem { [weak self] in
+            ConfigManager.shared.updateConfig { $0.requiredSubpaths = parsed }
+            guard let self else { return }
+            self.debounceLock.lock()
+            if self.requiredSubpathsSaveWorkItem === workRef {
+                self.requiredSubpathsSaveWorkItem = nil
+            }
+            self.debounceLock.unlock()
+        }
+        workRef = work
+        requiredSubpathsSaveWorkItem = work
+        debounceLock.unlock()
+        configCommitQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    /// Presents a native macOS confirmation alert before destructive actions (Force Unmount, Kill, Delete Rule, Reset Baselines).
+    static func confirmDestructiveAction(title: String, message: String, confirmButtonTitle: String) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        let confirmBtn = alert.addButton(withTitle: confirmButtonTitle)
+        confirmBtn.hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// Refreshes macOS Notifications authorization, Full Disk Access probe, and LaunchAgent status off-main.
+    func refreshSystemPermissions() {
+        checkLaunchAgent()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let fdaTestPath = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Library/Application Support/com.apple.TCC/TCC.db"
+            let fd = open(fdaTestPath, O_RDONLY | O_CLOEXEC)
+            let fdaOk = (fd >= 0)
+            if fd >= 0 { close(fd) }
+            DispatchQueue.main.async {
+                self?.hasFullDiskAccess = fdaOk
+            }
+        }
+        if MacOSNotifier.hasValidAppBundle {
+            UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+                let label: String
+                switch settings.authorizationStatus {
+                case .authorized: label = "Authorized"
+                case .provisional: label = "Provisional"
+                case .denied: label = "Denied (Enable in System Settings)"
+                case .notDetermined: label = "Not Requested Yet"
+                default: label = "Unknown"
+                }
+                DispatchQueue.main.async {
+                    self?.notificationAuthStatus = label
+                }
+            }
+        } else {
+            self.notificationAuthStatus = "Requires .app Bundle"
+        }
+    }
+
+    /// Loads time-series history and rate metrics off the main thread for the selected HistoryTimeRange.
+    func refreshHistoryCharts(for disks: [DiskHealthSnapshot], range: HistoryTimeRange? = nil) {
+        let targetRange = range ?? self.selectedHistoryRange
+        let nowTs = Date().timeIntervalSince1970
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var seriesMap: [String: [TelemetryHistoryPoint]] = [:]
+            var ratesMap: [String: HistoryRateMetrics] = [:]
+            for d in disks {
+                seriesMap[d.driveKey] = TelemetryHistoryStore.shared.series(forDriveKey: d.driveKey, range: targetRange, nowTs: nowTs)
+                ratesMap[d.driveKey] = TelemetryHistoryStore.shared.computeRateMetrics(for: d)
+            }
+            DispatchQueue.main.async {
+                self?.historySeriesByDriveKey = seriesMap
+                self?.historyRatesByDriveKey = ratesMap
+            }
+        }
+    }
+
+    /// Manually throttles a user-space process via Darwin PRIO_DARWIN_BG / renice off the main thread.
+    func throttleProcessAction(pid: Int32, name: String) {
+        throttleStatusMessage = "Throttling \(name) (PID \(pid))..."
+        throttleStatusIsError = false
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard DiskIsSafeUserSpaceProcess(pid) else {
+                DispatchQueue.main.async {
+                    self?.throttleStatusIsError = true
+                    self?.throttleStatusMessage = "Blocked: \(name) (PID \(pid)) is a protected system/root process."
+                }
+                return
+            }
+            var appliedMode: Int32 = 0
+            let rc = DiskThrottleProcess(pid, true, &appliedMode)
+            let ok = (rc == 0)
+            DispatchQueue.main.async {
+                self?.throttleStatusIsError = !ok
+                if ok {
+                    let modeText = (appliedMode == 2) ? "CPU renice (+15 fallback; unprivileged cross-PID I/O limit)" : "Darwin PRIO_DARWIN_BG background I/O"
+                    self?.throttleStatusMessage = "Applied \(modeText) throttling to \(name) (PID \(pid))."
+                } else {
+                    self?.throttleStatusMessage = "Could not throttle \(name) (PID \(pid)) — insufficient permissions or process exited."
+                }
+            }
+        }
+    }
+
+    /// Clears all transient UI banners, progress indicators, and modal editor state when the Settings window closes.
+    func resetTransientWindowState() {
+        availableDisks.removeAll()
+        surfaceScanProgress = nil
+        testResult = nil
+        webhookTestResult = nil
+        alertScriptTestResult = nil
+        diagnosticsStatusMsg = nil
+        keychainStatusMessage = nil
+        unmountStatusMessage = nil
+        snapshotThinningStatus = nil
+        simulationBannerText = nil
+        throttleStatusMessage = nil
+        isEditingAutomationRule = false
+        editingAutomationRuleId = nil
+        openFileBlockers = []
+        inspectingBlockerTarget = nil
+        apfsSnapshots = []
     }
 
     /// Synchronizes editable text fields after any queued async config commits finish on `configCommitQueue`.
@@ -179,6 +359,8 @@ final class SettingsViewModel: ObservableObject {
         tokenSaveWorkItem = nil
         webhookSaveWorkItem?.cancel()
         webhookSaveWorkItem = nil
+        requiredSubpathsSaveWorkItem?.cancel()
+        requiredSubpathsSaveWorkItem = nil
         debounceLock.unlock()
     }
 
@@ -479,11 +661,16 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func switchToLocalStorageOnlyAction() {
-        SecretStore.shared.switchToLocalRestrictedStorageOnly()
-        ConfigManager.shared.updateConfig { $0.useKeychainStorage = false }
-        self.keychainState = SecretStore.shared.keychainState
-        self.keychainStatusIsError = false
-        self.keychainStatusMessage = "Using local restricted storage (.env / .secrets.json 0600). macOS Keychain prompts disabled."
+        configCommitQueue.async {
+            SecretStore.shared.switchToLocalRestrictedStorageOnly()
+            ConfigManager.shared.updateConfig { $0.useKeychainStorage = false }
+            let updatedState = SecretStore.shared.keychainState
+            DispatchQueue.main.async {
+                self.keychainState = updatedState
+                self.keychainStatusIsError = false
+                self.keychainStatusMessage = "Using local restricted storage (.env / .secrets.json 0600). macOS Keychain prompts disabled."
+            }
+        }
     }
 
     func runSurfaceScanAction() {
@@ -663,8 +850,9 @@ final class SettingsViewModel: ObservableObject {
         panel.allowedContentTypes = [.json]
         if panel.runModal() == .OK, let url = panel.url {
             let cachedSnap = DiskHealthMonitor.shared.publishedSnapshot
+            let redact = self.exportRedactedReports
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let savedPath = DiagnosticExporter.shared.saveDiagnosticReportToFile(at: url.path, snapshot: cachedSnap)
+                let savedPath = DiagnosticExporter.shared.saveDiagnosticReportToFile(at: url.path, snapshot: cachedSnap, redact: redact)
                 DispatchQueue.main.async {
                     if let savedPath = savedPath {
                         self?.diagnosticsStatusMsg = "Saved diagnostic report to \((savedPath as NSString).lastPathComponent)"
@@ -683,8 +871,9 @@ final class SettingsViewModel: ObservableObject {
         panel.allowedContentTypes = [.html]
         if panel.runModal() == .OK, let url = panel.url {
             let cachedSnap = DiskHealthMonitor.shared.publishedSnapshot
+            let redact = self.exportRedactedReports
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let savedPath = DiagnosticExporter.shared.saveDiagnosticReportHTMLToFile(at: url.path, snapshot: cachedSnap)
+                let savedPath = DiagnosticExporter.shared.saveDiagnosticReportHTMLToFile(at: url.path, snapshot: cachedSnap, redact: redact)
                 DispatchQueue.main.async {
                     if let savedPath = savedPath {
                         self?.diagnosticsStatusMsg = "Saved HTML report to \((savedPath as NSString).lastPathComponent)"
@@ -709,16 +898,42 @@ final class SettingsViewModel: ObservableObject {
         ]
     }
 
-    func updateMetricsServer(enabled: Bool, portString: String) {
+    func updateMetricsServer(
+        enabled: Bool,
+        portString: String,
+        bindAddress: String? = nil,
+        authToken: String? = nil
+    ) {
         let portVal = Int(portString.trimmingCharacters(in: .whitespacesAndNewlines)) ?? OpenMetricsServer.defaultPort
         let safePort = max(1024, min(portVal, 65535))
-        ConfigManager.shared.setMetricsServer(enabled: enabled, port: safePort)
+        let resolvedBind = (bindAddress ?? self.metricsServerBindAddress).trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveBind = resolvedBind.isEmpty ? "loopback" : resolvedBind
+        let resolvedToken = (authToken ?? self.metricsServerAuthToken).trimmingCharacters(in: .whitespacesAndNewlines)
+
         metricsServerEnabled = enabled
         metricsServerPortString = String(safePort)
-        if enabled {
-            OpenMetricsServer.shared.start(port: safePort)
-        } else {
-            OpenMetricsServer.shared.stop()
+        metricsServerBindAddress = effectiveBind
+        metricsServerError = nil
+
+        configCommitQueue.async { [weak self] in
+            _ = ConfigManager.shared.setMetricsServerAuthToken(resolvedToken)
+            ConfigManager.shared.updateConfig { cfg in
+                cfg.metricsServerEnabled = enabled
+                cfg.metricsServerPort = safePort
+                cfg.metricsServerBindAddress = effectiveBind
+            }
+            var startedOk = false
+            if enabled {
+                startedOk = OpenMetricsServer.shared.start(port: safePort, bindAddress: effectiveBind, authTokenOverride: resolvedToken)
+            } else {
+                OpenMetricsServer.shared.stop()
+            }
+            let bindErr = enabled ? OpenMetricsServer.shared.lastStartError : nil
+            let isRun = OpenMetricsServer.shared.running
+            DispatchQueue.main.async {
+                self?.metricsServerRunning = isRun
+                self?.metricsServerError = (enabled && !startedOk) ? (bindErr ?? "Failed to start OpenMetrics server on \(effectiveBind):\(safePort).") : bindErr
+            }
         }
     }
 
@@ -751,8 +966,14 @@ final class SettingsViewModel: ObservableObject {
             DispatchQueue.main.async {
                 guard self.snapshotRequestGen == gen else { return }
                 self.apfsSnapshots = updated
-                self.snapshotThinningStatus = res.isSuccess ? "Thinned successfully on '\(target)'" : "Thinning completed on '\(target)'"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+                let detail = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if res.isSuccess {
+                    self.snapshotThinningStatus = "Thinned up to \(targetGB) GB on '\(target)' successfully."
+                } else {
+                    let errSummary = detail.isEmpty ? "exit code \(res.exitCode)" : String(detail.prefix(160))
+                    self.snapshotThinningStatus = "Snapshot thinning failed on '\(target)': \(errSummary)"
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
                     if self.snapshotRequestGen == gen {
                         self.snapshotThinningStatus = nil
                     }
@@ -878,8 +1099,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         Self.sharedVM.flushPendingTextFieldCommitsAsync()
-        Self.sharedVM.availableDisks.removeAll()
-        Self.sharedVM.surfaceScanProgress = nil
+        Self.sharedVM.resetTransientWindowState()
         self.window?.contentViewController = nil
         self.window = nil
     }

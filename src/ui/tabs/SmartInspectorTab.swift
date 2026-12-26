@@ -12,6 +12,7 @@ import AppKit
 /// Inspection tab rendering detailed raw NVMe SMART metrics and IOBlockStorageDriver statistics.
 struct SmartInspectorTab: View {
     @ObservedObject var monitor: DiskHealthMonitor
+    @ObservedObject var configMgr: ConfigManager = ConfigManager.shared
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -55,12 +56,24 @@ struct SmartInspectorTab: View {
                         }
                     }
 
-                    SettingsCard(title: "Raw NVMe / S.M.A.R.T. Attributes", icon: "list.bullet.rectangle.portrait.fill", iconColor: .teal) {
-                        SmartAttributesTableView(
-                            disk: snap,
-                            warningTempC: ConfigManager.shared.currentConfig.tempWarningCelsius,
-                            compact: false
-                        )
+                    SettingsCard(title: "Raw NVMe / ATA S.M.A.R.T. Attributes", icon: "list.bullet.rectangle.portrait.fill", iconColor: .teal) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            SmartAttributesTableView(
+                                disk: snap,
+                                warningTempC: configMgr.config.tempWarningCelsius,
+                                compact: false
+                            )
+                            if snap.smartSourceType == 2 {
+                                Divider()
+                                SmartAttributeRow(id: "ATA-05", name: "Reallocated Sector Count", raw: "\(snap.ataReallocatedSectors) sectors", status: snap.ataReallocatedSectors == 0 ? "OK" : "ALERT", isGood: snap.ataReallocatedSectors == 0)
+                                SmartAttributeRow(id: "ATA-C5", name: "Current Pending Sector Count", raw: "\(snap.ataPendingSectors) sectors", status: snap.ataPendingSectors == 0 ? "OK" : "CRITICAL", isGood: snap.ataPendingSectors == 0)
+                                SmartAttributeRow(id: "ATA-C6", name: "Offline Uncorrectable Sectors", raw: "\(snap.ataUncorrectableSectors) sectors", status: snap.ataUncorrectableSectors == 0 ? "OK" : "CRITICAL", isGood: snap.ataUncorrectableSectors == 0)
+                            }
+                            if snap.isRotational {
+                                Divider()
+                                SmartAttributeRow(id: "MEDIA", name: "Rotational HDD Spindle Speed", raw: snap.rotationRateRpm > 0 ? "\(snap.rotationRateRpm) RPM" : "Rotational HDD", status: "HDD", isGood: true)
+                            }
+                        }
                     }
 
                     SettingsCard(title: "IOBlockStorageDriver Kernel Telemetry", icon: "waveform.path.ecg", iconColor: .orange) {

@@ -185,20 +185,24 @@ struct DashboardMenuView: View {
                         tint: .purple
                     )
                     let canarySub: String = {
-                        if snap.canaryOk {
+                        switch snap.canaryStatus {
+                        case .ok:
                             return String(format: "Canary: %.1f ms • OK", snap.canaryLatencyMs)
-                        } else if snap.canaryError == "Canary disabled" || snap.canaryError == "Volume not mounted" {
-                            return snap.canaryError == "Canary disabled" ? "Canary: Disabled" : "Canary: Unmounted"
-                        } else {
+                        case .fallbackReadDir:
+                            return String(format: "Canary: %.1f ms • RO Dir", snap.canaryLatencyMs)
+                        case .disabled, .skippedReadOnly, .skippedSleep, .skippedRotational:
+                            return "Canary: \(snap.canaryStatus.displayLabel)"
+                        case .failed:
                             return "Canary: FAILED"
                         }
                     }()
                     let canaryTint: Color = {
-                        if snap.canaryOk {
+                        switch snap.canaryStatus {
+                        case .ok, .fallbackReadDir:
                             return (snap.errorsRead + snap.errorsWritten + snap.mediaErrors == 0) ? .green : .orange
-                        } else if snap.canaryError == "Canary disabled" || snap.canaryError == "Volume not mounted" {
+                        case .disabled, .skippedReadOnly, .skippedSleep, .skippedRotational:
                             return .secondary
-                        } else {
+                        case .failed:
                             return .red
                         }
                     }()
@@ -232,9 +236,11 @@ struct DashboardMenuView: View {
                     .cornerRadius(6)
                 }
 
-                // Active Issues List
-                if !snap.issues.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
+                // Active Issues List (severity-tinted: amber for WARNING, red for CRITICAL)
+                let fleetIssues = multi?.fleetIssues ?? []
+                if !snap.issues.isEmpty || !fleetIssues.isEmpty {
+                    let hasCritical = snap.issues.contains(where: { $0.severity == .critical }) || fleetIssues.contains(where: { $0.severity == .critical })
+                    VStack(alignment: .leading, spacing: 5) {
                         ForEach(snap.issues) { issue in
                             HStack(alignment: .top, spacing: 6) {
                                 Text(issue.severity.emoji)
@@ -247,12 +253,51 @@ struct DashboardMenuView: View {
                                         .foregroundColor(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
+                                Spacer(minLength: 4)
+                                HStack(spacing: 4) {
+                                    if (issue.code == "MEDIA_ERRORS" || issue.code == "SURFACE_READ_ERRORS") && issue.severity == .critical {
+                                        Button("Ack") {
+                                            let count: UInt64 = (issue.code == "MEDIA_ERRORS") ? snap.mediaErrors : UInt64(snap.damagedExtents.count)
+                                            DispatchQueue.global(qos: .userInitiated).async {
+                                                monitor.acknowledgeFault(driveKey: snap.driveKey, issueCode: issue.code, count: count)
+                                                _ = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false)
+                                            }
+                                        }
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .help("Acknowledge permanent fault at current count (downgrades to WARNING until count increases)")
+                                    }
+                                    Button("Snooze 4h") {
+                                        DispatchQueue.global(qos: .userInitiated).async {
+                                            monitor.snoozeAlert(driveKey: snap.driveKey, issueCode: issue.code, durationSeconds: 4 * 3600)
+                                        }
+                                    }
+                                    .font(.system(size: 9.5))
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .help("Suppress alerts for this issue for 4 hours")
+                                }
+                            }
+                        }
+                        ForEach(fleetIssues) { fIssue in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text(fIssue.severity.emoji)
+                                    .font(.system(size: 11))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("[Fleet] \(fIssue.title)")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(fIssue.detail)
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
                     }
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.12))
+                    .background((hasCritical ? Color.red : Color.orange).opacity(0.13))
                     .cornerRadius(7)
                 }
 

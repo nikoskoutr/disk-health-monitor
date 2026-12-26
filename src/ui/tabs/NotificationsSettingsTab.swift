@@ -25,7 +25,7 @@ struct NotificationsSettingsTab: View {
                     ) {
                         Toggle("", isOn: Binding(
                             get: { configMgr.config.enableNativeNotifications },
-                            set: { val in configMgr.updateConfig { $0.enableNativeNotifications = val } }
+                            set: { val in viewModel.commitConfigAsync { $0.enableNativeNotifications = val } }
                         ))
                         .labelsHidden()
                         .toggleStyle(.switch)
@@ -39,7 +39,42 @@ struct NotificationsSettingsTab: View {
                     ) {
                         Toggle("", isOn: Binding(
                             get: { configMgr.config.enableCriticalSoundAlert },
-                            set: { val in configMgr.updateConfig { $0.enableCriticalSoundAlert = val } }
+                            set: { val in viewModel.commitConfigAsync { $0.enableCriticalSoundAlert = val } }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                    }
+
+                    Divider()
+
+                    SettingsRow(
+                        title: "Alert Repeat Cooldown",
+                        subtitle: "Minimum interval before re-sending the same persistent issue alert."
+                    ) {
+                        Picker("", selection: Binding(
+                            get: { configMgr.config.alertCooldownSeconds },
+                            set: { val in viewModel.commitConfigAsync { $0.alertCooldownSeconds = val } }
+                        )) {
+                            Text("15 Minutes").tag(TimeInterval(900))
+                            Text("30 Minutes").tag(TimeInterval(1800))
+                            Text("1 Hour (Default)").tag(TimeInterval(3600))
+                            Text("4 Hours").tag(TimeInterval(14400))
+                            Text("12 Hours").tag(TimeInterval(43200))
+                            Text("24 Hours").tag(TimeInterval(86400))
+                        }
+                        .labelsHidden()
+                        .frame(width: 180)
+                    }
+
+                    Divider()
+
+                    SettingsRow(
+                        title: "Redact Serial Numbers in External Alerts",
+                        subtitle: "Mask hardware serial numbers in Telegram, Webhook, and OpenMetrics /status.json payloads."
+                    ) {
+                        Toggle("", isOn: Binding(
+                            get: { configMgr.config.redactSerialsInExternalAlerts },
+                            set: { val in viewModel.commitConfigAsync { $0.redactSerialsInExternalAlerts = val } }
                         ))
                         .labelsHidden()
                         .toggleStyle(.switch)
@@ -48,8 +83,8 @@ struct NotificationsSettingsTab: View {
 
                 SettingsCard(title: "Prometheus & OpenMetrics Server", icon: "server.rack", iconColor: .orange) {
                     SettingsRow(
-                        title: "Enable Loopback HTTP Metrics Server",
-                        subtitle: "Expose live disk telemetry for Prometheus, Grafana, and homelab monitoring tools."
+                        title: "Enable OpenMetrics HTTP Server",
+                        subtitle: "Expose live disk telemetry for Prometheus, Grafana, and homelab monitoring tools (dual-stack loopback by default)."
                     ) {
                         Toggle("", isOn: Binding(
                             get: { viewModel.metricsServerEnabled },
@@ -66,34 +101,83 @@ struct NotificationsSettingsTab: View {
 
                         HStack(alignment: .center, spacing: 14) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("HTTP Server Port")
+                                Text("Bind Address & Port")
                                     .font(.system(size: 13, weight: .medium))
-                                Text("Port number (1024–65535)")
-                                    .font(.system(size: 11))
+                                Text("Use 'loopback' for 127.0.0.1/::1; non-loopback requires Bearer token")
+                                    .font(.system(size: 10.5))
                                     .foregroundColor(.secondary)
                             }
-                            .frame(width: 175, alignment: .leading)
+                            .frame(width: 205, alignment: .leading)
 
                             HStack(spacing: 8) {
+                                TextField("loopback", text: $viewModel.metricsServerBindAddress)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 110)
+                                    .font(.system(size: 12, design: .monospaced))
+
                                 TextField("9102", text: $viewModel.metricsServerPortString)
                                     .textFieldStyle(.roundedBorder)
-                                    .frame(width: 80)
+                                    .frame(width: 72)
                                     .font(.system(size: 12, design: .monospaced))
                                     .onSubmit {
                                         viewModel.updateMetricsServer(enabled: viewModel.metricsServerEnabled, portString: viewModel.metricsServerPortString)
                                     }
 
-                                Button("Apply Port") {
+                                Button("Apply") {
                                     viewModel.updateMetricsServer(enabled: viewModel.metricsServerEnabled, portString: viewModel.metricsServerPortString)
                                 }
                                 .font(.system(size: 12))
 
                                 Spacer()
 
-                                Text("http://127.0.0.1:\(viewModel.metricsServerPortString)/metrics")
-                                    .font(.system(size: 11, design: .monospaced))
+                                Circle()
+                                    .fill(viewModel.metricsServerRunning ? Color.green : Color.red)
+                                    .frame(width: 8, height: 8)
+                                Text(viewModel.metricsServerRunning ? "Listening" : "Stopped")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(viewModel.metricsServerRunning ? .green : .red)
+                            }
+                        }
+
+                        HStack(alignment: .center, spacing: 14) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Bearer Auth Token (Optional)")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Text("Required if binding non-loopback; /healthz stays unauthenticated")
+                                    .font(.system(size: 10.5))
                                     .foregroundColor(.secondary)
                             }
+                            .frame(width: 205, alignment: .leading)
+
+                            HStack(spacing: 6) {
+                                if viewModel.showMetricsAuthToken {
+                                    TextField("Optional Bearer token", text: $viewModel.metricsServerAuthToken)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12, design: .monospaced))
+                                } else {
+                                    SecureField("Optional Bearer token", text: $viewModel.metricsServerAuthToken)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12, design: .monospaced))
+                                }
+                                Button(action: { viewModel.showMetricsAuthToken.toggle() }) {
+                                    Image(systemName: viewModel.showMetricsAuthToken ? "eye.slash.fill" : "eye.fill")
+                                        .foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+
+                        if let err = viewModel.metricsServerError, !err.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(.red)
+                                Text(err)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.red)
+                                Spacer()
+                            }
+                            .padding(8)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.red.opacity(0.12)))
                         }
                     }
                 }
@@ -217,15 +301,28 @@ struct NotificationsSettingsTab: View {
                     Divider()
 
                     SettingsRow(
-                        title: "Daily Morning Health Digest (09:00)",
-                        subtitle: "Automatically send a silent daily status summary every morning at 09:00 local time."
+                        title: "Consolidated Daily Fleet Digest",
+                        subtitle: "Send one daily fleet summary across Telegram, Webhook, and Alert Script at the chosen local hour."
                     ) {
-                        Toggle("", isOn: Binding(
-                            get: { monitor.publishedDailySummaryEnabled },
-                            set: { val in monitor.setDailySummaryEnabledAsync(val) }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
+                        HStack(spacing: 8) {
+                            Picker("", selection: Binding(
+                                get: { configMgr.config.dailyDigestHour },
+                                set: { val in viewModel.commitConfigAsync { $0.dailyDigestHour = val } }
+                            )) {
+                                ForEach(0..<24, id: \.self) { hr in
+                                    Text(String(format: "%02d:00", hr)).tag(hr)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 85)
+
+                            Toggle("", isOn: Binding(
+                                get: { monitor.publishedDailySummaryEnabled },
+                                set: { val in monitor.setDailySummaryEnabledAsync(val) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                        }
                     }
 
                     Divider()

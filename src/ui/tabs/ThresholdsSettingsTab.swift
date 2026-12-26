@@ -125,7 +125,7 @@ struct ThresholdsSettingsTab: View {
                                 Stepper("", value: Binding(
                                     get: { Int(configMgr.config.minFreeSpaceWarningGB) },
                                     set: { val in
-                                        configMgr.updateConfig {
+                                        viewModel.commitConfigAsync {
                                             $0.minFreeSpaceWarningGB = Double(val)
                                             if Double(val) <= $0.minFreeSpaceCriticalGB {
                                                 $0.minFreeSpaceCriticalGB = max(1.0, Double(val) - 5.0)
@@ -156,7 +156,7 @@ struct ThresholdsSettingsTab: View {
                                 Stepper("", value: Binding(
                                     get: { Int(configMgr.config.minFreeSpaceCriticalGB) },
                                     set: { val in
-                                        configMgr.updateConfig {
+                                        viewModel.commitConfigAsync {
                                             $0.minFreeSpaceCriticalGB = Double(val)
                                             if Double(val) >= $0.minFreeSpaceWarningGB {
                                                 $0.minFreeSpaceWarningGB = min(250.0, Double(val) + 5.0)
@@ -177,7 +177,7 @@ struct ThresholdsSettingsTab: View {
                     ) {
                         Picker("", selection: Binding(
                             get: { configMgr.config.minExpectedUsbSpeedBps },
-                            set: { val in configMgr.updateConfig { $0.minExpectedUsbSpeedBps = val } }
+                            set: { val in viewModel.commitConfigAsync { $0.minExpectedUsbSpeedBps = val } }
                         )) {
                             Text("Disabled (No Speed Check)").tag(UInt64(0))
                             Text("480 Mbps (USB 2.0)").tag(UInt64(480_000_000))
@@ -197,7 +197,7 @@ struct ThresholdsSettingsTab: View {
                         subtitle: "Restore 58°C/68°C thermal limits, 85%/93% capacity limits, and 5 Gbps bus speed"
                     ) {
                         Button("Reset to Defaults") {
-                            configMgr.updateConfig {
+                            viewModel.commitConfigAsync {
                                 $0.tempWarningCelsius = 58
                                 $0.tempCriticalCelsius = 68
                                 $0.diskUsedWarningPercent = 85.0

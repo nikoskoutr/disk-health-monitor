@@ -18,6 +18,11 @@ struct DiagnosticsAndExportTab: View {
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 16) {
+                if let multi = monitor.publishedMultiSnapshot, multi.disks.count > 1 {
+                    DriveSelectorPicker(label: "Target Drive for Diagnostics:", disks: multi.disks, monitor: monitor)
+                        .padding(.horizontal, 4)
+                }
+
                 SettingsCard(title: "Active Storage & Log Locations", icon: "folder.fill", iconColor: .blue) {
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -94,6 +99,10 @@ struct DiagnosticsAndExportTab: View {
                         subtitle: "Generate a JSON diagnostic bundle or standalone HTML RMA report."
                     ) {
                         HStack(spacing: 8) {
+                            Toggle("Redact PII", isOn: $viewModel.exportRedactedReports)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 11))
+                                .help("Mask serial numbers, hostname, and user paths in exported reports")
                             Button(action: {
                                 viewModel.exportDiagnosticReportAction()
                             }) {
@@ -191,7 +200,10 @@ struct DiagnosticsAndExportTab: View {
                                     }
                                 }
 
-                                ProgressView(value: viewModel.isRunningSurfaceScan ? min(1.0, max(0.0, prog.fractionCompleted)) : 1.0, total: 1.0)
+                                let progressVal = viewModel.isRunningSurfaceScan
+                                    ? min(1.0, max(0.0, prog.fractionCompleted))
+                                    : (viewModel.lastSurfaceScanOk ? 1.0 : min(1.0, max(0.0, prog.fractionCompleted)))
+                                ProgressView(value: progressVal, total: 1.0)
                                     .progressViewStyle(LinearProgressViewStyle())
 
                                 if viewModel.isRunningSurfaceScan && !prog.currentFile.isEmpty {
@@ -293,7 +305,13 @@ struct DiagnosticsAndExportTab: View {
                                     .disabled(viewModel.isUnmountingVolume)
 
                                     Button(action: {
-                                        viewModel.unmountVolumeAction(mountPath: activeTarget, force: true)
+                                        if SettingsViewModel.confirmDestructiveAction(
+                                            title: "Force Unmount '\(activeTarget)'?",
+                                            message: "Force unmounting terminates open file handles and may cause unsaved data loss on this volume.",
+                                            confirmButtonTitle: "Force Unmount"
+                                        ) {
+                                            viewModel.unmountVolumeAction(mountPath: activeTarget, force: true)
+                                        }
                                     }) {
                                         HStack(spacing: 4) {
                                             Image(systemName: "exclamationmark.triangle.fill")
@@ -318,8 +336,12 @@ struct DiagnosticsAndExportTab: View {
                             .background(RoundedRectangle(cornerRadius: 6).fill((viewModel.unmountStatusIsError ? Color.red : Color.green).opacity(0.12)))
                         }
 
-                        if viewModel.openFileBlockers.isEmpty {
-                            Text(viewModel.isLoadingBlockers ? "Inspecting processes..." : "No open file blockers detected on '\(activeTarget)'. Volume is ready for safe eject.")
+                        if activeTarget.isEmpty {
+                            Text("Select a mounted volume to inspect open file descriptors.")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        } else if viewModel.openFileBlockers.isEmpty {
+                            Text(viewModel.isLoadingBlockers ? "Inspecting processes..." : "No open file blockers detected on '\(activeTarget)'.\(isExternalMounted ? " Volume is ready for safe eject." : "")")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                         } else {
@@ -344,6 +366,11 @@ struct DiagnosticsAndExportTab: View {
                     ) {
                         Button(action: {
                             guard !viewModel.isResettingBaselines else { return }
+                            guard SettingsViewModel.confirmDestructiveAction(
+                                title: "Reset Persistent Baselines?",
+                                message: "This clears peak temperatures, error counter baselines, acknowledged faults, and alert cooldowns for all active drives.",
+                                confirmButtonTitle: "Reset Baselines"
+                            ) else { return }
                             viewModel.isResettingBaselines = true
                             viewModel.diagnosticsStatusMsg = "Resetting baselines..."
                             DispatchQueue.global(qos: .userInitiated).async {
@@ -401,7 +428,13 @@ struct DiagnosticsAndExportTab: View {
             Spacer()
             if blocker.isTerminatable {
                 Button(action: {
-                    viewModel.terminateBlockerAction(blocker, mountPath: activeTarget)
+                    if SettingsViewModel.confirmDestructiveAction(
+                        title: "Terminate '\(blocker.processName)' (PID \(blocker.pid))?",
+                        message: "This sends SIGTERM/SIGKILL to close open file handles on '\(activeTarget)'. Unsaved work in that process may be lost.",
+                        confirmButtonTitle: "Terminate Process"
+                    ) {
+                        viewModel.terminateBlockerAction(blocker, mountPath: activeTarget)
+                    }
                 }) {
                     Text("Kill")
                         .font(.system(size: 10, weight: .medium))

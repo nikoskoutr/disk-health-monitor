@@ -5717,6 +5717,57 @@ struct CoreLogicTestRunner {
             print("  [OK] M4-2 OpenMetrics Hardening (77a-77d) verified")
         }
 
+        // ====================================================================
+        // Test 78: M4-1 SettingsViewModel Reliability (Off-Main Commits, Bind Errors, Transient Reset)
+        // ====================================================================
+        do {
+            print("Swift Unit Test 78: M4-1 SettingsViewModel Reliability & Transient Reset...")
+            let vm78 = SettingsViewModel()
+
+            // 78a. OpenMetrics bind error state propagation off main thread (fail-closed LAN bind)
+            vm78.updateMetricsServer(enabled: true, portString: "19193", bindAddress: "0.0.0.0", authToken: "")
+            let errDeadline = Date().addingTimeInterval(2.5)
+            while vm78.metricsServerError == nil && Date() < errDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            assertTrue(vm78.metricsServerError != nil && vm78.metricsServerError!.contains("non-loopback"), "SettingsViewModel must surface non-loopback OpenMetrics bind error")
+            assertTrue(!vm78.metricsServerRunning, "metricsServerRunning must be false after failed bind")
+            vm78.updateMetricsServer(enabled: false, portString: "9102", bindAddress: "loopback", authToken: "")
+
+            // 78b. Target selection helper reflects unified config
+            ConfigManager.shared.updateTarget(volumePath: "/Volumes/TestM41", deviceQuery: nil)
+            assertTrue(vm78.isTargetSelected("/Volumes/TestM41"), "isTargetSelected must match active targetVolumePath")
+            assertTrue(!vm78.isTargetSelected("/Volumes/OtherDrive"), "isTargetSelected must return false for unselected target")
+
+            // 78c. resetTransientWindowState clears all transient banners and modal flags
+            vm78.testResult = "stale"
+            vm78.webhookTestResult = "stale"
+            vm78.alertScriptTestResult = "stale"
+            vm78.diagnosticsStatusMsg = "stale"
+            vm78.unmountStatusMessage = "stale"
+            vm78.snapshotThinningStatus = "stale"
+            vm78.simulationBannerText = "stale"
+            vm78.throttleStatusMessage = "stale"
+            vm78.isEditingAutomationRule = true
+            vm78.editingAutomationRuleId = "rule-1"
+            vm78.resetTransientWindowState()
+            assertTrue(
+                vm78.testResult == nil &&
+                vm78.webhookTestResult == nil &&
+                vm78.alertScriptTestResult == nil &&
+                vm78.diagnosticsStatusMsg == nil &&
+                vm78.unmountStatusMessage == nil &&
+                vm78.snapshotThinningStatus == nil &&
+                vm78.simulationBannerText == nil &&
+                vm78.throttleStatusMessage == nil &&
+                !vm78.isEditingAutomationRule &&
+                vm78.editingAutomationRuleId == nil,
+                "resetTransientWindowState must clear all transient banners and editor state"
+            )
+
+            print("  [OK] M4-1 SettingsViewModel Reliability & Transient Reset (78a-78c) verified")
+        }
+
         print("✅ All Swift Core Logic Unit Tests Passed!")
     }
 }

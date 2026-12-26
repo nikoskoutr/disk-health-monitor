@@ -117,7 +117,7 @@ struct GeneralSettingsTab: View {
                     ) {
                         Toggle("", isOn: Binding(
                             get: { configMgr.config.enableActiveCanary },
-                            set: { val in configMgr.updateConfig { $0.enableActiveCanary = val } }
+                            set: { val in viewModel.commitConfigAsync { $0.enableActiveCanary = val } }
                         ))
                         .labelsHidden()
                         .toggleStyle(.switch)
@@ -131,10 +131,12 @@ struct GeneralSettingsTab: View {
                     ) {
                         Picker("", selection: Binding(
                             get: { configMgr.config.scheduledVerifyIntervalHours },
-                            set: { val in configMgr.updateConfig { $0.scheduledVerifyIntervalHours = val } }
+                            set: { val in viewModel.commitConfigAsync { $0.scheduledVerifyIntervalHours = val } }
                         )) {
                             Text("Manual Only (Disabled)").tag(0)
+                            Text("Every 12 Hours").tag(12)
                             Text("Every 24 Hours (Daily)").tag(24)
+                            Text("Every 72 Hours (3 Days)").tag(72)
                             Text("Every 7 Days (Weekly)").tag(168)
                             Text("Every 30 Days (Monthly)").tag(720)
                         }
@@ -145,15 +147,150 @@ struct GeneralSettingsTab: View {
                     Divider()
 
                     SettingsRow(
+                        title: "Time Machine Backup Freshness Alert",
+                        subtitle: "Warn if the latest Time Machine backup is older than this threshold (escalates to CRITICAL if a drive is degrading)."
+                    ) {
+                        Picker("", selection: Binding(
+                            get: { configMgr.config.timeMachineStaleWarningHours },
+                            set: { val in viewModel.commitConfigAsync { $0.timeMachineStaleWarningHours = val } }
+                        )) {
+                            Text("Disabled").tag(0)
+                            Text("24 Hours").tag(24)
+                            Text("48 Hours").tag(48)
+                            Text("72 Hours (Default)").tag(72)
+                            Text("7 Days (168h)").tag(168)
+                        }
+                        .labelsHidden()
+                        .frame(width: 210)
+                    }
+
+                    Divider()
+
+                    HStack(alignment: .center, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Required Volume Subpaths")
+                                .font(.system(size: 13, weight: .medium))
+                            Text("Comma-separated folders verified on target volume (e.g. Backups, Projects)")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        TextField("Optional: FolderA, FolderB", text: Binding(
+                            get: { viewModel.requiredSubpathsText },
+                            set: { val in viewModel.updateRequiredSubpaths(val) }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .frame(width: 230)
+                    }
+
+                    Divider()
+
+                    SettingsRow(
                         title: "Pre-Sleep External Drive Shield (DA-02 / PWR-02)",
                         subtitle: "Safely unmounts external USB/Thunderbolt drives before macOS sleep to prevent filesystem corruption and kernel panics from sudden USB 5V rail cut."
                     ) {
                         Toggle("", isOn: Binding(
                             get: { configMgr.config.preSleepShieldEnabled },
-                            set: { val in configMgr.setPreSleepShield(enabled: val) }
+                            set: { val in viewModel.setPreSleepShieldAsync(val) }
                         ))
                         .labelsHidden()
                         .toggleStyle(.switch)
+                    }
+                }
+
+                // Per-Drive Profiles (Expected Connected, Offline Grace, Exclude)
+                if let multi = DiskHealthMonitor.shared.publishedMultiSnapshot, !multi.disks.isEmpty {
+                    SettingsCard(title: "Per-Drive Profiles & Disconnect Guard", icon: "externaldrive.badge.timemachine", iconColor: .teal) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Pin critical drives as 'Expected Connected' to alert on unexpected cable pulls or overdue unmounts.")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                            ForEach(multi.disks) { disk in
+                                let prof = configMgr.config.driveProfiles[disk.driveKey] ?? DriveProfile()
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("\(disk.productName) (\(disk.bsdName))")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                        Text(disk.mountPoint.isEmpty ? disk.driveKey : disk.mountPoint)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Toggle("Expected", isOn: Binding(
+                                        get: { prof.expectedConnected },
+                                        set: { val in
+                                            viewModel.updateDriveProfileAsync(driveKey: disk.driveKey) {
+                                                $0.expectedConnected = val
+                                            }
+                                        }
+                                    ))
+                                    .toggleStyle(.checkbox)
+                                    .font(.system(size: 11))
+
+                                    Toggle("Critical if Missing", isOn: Binding(
+                                        get: { prof.criticalIfMissing },
+                                        set: { val in
+                                            viewModel.updateDriveProfileAsync(driveKey: disk.driveKey) {
+                                                $0.criticalIfMissing = val
+                                            }
+                                        }
+                                    ))
+                                    .toggleStyle(.checkbox)
+                                    .font(.system(size: 11))
+                                    .disabled(!prof.expectedConnected)
+
+                                    Toggle("Exclude", isOn: Binding(
+                                        get: { prof.excluded },
+                                        set: { val in
+                                            viewModel.updateDriveProfileAsync(driveKey: disk.driveKey) {
+                                                $0.excluded = val
+                                            }
+                                        }
+                                    ))
+                                    .toggleStyle(.checkbox)
+                                    .font(.system(size: 11))
+                                }
+                                if disk.id != multi.disks.last?.id {
+                                    Divider()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SettingsCard(title: "Permissions & System Status", icon: "checkmark.shield.fill", iconColor: .indigo) {
+                    SettingsRow(
+                        title: "macOS Notifications",
+                        subtitle: viewModel.notificationAuthStatus
+                    ) {
+                        Button("Notification Settings") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Divider()
+
+                    SettingsRow(
+                        title: "Full Disk Access (Optional — for Time Machine & Deep Scans)",
+                        subtitle: viewModel.hasFullDiskAccess
+                            ? "Granted — full visibility for local backups and protected directories."
+                            : "Not granted — standard SMART & volume monitoring works without FDA."
+                    ) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(viewModel.hasFullDiskAccess ? Color.green : Color.orange)
+                                .frame(width: 8, height: 8)
+                            Button("Privacy Settings") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            .controlSize(.small)
+                        }
                     }
                 }
 
@@ -183,7 +320,7 @@ struct GeneralSettingsTab: View {
             if viewModel.availableDisks.isEmpty {
                 viewModel.refreshDiskList()
             }
-            viewModel.checkLaunchAgent()
+            viewModel.refreshSystemPermissions()
         }
     }
 }

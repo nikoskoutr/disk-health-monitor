@@ -34,6 +34,11 @@ struct StatisticsAndInsightsTab: View {
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
+                if activeDisks.count > 1 {
+                    DriveSelectorPicker(label: "Active Drive Focus:", disks: activeDisks, monitor: monitor)
+                        .padding(.horizontal, 4)
+                }
+
                 // 1. Fleet Health Summary Header Card
                 fleetSummaryCard
 
@@ -62,6 +67,15 @@ struct StatisticsAndInsightsTab: View {
                 smartRegisterBreakdownCard
             }
             .padding(.bottom, 16)
+        }
+        .onAppear {
+            viewModel.refreshHistoryCharts(for: activeDisks)
+        }
+        .onReceive(viewModel.$selectedHistoryRange.dropFirst()) { newRange in
+            viewModel.refreshHistoryCharts(for: activeDisks, range: newRange)
+        }
+        .onReceive(monitor.$publishedMultiSnapshot.dropFirst()) { _ in
+            viewModel.refreshHistoryCharts(for: activeDisks)
         }
         .onReceive(monitor.$selectedDashboardDriveKey.dropFirst()) { _ in
             viewModel.apfsSnapshots = []
@@ -341,13 +355,24 @@ struct StatisticsAndInsightsTab: View {
                         }
                         .disabled(!canManageSnapshots || viewModel.isLoadingSnapshots)
 
+                        Picker("", selection: $viewModel.snapshotThinningTargetGB) {
+                            Text("5 GB").tag(UInt64(5))
+                            Text("10 GB").tag(UInt64(10))
+                            Text("20 GB").tag(UInt64(20))
+                            Text("50 GB").tag(UInt64(50))
+                            Text("100 GB").tag(UInt64(100))
+                        }
+                        .labelsHidden()
+                        .frame(width: 78)
+                        .disabled(!canManageSnapshots || viewModel.isLoadingSnapshots)
+
                         Button(action: {
                             guard canManageSnapshots else { return }
-                            viewModel.thinApfsSnapshots(mountPath: activeMount, targetGB: 20)
+                            viewModel.thinApfsSnapshots(mountPath: activeMount, targetGB: viewModel.snapshotThinningTargetGB)
                         }) {
                             HStack(spacing: 4) {
                                 Image(systemName: "trash")
-                                Text("Thin Snapshots (20 GB)")
+                                Text("Thin (\(viewModel.snapshotThinningTargetGB) GB)")
                             }
                             .font(.system(size: 11))
                         }
@@ -394,15 +419,30 @@ struct StatisticsAndInsightsTab: View {
     private var historicalTrendSparklinesCard: some View {
         SettingsCard(title: "Historical Telemetry Trends & Rate-of-Change (history.json)", icon: "chart.xyaxis.line", iconColor: .indigo) {
             VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Time Window:")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary)
+                    Picker("", selection: $viewModel.selectedHistoryRange) {
+                        ForEach(HistoryTimeRange.allCases, id: \.self) { rng in
+                            Text(rng.displayLabel).tag(rng)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 240)
+                    Spacer()
+                }
+
                 ForEach(activeDisks) { disk in
-                    let points = TelemetryHistoryStore.shared.points(forDriveKey: disk.driveKey)
-                    let rates = TelemetryHistoryStore.shared.computeRateMetrics(for: disk)
+                    let points = viewModel.historySeriesByDriveKey[disk.driveKey] ?? []
+                    let rates = viewModel.historyRatesByDriveKey[disk.driveKey] ?? .zero
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
                                 .font(.system(size: 12, weight: .semibold))
                             Spacer()
-                            Text("\(points.count) samples • 24h Burn: \(String(format: "%.2f TB/day", rates.terabytesWrittenLast24h)) • Drop: \(String(format: "%.2f GB/hr", rates.freeSpaceDropGBPerHour))")
+                            Text("\(points.count) samples (\(viewModel.selectedHistoryRange.displayLabel)) • 24h Burn: \(String(format: "%.2f TB/day", rates.terabytesWrittenLast24h)) • 1h Drop: \(String(format: "%.2f GB/hr", rates.freeSpaceDropGBPerHour))")
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundColor(.secondary)
                         }
@@ -485,7 +525,7 @@ struct StatisticsAndInsightsTab: View {
         SettingsCard(title: "90-Day Rolling Forecasts & Wear Regression (HIST-01)", icon: "chart.line.uptrend.xyaxis", iconColor: .blue) {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(activeDisks) { disk in
-                    let sampleCount = TelemetryHistoryStore.shared.points(forDriveKey: disk.driveKey).count
+                    let sampleCount = (viewModel.historySeriesByDriveKey[disk.driveKey] ?? []).count
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")

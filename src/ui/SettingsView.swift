@@ -32,8 +32,9 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             // Custom Native-Style Toolbar Tab Switcher (avoids macOS NSTabView label squishing)
             HStack(spacing: 6) {
-                ForEach(tabs, id: \.tag) { tab in
+                ForEach(Array(tabs.enumerated()), id: \.element.tag) { index, tab in
                     let isSelected = (viewModel.selectedTab == tab.tag)
+                    let shortcutKey = KeyEquivalent(Character("\(index + 1)"))
                     Button(action: {
                         viewModel.selectedTab = tab.tag
                     }) {
@@ -55,6 +56,9 @@ struct SettingsView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .keyboardShortcut(shortcutKey, modifiers: [.command])
+                    .accessibilityLabel("\(tab.title) Tab")
+                    .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
                 }
             }
             .padding(.horizontal, 16)

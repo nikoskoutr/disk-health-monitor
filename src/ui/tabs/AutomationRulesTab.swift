@@ -72,7 +72,7 @@ struct AutomationRulesTab: View {
                     Spacer()
                     Toggle("", isOn: Binding(
                         get: { configMgr.config.enableActionRulesEngine },
-                        set: { val in configMgr.updateConfig { $0.enableActionRulesEngine = val } }
+                        set: { val in viewModel.commitConfigAsync { $0.enableActionRulesEngine = val } }
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
@@ -111,7 +111,7 @@ struct AutomationRulesTab: View {
                         }
                         Divider()
                         Button("Restore Default Starter Rules") {
-                            configMgr.updateConfig {
+                            viewModel.commitConfigAsync {
                                 $0.actionRules = ActionRule.defaultStarterRules
                             }
                         }
@@ -460,8 +460,14 @@ struct AutomationRulesTab: View {
                                     .help("Edit rule")
 
                                     Button(action: {
-                                        configMgr.updateConfig { cfg in
-                                            cfg.actionRules.removeAll { $0.id == rule.id }
+                                        if SettingsViewModel.confirmDestructiveAction(
+                                            title: "Delete Automation Rule '\(rule.name)'?",
+                                            message: "This rule will be permanently removed from your configuration.",
+                                            confirmButtonTitle: "Delete Rule"
+                                        ) {
+                                            viewModel.commitConfigAsync { cfg in
+                                                cfg.actionRules.removeAll { $0.id == rule.id }
+                                            }
                                         }
                                     }) {
                                         Image(systemName: "trash")
@@ -550,8 +556,26 @@ struct AutomationRulesTab: View {
                                 Text("R \(formatBytes(proc.totalBytesRead)) • W \(formatBytes(proc.totalBytesWritten))")
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundColor(.secondary)
+                                if proc.pid > 100 {
+                                    Button("Throttle") {
+                                        viewModel.throttleProcessAction(pid: proc.pid, name: proc.processName)
+                                    }
+                                    .controlSize(.mini)
+                                    .help("Deprioritize background disk I/O / CPU priority for this user-space process")
+                                }
                             }
                             .padding(.vertical, 2)
+                        }
+                        if let tMsg = viewModel.throttleStatusMessage {
+                            HStack(spacing: 6) {
+                                Image(systemName: viewModel.throttleStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                    .foregroundColor(viewModel.throttleStatusIsError ? .orange : .green)
+                                Text(tMsg)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Spacer()
+                            }
+                            .padding(6)
+                            .background(RoundedRectangle(cornerRadius: 6).fill((viewModel.throttleStatusIsError ? Color.orange : Color.green).opacity(0.10)))
                         }
                     }
                 }
@@ -631,7 +655,7 @@ struct AutomationRulesTab: View {
         cleaned.name = cleaned.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.name.isEmpty else { return }
 
-        configMgr.updateConfig { cfg in
+        viewModel.commitConfigAsync { cfg in
             if let existingId = viewModel.editingAutomationRuleId,
                let idx = cfg.actionRules.firstIndex(where: { $0.id == existingId }) {
                 cfg.actionRules[idx] = cleaned
@@ -647,7 +671,7 @@ struct AutomationRulesTab: View {
         var copy = preset
         copy.id = "\(preset.id)-\(UUID().uuidString.prefix(8))"
         copy.isEnabled = true
-        configMgr.updateConfig { cfg in
+        viewModel.commitConfigAsync { cfg in
             cfg.actionRules.append(copy)
         }
     }
