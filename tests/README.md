@@ -1,8 +1,8 @@
 # Automated Test Suite (`tests/`)
 
-This directory contains the automated test harness for **Universal Disk Health Monitor**, comprising **26** low-level C11/IOKit tests, **68** Swift engine unit test suites, and comprehensive CLI integration tests.
+This directory contains the automated test harness for **Universal Disk Health Monitor (`v3.6.0`)**, comprising **29** low-level C11/IOKit tests (with optional AddressSanitizer + UndefinedBehaviorSanitizer via `--sanitize`), **78** Swift unit test groups (**912 assertions**) organized into 6 modular domain suites under `tests/swift/`, and comprehensive CLI, exporter, code-signing, and `0600` permission integration checks.
 
-All tests run inside an isolated temporary sandbox (`.build-cache/test-sandbox`) to ensure tests do not alter user configuration or production logs.
+All tests run inside an isolated temporary sandbox (`.build-cache/test-sandbox`) so user configuration and production logs are never modified.
 
 ---
 
@@ -12,29 +12,33 @@ All tests run inside an isolated temporary sandbox (`.build-cache/test-sandbox`)
 # Run all 5 test stages via the main build script (recommended)
 ./build_and_install.sh --test
 
-# Or execute the test runner directly
-./tests/run_tests.sh
+# Run all 5 test stages with ASan + UBSan enabled on the C11 bridge
+./build_and_install.sh --test --sanitize
+
+# Run a specific modular Swift suite by filter
+./tests/run_tests.sh --filter OpenMetrics
 ```
+
+---
+
+## Modular Swift Suites (`tests/swift/`)
+
+| File | Coverage |
+| :--- | :--- |
+| `TestHarness.swift` | Aggregating assertion engine (runs all suites without aborting on first failure), `--filter` routing, and shared mock hardware/snapshot builders |
+| `TestHealthRules.swift` | All 16 per-drive rules (`DamagedExtentsRule`, ATA/NVMe SMART, `CanaryStatus`, per-rule hysteresis, `BusSignalIntegrityRule`, `ApfsSwapPressureRule`, `ControllerQuarantineRule`) |
+| `TestAlertCoordinator.swift` | Alert hysteresis, per-drive cooldowns, recovery purge, `AlertOutboxStore` retry/TTL/dedup, snooze, permanent fault acknowledgment, Telegram/Webhook redaction |
+| `TestPersistenceAndHistory.swift` | `flock` state/history merge, schema v2 per-drive profiles & offline disconnect synthesis, `TelemetryHistoryStore` 60m drop & 24h archive TBW, 90d OLS regression, calendar endurance, `TimeMachineMonitorService` & fleet issues |
+| `TestActionRuleEngine.swift` | Declarative rule triggers/scopes (fail-closed `.specificTarget`), `PathSafety`, `SubprocessRunner` PGID isolation, `ParallelDriveProber`, `PowerManagementService`, `ApfsSnapshotService`, `OpenFileBlockerInspector`, `ProcessIoInspector` |
+| `TestSecurityAndNetwork.swift` | `ConfigManager` v1→v2 & `.env` parsing, `SecretStore` (`LAContext` Keychain-only mode & `0600` `.secrets.json`), `OpenMetricsServer` dual-stack loopback, Bearer auth, fail-closed LAN, `431`, `405 Allow`, and Prometheus gauges |
+| `TestDiagnosticsAndUI.swift` | `DiagnosticExporter` JSON/HTML/`--redact`, `AppDelegate` status bar & menu filtering, `SettingsViewModel` debouncing, OpenMetrics bind error state, LaunchAgent plist, and transient window reset |
 
 ---
 
 ## Test Stages (`run_tests.sh`)
 
-1. **Stage 1 — C11 / IOKit Bridge Unit Tests (`test_disk_health_bridge.c`)**:
-   - Compiles and runs all translation units (`src/bridge/*.c`) through 26 hardware-level unit tests against `IOKit`, `DiskArbitration`, and `CoreFoundation`.
-   - Verifies device enumeration, auto-detection, APFS physical store & container volume resolution, 128-bit NVMe S.M.A.R.T. decoding, SAT ATA pass-through, Kelvin/Celsius & HID die thermal sensors, SATA/AHCI detection, link speed normalization, `DiskSampleProcessIoMetrics`, scoped `DiskListProcessOpenFilesOnMount`, PID-reuse-safe `DiskVerifyBlockerForTermination`, `DiskIsDarkWakeActive`, `DiskResolvePhysicalExtent`, and buffer truncation safety.
-2. **Stage 2 — Swift Core Logic & Engine Unit Tests (`test_core_logic.swift`)**:
-   - Executes 68 deterministic unit test suites covering:
-     - POSIX date, byte, and link speed formatters.
-     - `Codable` serialization of snapshots, automation schemas (`AutomationModels.swift`), and persistent baseline state (`PersistentStateStore`).
-     - Configuration precedence (`applyKeyValueMap`), `.env` parsing, and Keychain credential offloading (`SecretStore`).
-     - All 15 health evaluation engine rules (including HID thermal fallback, `BusSignalIntegrityRule`, `ApfsSwapPressureRule`, and `ControllerQuarantineRule`).
-     - Thread safety of `ConfigManager`, `SecretStore`, `SingleInstanceLock`, `AlertCoordinator`, and lock-split `ParallelDriveProber` (circuit breakers, 120s quarantine TTL, Dark Wake deferral).
-     - `SubprocessRunner` (`POSIX_SPAWN_SETPGROUP`, 1 MiB cap, PGID timeout termination), `TelemetryHistoryStore` (90d hourly JSONL OLS regression & retention), `OpenMetricsServer`, `ApfsSnapshotService`, `OpenFileBlockerInspector`, and `PowerManagementService`.
-     - Webhook payload building, URL redaction, standalone HTML/JSON RMA generation, and SSD endurance forecasting.
-3. **Stage 3 — End-to-End CLI & JSON Integration Tests**:
-   - Verifies `--help`, `--version`, `--list-disks`, `--list-rules`, `--simulate-rule`, `--top-io`, `--who-blocks`, `--snapshots`, `--container-info`, `--pre-sleep-shield status`, `--status`, `--json`, `--check`, `--watch-mounts`, `--deep`, symlink `O_NOFOLLOW` protection, and `POSIX_SPAWN_SETSID` detachment.
-4. **Stage 4 — Diagnostic & Report Exporters**:
-   - Validates sanitized `--export-config`, `--import-config`, comprehensive `--export-diagnostics`, standalone `--export-html`, unbuffered `--surface-scan` (`quick` and `standard`), and `--test-alert-script`.
-5. **Stage 5 — Bundle Assets & File Security Verification**:
-   - Confirms binary ad-hoc codesigning, `Info.plist` bundle icon configuration, and `0600` POSIX permissions across runtime files.
+1. **Stage 1 — C11 / IOKit Bridge Unit Tests (`test_disk_health_bridge.c`)**: Compiles all `src/bridge/*.c` units with `-std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration -Wshadow -fstack-protector-strong` (plus `-fsanitize=address,undefined` under `--sanitize`) and runs 29 hardware & parser tests.
+2. **Stage 2 — Modular Swift Unit Tests (`tests/swift/*.swift`)**: Compiles with `-DTESTING -strict-concurrency=targeted` and executes all 6 suites (912 assertions).
+3. **Stage 3 — End-to-End CLI & JSON Integration Tests**: Verifies `--help`, `--version`, `--list-disks` (text & `--format json`), `--validate-config`, `--history`, `--audit-log`, `--snooze`, `--acknowledge`, `--list-rules`, `--simulate-rule`, `--top-io`, `--who-blocks`, `--snapshots`, `--container-info`, `--pre-sleep-shield`, `--status` (normal & `--quiet`), `--json`, `--check --no-alerts`, `--watch-mounts`, `--deep`, exit `64` on missing/unknown/stray args, `O_NOFOLLOW` symlink lock protection, and `POSIX_SPAWN_SETSID` detachment.
+4. **Stage 4 — Config & Diagnostic Exporters**: Validates `--import-config`, masked/unmasked `--export-config`, `--export-diagnostics --redact`, `--export-html --redact`, `--surface-scan` (`quick`/`standard`), and `--test-alert-script`.
+5. **Stage 5 — Bundle Signing, Version Sync & File Security Verification**: Verifies `codesign --verify --deep --strict`, `Info.plist` version sync with `HealthModels.swift`, bundled `AppIcon.icns`, and strict `0600` POSIX permissions on `config.json`, `state.json`, and `history.json`.

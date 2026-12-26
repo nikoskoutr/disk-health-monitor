@@ -60,18 +60,18 @@ disk-health-monitor/
 ├── assets/                       # AppIcon.png (1024x1024), AppIcon.icns, and UI previews
 ├── scripts/                      # CoreGraphics vector icon generator
 ├── logs/                         # Runtime logs, latest JSON telemetry snapshot, and state persistence
-├── tests/                        # C11/IOKit unit tests (26) and Swift engine unit tests (68)
+├── tests/                        # 29 C11/IOKit tests (ASan/UBSan) and 6 modular Swift suites (912 assertions)
 └── src/                          # Modular C11 + Swift source tree
-    ├── main.swift                # CLI router, argument parser, and NSApplication bootstrap
-    ├── bridge/                   # Low-level C11 IOKit / NVMe SMART, HID/power, and libproc bridges
-    ├── models/                   # Domain models, automation rule schemas, and POSIX formatters
-    ├── security/                 # SubprocessRunner, Keychain SecretStore and POSIX SingleInstanceLock
-    ├── config/                   # ConfigManager, .env parser, and thread-safe logger
-    ├── notifications/            # AlertCoordinator, Notification Center, Telegram, Webhook, and Script dispatchers
-    ├── network/                  # Native OpenMetrics / Prometheus HTTP loopback server
-    ├── diagnostics/              # JSON/HTML report exporters, OpenFileBlockerInspector & ProcessIoInspector
-    ├── engine/                   # 15-rule health engine, PersistentStateStore, ParallelDriveProber, ActionRuleEngine, ApfsSnapshotService, canary & scanner
-    └── ui/                       # Menu bar controller, dashboard card, shared components, and 7-tab Settings window
+    ├── main.swift                # Uniform declarative CLI flag parser and NSApplication bootstrap
+    ├── bridge/                   # Low-level C11 IOKit / NVMe & ATA SMART, HID/power, and libproc bridges
+    ├── models/                   # Domain models (v3.6.0), automation schemas, TimeMachineStatus, and POSIX formatters
+    ├── security/                 # PathSafety, SubprocessRunner, Keychain SecretStore, and SingleInstanceLock
+    ├── config/                   # Schema v2 ConfigManager (per-drive profiles, hot-reload), .env parser, and logger
+    ├── notifications/            # AlertCoordinator, AlertOutboxStore, Notification Center (interactive), Telegram, Webhook
+    ├── network/                  # Dual-stack loopback OpenMetrics HTTP server with Bearer auth & fail-closed LAN guard
+    ├── diagnostics/              # Redactable JSON/HTML report exporters, OpenFileBlockerInspector & ProcessIoInspector
+    ├── engine/                   # 16 per-drive rules + fleet rules, DiskArbitrationMonitor, TimeMachineMonitorService, PersistentStateStore, ParallelDriveProber, ActionRuleEngine, ApfsSnapshotService, canary & scanner
+    └── ui/                       # Menu bar controller, dashboard card (Snooze/Ack), shared components, and 7-tab Settings window (⌘1–⌘7)
 ```
 
 ```mermaid
@@ -119,7 +119,7 @@ flowchart TD
 | [`src/network/`](src/network/OpenMetricsServer.swift) | Native loopback OpenMetrics / Prometheus HTTP server (`127.0.0.1:<port>`) |
 | [`src/engine/`](src/engine/README.md) | 15-rule lock-split evaluation engine, `PersistentStateStore`, `ParallelDriveProber`, `ActionRuleEngine`, `ApfsSnapshotService`, `PowerManagementService`, canary I/O probe, surface scanner |
 | [`src/ui/`](src/ui/README.md) | Menu bar status controller, telemetry card, and 7-tab Settings window (`⌘,`, `⌘A`, `⌘I`, `⌘S`) |
-| [`tests/`](tests/README.md) | 26 C11/IOKit unit tests, 68 Swift engine unit tests, and CLI test stages |
+| [`tests/`](tests/README.md) | 29 C11/IOKit unit tests (ASan/UBSan), 6 modular Swift suites (`tests/swift/`, 912 assertions), and 5 CLI/bundle test stages |
 | [`scripts/`](scripts/generate_app_icon.swift) | CoreGraphics vector application icon generator |
 | [`assets/`](assets/README.md) | Application branding and icon assets |
 | [`logs/`](logs/README.md) | Runtime log files, telemetry snapshots, and state persistence |

@@ -6,6 +6,29 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILD_CACHE="${ROOT_DIR}/.build-cache"
 TEST_SANDBOX_DIR="${BUILD_CACHE}/test-sandbox"
 
+OPT_SANITIZE=false
+SWIFT_FILTER=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --sanitize)
+            OPT_SANITIZE=true
+            shift
+            ;;
+        --filter)
+            SWIFT_FILTER="${2:-}"
+            shift 2
+            ;;
+        --filter=*)
+            SWIFT_FILTER="${1#--filter=}"
+            shift
+            ;;
+        *)
+            echo "❌ Unknown test runner option: $1" >&2
+            exit 64
+            ;;
+    esac
+done
+
 mkdir -p "${BUILD_CACHE}"
 rm -rf "${TEST_SANDBOX_DIR}"
 mkdir -p "${TEST_SANDBOX_DIR}/config" "${TEST_SANDBOX_DIR}/logs"
@@ -17,17 +40,26 @@ export DISK_HEALTH_LOGS_DIR="${TEST_SANDBOX_DIR}/logs"
 
 echo "================================================================================"
 echo "🧪 RUNNING DISK HEALTH MONITOR TEST SUITE"
+if [[ "${OPT_SANITIZE}" == "true" ]]; then
+    echo "   Mode: AddressSanitizer + UndefinedBehaviorSanitizer (--sanitize)"
+fi
 echo "================================================================================"
 
 # 1. Test DiskHealthBridge C Unit Tests
 echo "--- [1/5] Building & Running test_disk_health_bridge (C/IOKit Unit Tests) ---"
+C_TEST_FLAGS=(-std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration -Wshadow -fstack-protector-strong)
+if [[ "${OPT_SANITIZE}" == "true" ]]; then
+    C_TEST_FLAGS+=(-g -fno-omit-frame-pointer -fsanitize=address,undefined)
+fi
+
 TEST_BRIDGE_OBJECTS=()
 while IFS= read -r -d '' c_file; do
     obj_path="${BUILD_CACHE}/$(basename "${c_file%.c}")_test.o"
-    clang -O2 -Wall -Wextra -c "${c_file}" -o "${obj_path}"
+    clang "${C_TEST_FLAGS[@]}" -c "${c_file}" -o "${obj_path}"
     TEST_BRIDGE_OBJECTS+=("${obj_path}")
 done < <(find "${ROOT_DIR}/src/bridge" -maxdepth 1 -name "*.c" -print0 | sort -z)
-clang -O2 -Wall -Wextra -I"${ROOT_DIR}/src/bridge" -I"${ROOT_DIR}" \
+
+clang "${C_TEST_FLAGS[@]}" -I"${ROOT_DIR}/src/bridge" -I"${ROOT_DIR}" \
     "${SCRIPT_DIR}/test_disk_health_bridge.c" \
     "${TEST_BRIDGE_OBJECTS[@]}" \
     -framework IOKit -framework CoreFoundation \
@@ -35,8 +67,18 @@ clang -O2 -Wall -Wextra -I"${ROOT_DIR}/src/bridge" -I"${ROOT_DIR}" \
 "${BUILD_CACHE}/test_disk_health_bridge"
 echo "✅ test_disk_health_bridge passed!"
 
-# 2. Test Swift Core Logic & Health Evaluation Engine Unit Tests
-echo "--- [2/5] Building & Running test_core_logic (Swift Engine & Config Unit Tests) ---"
+# 2. Test Modular Swift Core Logic & Health Evaluation Engine Unit Tests
+echo "--- [2/5] Building & Running tests/swift/*.swift (Modular Swift Unit Tests) ---"
+# Rebuild plain C bridge objects if --sanitize added ASan symbols not linked into Swift test binary
+if [[ "${OPT_SANITIZE}" == "true" ]]; then
+    TEST_BRIDGE_OBJECTS=()
+    while IFS= read -r -d '' c_file; do
+        obj_path="${BUILD_CACHE}/$(basename "${c_file%.c}")_test.o"
+        clang -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration -Wshadow -fstack-protector-strong -c "${c_file}" -o "${obj_path}"
+        TEST_BRIDGE_OBJECTS+=("${obj_path}")
+    done < <(find "${ROOT_DIR}/src/bridge" -maxdepth 1 -name "*.c" -print0 | sort -z)
+fi
+
 TEST_SWIFT_SOURCES=()
 while IFS= read -r -d '' file; do
     if [[ "$(basename "$file")" != "main.swift" ]]; then
@@ -44,11 +86,16 @@ while IFS= read -r -d '' file; do
     fi
 done < <(find "${ROOT_DIR}/src" -name "*.swift" -print0 | sort -z)
 
-swiftc -DTESTING -O -whole-module-optimization -Xlinker -dead_strip \
+MODULAR_TESTS=()
+while IFS= read -r -d '' file; do
+    MODULAR_TESTS+=("$file")
+done < <(find "${SCRIPT_DIR}/swift" -name "*.swift" -print0 | sort -z)
+
+swiftc -DTESTING -O -whole-module-optimization -strict-concurrency=targeted -Xlinker -dead_strip \
     -module-cache-path "${BUILD_CACHE}/ModuleCache" \
     -import-objc-header "${ROOT_DIR}/src/bridge/DiskHealthBridge.h" \
     "${TEST_SWIFT_SOURCES[@]}" \
-    "${SCRIPT_DIR}/test_core_logic.swift" \
+    "${MODULAR_TESTS[@]}" \
     "${TEST_BRIDGE_OBJECTS[@]}" \
     -framework Cocoa \
     -framework SwiftUI \
@@ -60,7 +107,12 @@ swiftc -DTESTING -O -whole-module-optimization -Xlinker -dead_strip \
     -framework DiskArbitration \
     -framework Network \
     -o "${BUILD_CACHE}/test_core_logic"
-"${BUILD_CACHE}/test_core_logic"
+
+if [[ -n "${SWIFT_FILTER}" ]]; then
+    "${BUILD_CACHE}/test_core_logic" --filter "${SWIFT_FILTER}"
+else
+    "${BUILD_CACHE}/test_core_logic"
+fi
 rm -f "${TEST_BRIDGE_OBJECTS[@]}"
 
 # 3. Test CLI binary commands
@@ -90,7 +142,22 @@ fi
 echo "  [OK] disk-health -v"
 
 "${ROOT_DIR}/disk-health" --list-disks > /dev/null
-echo "  [OK] disk-health --list-disks"
+"${ROOT_DIR}/disk-health" --list-disks --format json | grep -q "bsdName"
+echo "  [OK] disk-health --list-disks (text & --format json)"
+
+"${ROOT_DIR}/disk-health" --validate-config > /dev/null
+echo "  [OK] disk-health --validate-config"
+
+"${ROOT_DIR}/disk-health" --history --since 24h > /dev/null
+"${ROOT_DIR}/disk-health" --history --since 7d --format json > /dev/null
+echo "  [OK] disk-health --history (--since 24h / 7d json)"
+
+"${ROOT_DIR}/disk-health" --audit-log --format json > /dev/null
+echo "  [OK] disk-health --audit-log --format json"
+
+"${ROOT_DIR}/disk-health" --snooze TEST_CLI_DRV DISK_SPACE_WARNING 4 > /dev/null
+"${ROOT_DIR}/disk-health" --acknowledge TEST_CLI_DRV MEDIA_ERRORS 1 > /dev/null
+echo "  [OK] disk-health --snooze & --acknowledge"
 
 "${ROOT_DIR}/disk-health" --list-rules > "${BUILD_CACHE}/list_rules_output.txt"
 if grep -q "DECLARATIVE AUTOMATION RULES" "${BUILD_CACHE}/list_rules_output.txt"; then
@@ -168,6 +235,17 @@ else
 fi
 
 set +e
+QUIET_OUT="$("${ROOT_DIR}/disk-health" --status --quiet)"
+QUIET_EXIT=$?
+set -e
+if [[ ${QUIET_EXIT} -le 2 ]] && [[ -z "${QUIET_OUT}" ]]; then
+    echo "  [OK] disk-health --status --quiet (silent stdout, exit code: ${QUIET_EXIT})"
+else
+    echo "  [FAIL] disk-health --status --quiet produced output or bad exit (${QUIET_EXIT})"
+    exit 1
+fi
+
+set +e
 "${ROOT_DIR}/disk-health" --json > "${BUILD_CACHE}/json_output.txt"
 JSON_EXIT=$?
 set -e
@@ -191,6 +269,7 @@ else
     exit 1
 fi
 
+# Verify uniform exit(64) EX_USAGE on missing flag values, unknown options, and stray positional arguments
 set +e
 "${ROOT_DIR}/disk-health" --volume --status > /dev/null 2>&1
 MISSING_VOL_FLAG_EXIT=$?
@@ -200,21 +279,26 @@ MISSING_VOL_END_EXIT=$?
 MISSING_DEV_FLAG_EXIT=$?
 "${ROOT_DIR}/disk-health" --device > /dev/null 2>&1
 MISSING_DEV_END_EXIT=$?
+"${ROOT_DIR}/disk-health" --not-a-real-flag > /dev/null 2>&1
+UNKNOWN_FLAG_EXIT=$?
+"${ROOT_DIR}/disk-health" unexpected_positional > /dev/null 2>&1
+STRAY_ARG_EXIT=$?
 set -e
-if [[ ${MISSING_VOL_FLAG_EXIT} -eq 1 ]] && [[ ${MISSING_VOL_END_EXIT} -eq 1 ]] && \
-   [[ ${MISSING_DEV_FLAG_EXIT} -eq 1 ]] && [[ ${MISSING_DEV_END_EXIT} -eq 1 ]]; then
-    echo "  [OK] disk-health rejects missing --volume / --device arguments across all positions (exit code: 1)"
+if [[ ${MISSING_VOL_FLAG_EXIT} -eq 64 ]] && [[ ${MISSING_VOL_END_EXIT} -eq 64 ]] && \
+   [[ ${MISSING_DEV_FLAG_EXIT} -eq 64 ]] && [[ ${MISSING_DEV_END_EXIT} -eq 64 ]] && \
+   [[ ${UNKNOWN_FLAG_EXIT} -eq 64 ]] && [[ ${STRAY_ARG_EXIT} -eq 64 ]]; then
+    echo "  [OK] disk-health rejects missing values, unknown flags, and stray args with exit 64"
 else
-    echo "  [FAIL] disk-health did not reject missing --volume (${MISSING_VOL_FLAG_EXIT}, ${MISSING_VOL_END_EXIT}) or --device (${MISSING_DEV_FLAG_EXIT}, ${MISSING_DEV_END_EXIT}) arguments"
+    echo "  [FAIL] Expected exit 64, got vol=(${MISSING_VOL_FLAG_EXIT},${MISSING_VOL_END_EXIT}) dev=(${MISSING_DEV_FLAG_EXIT},${MISSING_DEV_END_EXIT}) unk=${UNKNOWN_FLAG_EXIT} stray=${STRAY_ARG_EXIT}"
     exit 1
 fi
 
 set +e
-"${ROOT_DIR}/disk-health" --check > "${BUILD_CACHE}/check_output.txt"
+"${ROOT_DIR}/disk-health" --check --no-alerts > "${BUILD_CACHE}/check_output.txt"
 CHECK_EXIT=$?
 set -e
 if [[ ${CHECK_EXIT} -le 2 ]] && grep -q "DISK HEALTH MONITOR" "${BUILD_CACHE}/check_output.txt"; then
-    echo "  [OK] disk-health --check (exit code: ${CHECK_EXIT})"
+    echo "  [OK] disk-health --check --no-alerts (exit code: ${CHECK_EXIT})"
 else
     echo "  [FAIL] disk-health --check failed or crashed with exit code ${CHECK_EXIT}"
     cat "${BUILD_CACHE}/check_output.txt"
@@ -222,11 +306,11 @@ else
 fi
 
 set +e
-"${ROOT_DIR}/disk-health" --watch-mounts > "${BUILD_CACHE}/watch_output.txt"
+"${ROOT_DIR}/disk-health" --watch-mounts --no-alerts > "${BUILD_CACHE}/watch_output.txt"
 WATCH_EXIT=$?
 set -e
 if [[ ${WATCH_EXIT} -le 2 ]] && grep -q "DISK HEALTH MONITOR" "${BUILD_CACHE}/watch_output.txt"; then
-    echo "  [OK] disk-health --watch-mounts (exit code: ${WATCH_EXIT})"
+    echo "  [OK] disk-health --watch-mounts --no-alerts (exit code: ${WATCH_EXIT})"
 else
     echo "  [FAIL] disk-health --watch-mounts failed or crashed with exit code ${WATCH_EXIT}"
     cat "${BUILD_CACHE}/watch_output.txt"
@@ -261,7 +345,6 @@ rm -f "${SYMLINK_LOCK}" "${SYMLINK_TARGET}"
 
 # Verify POSIX_SPAWN_SETSID Terminal detachment: parent must exit 0 immediately without blocking
 DETACH_LOCK="${DISK_HEALTH_CONFIG_DIR}/menubar.lock"
-# Pre-hold the single instance lock in a subshell so the detached child exits cleanly without opening a GUI status bar item during tests
 /usr/bin/python3 -c '
 import fcntl, os, subprocess, sys, time
 lock_path = sys.argv[1]
@@ -276,15 +359,14 @@ res = subprocess.run([bin_path, "--menubar"], env=env, timeout=3.0)
 dt = time.time() - t0
 assert res.returncode == 0, f"Expected returncode 0, got {res.returncode}"
 assert dt < 2.0, f"Parent did not detach immediately (took {dt:.2f}s)"
-# Hold lock long enough for detached child to hit SingleInstanceLock contention and exit cleanly
-time.sleep(0.8)
+time.sleep(0.4)
 fcntl.flock(fd, fcntl.LOCK_UN)
 os.close(fd)
 ' "${DETACH_LOCK}" "${ROOT_DIR}/disk-health"
 rm -f "${DETACH_LOCK}"
 echo "  [OK] POSIX_SPAWN_SETSID Terminal detachment verified (parent exits 0 immediately)"
 
-# 4. Test Export & Import Configuration & Diagnostics
+# 4. Test Export & Import Configuration & Diagnostics (including --redact)
 echo "--- [4/5] Testing Config & Diagnostic Exporters ---"
 TEST_IMPORT_PATH="${TEST_SANDBOX_DIR}/config/import_test.json"
 echo '{"pollIntervalSeconds": 22.0, "tempWarningCelsius": 48}' > "${TEST_IMPORT_PATH}"
@@ -302,7 +384,6 @@ if echo "${CONFIG_EXPORT}" | grep -q "Protected" && ! echo "${CONFIG_EXPORT}" | 
     echo "  [OK] disk-health --export-config masks secrets"
 else
     echo "  [FAIL] disk-health --export-config did not mask secrets properly"
-    echo "${CONFIG_EXPORT}"
     exit 1
 fi
 
@@ -311,7 +392,6 @@ if echo "${UNMASKED_EXPORT}" | grep -q "${TEST_SECRET_TOKEN}"; then
     echo "  [OK] disk-health --export-config --unmasked unmasks secrets"
 else
     echo "  [FAIL] disk-health --export-config --unmasked failed to output secret"
-    echo "${UNMASKED_EXPORT}"
     exit 1
 fi
 
@@ -324,22 +404,22 @@ else
 fi
 
 TEST_DIAG_PATH="${TEST_SANDBOX_DIR}/logs/test_diag_export.json"
-"${ROOT_DIR}/disk-health" --export-diagnostics "${TEST_DIAG_PATH}" > /dev/null
-if [[ -f "${TEST_DIAG_PATH}" ]] && grep -q "reportVersion" "${TEST_DIAG_PATH}"; then
-    echo "  [OK] disk-health --export-diagnostics generated valid report"
+"${ROOT_DIR}/disk-health" --export-diagnostics "${TEST_DIAG_PATH}" --redact > /dev/null
+if [[ -f "${TEST_DIAG_PATH}" ]] && grep -q "reportVersion" "${TEST_DIAG_PATH}" && grep -q "REDACTED_HOST" "${TEST_DIAG_PATH}"; then
+    echo "  [OK] disk-health --export-diagnostics --redact generated valid redacted JSON report"
     rm -f "${TEST_DIAG_PATH}"
 else
-    echo "  [FAIL] disk-health --export-diagnostics failed to produce report"
+    echo "  [FAIL] disk-health --export-diagnostics --redact failed"
     exit 1
 fi
 
 TEST_HTML_PATH="${TEST_SANDBOX_DIR}/logs/test_diag_export.html"
-"${ROOT_DIR}/disk-health" --export-html "${TEST_HTML_PATH}" > /dev/null
-if [[ -f "${TEST_HTML_PATH}" ]] && grep -q "<!DOCTYPE html>" "${TEST_HTML_PATH}"; then
-    echo "  [OK] disk-health --export-html generated valid HTML report"
+"${ROOT_DIR}/disk-health" --export-html "${TEST_HTML_PATH}" --redact > /dev/null
+if [[ -f "${TEST_HTML_PATH}" ]] && grep -q "<!DOCTYPE html>" "${TEST_HTML_PATH}" && grep -q "REDACTED" "${TEST_HTML_PATH}"; then
+    echo "  [OK] disk-health --export-html --redact generated valid redacted HTML report"
     rm -f "${TEST_HTML_PATH}"
 else
-    echo "  [FAIL] disk-health --export-html failed to produce report"
+    echo "  [FAIL] disk-health --export-html --redact failed"
     exit 1
 fi
 
@@ -384,8 +464,8 @@ else
     exit 1
 fi
 
-# 5. Verify Project Assets & Directory Standardization
-echo "--- [5/5] Verifying Directory Layout & AppIcon Bundle Assets ---"
+# 5. Verify Project Assets, Code Signing, Version Sync & 0600 Runtime Permissions
+echo "--- [5/5] Verifying Bundle Signing, Version Sync, 0600 Permissions & Assets ---"
 if [[ -d "${ROOT_DIR}/logs" ]]; then
     echo "  [OK] logs/ directory exists"
 else
@@ -421,6 +501,32 @@ else
     echo "  [FAIL] Info.plist CFBundleIconFile is not set to AppIcon: '${ICON_PLIST}'"
     exit 1
 fi
+
+SRC_VER="$(sed -n 's/^public let kAppVersion = "\([^"]*\)"/\1/p' "${ROOT_DIR}/src/models/HealthModels.swift" | head -n 1)"
+SRC_BLD="$(sed -n 's/^public let kAppBuildNumber = "\([^"]*\)"/\1/p' "${ROOT_DIR}/src/models/HealthModels.swift" | head -n 1)"
+PLIST_VER="$(plutil -extract CFBundleShortVersionString raw "${ROOT_DIR}/DiskHealthMonitor.app/Contents/Info.plist" 2>/dev/null || echo "")"
+PLIST_BLD="$(plutil -extract CFBundleVersion raw "${ROOT_DIR}/DiskHealthMonitor.app/Contents/Info.plist" 2>/dev/null || echo "")"
+if [[ "${SRC_VER}" == "${PLIST_VER}" ]] && [[ "${SRC_BLD}" == "${PLIST_BLD}" ]]; then
+    echo "  [OK] Info.plist version (${PLIST_VER} Build ${PLIST_BLD}) synchronized with HealthModels.swift"
+else
+    echo "  [FAIL] Version drift: HealthModels=${SRC_VER}/${SRC_BLD} vs Info.plist=${PLIST_VER}/${PLIST_BLD}"
+    exit 1
+fi
+
+codesign --verify --deep --strict "${ROOT_DIR}/DiskHealthMonitor.app"
+echo "  [OK] codesign --verify --deep --strict passed on DiskHealthMonitor.app"
+
+for runtime_file in "${DISK_HEALTH_CONFIG_DIR}/config.json" "${DISK_HEALTH_CONFIG_DIR}/state.json" "${DISK_HEALTH_CONFIG_DIR}/history.json"; do
+    if [[ -f "${runtime_file}" ]]; then
+        PERM="$(stat -f '%Lp' "${runtime_file}")"
+        if [[ "${PERM}" == "600" ]]; then
+            echo "  [OK] $(basename "${runtime_file}") has strict 0600 permissions"
+        else
+            echo "  [FAIL] $(basename "${runtime_file}") has unexpected permissions: ${PERM} (expected 600)"
+            exit 1
+        fi
+    fi
+done
 
 rm -rf "${TEST_SANDBOX_DIR}"
 

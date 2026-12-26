@@ -2,7 +2,7 @@
 
 **Standard:** arc42 Architecture Template (v8.2) & C4 Model-as-Code (Mermaid)  
 **System:** Universal macOS Disk Health Monitor & Telemetry Agent  
-**Version:** `v3.2.0` (Build 15)  
+**Version:** `v3.6.0` (Build 19)  
 **Target Architectures:** Universal Binary (`arm64` Apple Silicon & `x86_64` Intel)  
 **Target Platform:** macOS 13.0 (Ventura) through macOS 15+ (Sequoia)  
 
@@ -408,9 +408,9 @@ flowchart TD
 
 ### 7.2 Release Artifacts Pipeline (`build_and_install.sh`)
 When executed with the `--package` flag, `build_and_install.sh` produces verified distribution artifacts in `dist/`:
-- `DiskHealthMonitor-v3.2.0-macOS-universal.dmg`: Apple Disk Image containing `DiskHealthMonitor.app` and `/Applications` symlink.
-- `DiskHealthMonitor-v3.2.0-macOS-universal.zip`: Compressed application bundle.
-- `disk-health-v3.2.0-cli-universal.tar.gz`: Standalone universal Mach-O CLI binary and installation helper.
+- `DiskHealthMonitor-macOS-universal.dmg`: Apple Disk Image containing `DiskHealthMonitor.app` and `/Applications` symlink (supports optional Developer ID `SIGN_IDENTITY` + `NOTARY_PROFILE` notarization).
+- `DiskHealthMonitor-macOS-universal.zip`: Compressed application bundle.
+- `disk-health-universal`: Signed standalone universal Mach-O CLI binary.
 - `SHA256SUMS.txt`: Cryptographic SHA-256 checksums of all release packages.
 
 ---
@@ -511,8 +511,8 @@ The system architecture is verified across 5 distinct testing tiers certifying e
 ```mermaid
 flowchart TD
     subgraph TestSuite["Automated Verification Suite (tests/run_tests.sh)"]
-        T1["[1/5] C11 / IOKit Bridge Unit Tests<br/>(26 C Tests in test_disk_health_bridge.c)"]
-        T2["[2/5] Swift Core Engine & Domain Unit Tests<br/>(68 Swift Tests in test_core_logic.swift)"]
+        T1["[1/5] C11 / IOKit Bridge Unit Tests<br/>(29 C Tests in test_disk_health_bridge.c; optional --sanitize)"]
+        T2["[2/5] Modular Swift Core Engine Unit Tests<br/>(78 Groups / 912 Assertions in tests/swift/*.swift)"]
         T3["[3/5] CLI Integration & Detachment Tests<br/>(Command-Line Flags & Session Checks)"]
         T4["[4/5] Exporters & Surface Scanner Verification<br/>(JSON, Standalone HTML, F_NOCACHE Scans)"]
         T5["[5/5] Bundle Assets & Layout Integrity<br/>(AppIcon.icns, Info.plist, Logs Directory)"]
@@ -537,8 +537,8 @@ flowchart TD
 
 | Verification Stage | Test Target | Key Assertions & Scenarios | Architectural Guarantee |
 | :---: | :--- | :--- | :--- |
-| **Stage 1** | `test_disk_health_bridge` | Tests 1–26: Registry traversal, APFS pruning & container roles, SATA/USB vs PCIe link speeds, NVMe 128-bit saturation, temperature clamping & HID fallback, 64-entry static cache, libproc I/O & scoped blockers, Dark Wake. | Zero memory leaks in C, balanced `CFRelease`/`IOObjectRelease`. |
-| **Stage 2** | `test_core_logic` | Tests 1–68: 15 pure health rules, atomic 0600 writes, SecretStore state machine, 4096B page-aligned canary with `F_FULLFSYNC`, ParallelDriveProber circuit breaker, ActionRuleEngine, 90d OLS history, OpenMetrics, SubprocessRunner PGID timeout. | Deterministic domain evaluation, acyclic lock hierarchy, thread safety. |
+| **Stage 1** | `test_disk_health_bridge` | Tests 1–29: Registry traversal, APFS pruning & physical-disk container lookup, native ATA/NVMe SMART, HDD rotational detection, 128-bit saturation, `temperatureValid` 0°C handling & HID fallback, 64-entry cache, libproc I/O & CWD blockers, Dark Wake, `DiskThrottleProcess` renice fallback. | Zero memory leaks / UB under ASan + UBSan (`--sanitize`). |
+| **Stage 2** | `tests/swift/*.swift` | 6 modular suites (912 assertions): 16 per-drive rules + fleet rules, `DamagedExtentsRule`, `AlertOutboxStore`, `DiskArbitrationMonitor`, `TimeMachineMonitorService`, schema v2 profiles, `PathSafety`, `SecretStore`, `ParallelDriveProber`, `ActionRuleEngine`, 90d OLS & calendar endurance, dual-stack Bearer-auth `OpenMetricsServer`, `DiagnosticExporter --redact`, `SettingsViewModel`. | Deterministic evaluation, acyclic lock hierarchy, `-strict-concurrency=targeted`. |
 | **Stage 3** | CLI Integration | `--help`, `--version`, `--list-disks`, `--status`, `--all`, `--json`, `--check`, `--watch-mounts`, `--deep`, `POSIX_SPAWN_SETSID` detachment. | Dual-mode bootstrap correctness, deterministic exit status codes (`0`, `1`, `2`). |
 | **Stage 4** | Exporters & Scanners | `--export-config`, `--import-config`, `--export-diagnostics`, `--export-html`, `--surface-scan quick`. | Credential masking, valid HTML/SVG generation, non-destructive media read verification. |
 | **Stage 5** | Packaging Integrity | Directory structure, `assets/AppIcon.icns`, `Info.plist` bundle identifiers. | Clean macOS bundle structure and LaunchAgent compatibility. |

@@ -1,0 +1,1435 @@
+import Foundation
+import Darwin
+import AppKit
+
+func runDiagnosticsAndUITests() {
+    let cfgMgr = ConfigManager.shared
+    let monitor = DiskHealthMonitor.shared
+    let normalSnap = makeSharedNormalSnap()
+    let dummySnap = makeSharedDummyHtmlSnap(from: normalSnap)
+    _ = (cfgMgr, monitor, normalSnap, dummySnap)
+
+    do {
+        print("=== Swift Unit Test 5: DiagnosticExporter JSON Bundle Verification ===")
+        let secretBotToken = "888888:AAH_secret_for_diag_test"
+        cfgMgr.updateConfig { cfg in
+            cfg.targetVolumePath = "/"
+            cfg.targetDeviceQuery = nil
+            cfg.telegramBotToken = secretBotToken
+        }
+        // Write a test log line with both raw and percent-encoded secret tokens to simulate legacy log leakage
+        let encodedBotToken = secretBotToken.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? secretBotToken
+        ConfigManager.shared.log("Simulated old log entry with token: \(secretBotToken) and encoded: \(encodedBotToken)")
+        let diagJSON = DiagnosticExporter.shared.exportDiagnosticReportJSON(snapshot: normalSnap)
+        assertTrue(diagJSON.contains("\"reportVersion\""), "Diagnostic JSON must include reportVersion")
+        assertTrue(diagJSON.contains("\"evaluation\""), "Diagnostic JSON must include evaluation section")
+        assertTrue(diagJSON.contains("\"detectedDevices\""), "Diagnostic JSON must include detectedDevices section")
+        assertTrue(diagJSON.contains("\"recentLogLines\""), "Diagnostic JSON must include recentLogLines section")
+        assertTrue(!diagJSON.contains(secretBotToken), "Diagnostic JSON must never leak raw Telegram Bot Token even if present in health.log")
+        assertTrue(!diagJSON.contains(encodedBotToken), "Diagnostic JSON must never leak percent-encoded Telegram Bot Token")
+        assertTrue(diagJSON.contains("[REDACTED_TOKEN]"), "Diagnostic JSON recentLogLines must contain [REDACTED_TOKEN] placeholder")
+        SecretStore.shared.deleteSecret(forKey: "telegramBotToken")
+        print("  [OK] DiagnosticExporter verified")
+
+
+    }
+
+    do {
+        print("=== Swift Unit Test 21: SettingsViewModel Bot Token Debouncing & Immediate Commit (IMPROVE-V3-08) ===")
+        let vm = SettingsViewModel()
+        let debouncedToken = "123456789:ABC_TEST_TOKEN_\(UUID().uuidString)"
+        vm.updateBotToken(debouncedToken)
+        assertTrue(vm.botToken == debouncedToken, "vm.botToken must immediately reflect updated value in memory")
+
+        // Verify token is NOT written synchronously to SecretStore while typing
+        assertTrue(SecretStore.shared.getSecret(forKey: "telegramBotToken") != debouncedToken, "Debounced token must NOT be written synchronously to SecretStore")
+
+        // Wait 450ms for debounce timer (300ms) to fire
+        Thread.sleep(forTimeInterval: 0.45)
+        assertTrue(SecretStore.shared.getSecret(forKey: "telegramBotToken") == debouncedToken, "Debounced token must be written to SecretStore after debounce timeout")
+
+        // Immediate commit (e.g. Test button or navigation away)
+        let immediateToken = "987654321:XYZ_IMMEDIATE_\(UUID().uuidString)"
+        vm.updateBotToken(immediateToken)
+        vm.commitBotTokenNow(immediateToken)
+        let savedSecret = SecretStore.shared.getSecret(forKey: "telegramBotToken")
+        assertTrue(savedSecret == immediateToken, "SecretStore must contain immediately committed token")
+        assertTrue(ConfigManager.shared.currentConfig.telegramBotToken == "REDACTED_IN_KEYCHAIN", "ConfigManager must redact committed token")
+
+        // Clearing token
+        vm.commitBotTokenNow("")
+        let clearedSecret = SecretStore.shared.getSecret(forKey: "telegramBotToken")
+        assertTrue(clearedSecret == nil, "SecretStore must be cleared when empty token committed")
+        assertTrue(ConfigManager.shared.currentConfig.telegramBotToken.isEmpty, "ConfigManager token must be empty")
+        print("  [OK] SettingsViewModel debouncing and immediate commit verified")
+
+
+    }
+
+    do {
+        print("=== Swift Unit Test 23: Architecture & Version Telemetry Metadata ===")
+        assertTrue(!kAppArchitecture.isEmpty, "kAppArchitecture must not be empty")
+        assertTrue(!kAppArchShort.isEmpty, "kAppArchShort must not be empty")
+        assertTrue(kAppArchShort == "arm64" || kAppArchShort == "x86_64", "kAppArchShort must be either arm64 or x86_64")
+        assertTrue(kAppVersion == "3.6.0", "kAppVersion must match 3.6.0")
+        assertTrue(kAppBuildNumber == "19", "kAppBuildNumber must match 19")
+
+        let diag = DiagnosticExporter.shared.generateDiagnosticReport()
+        guard let sys = diag["system"] as? [String: Any] else {
+            fatalError("system dict missing from diagnostic report")
+        }
+        guard let reportedArch = sys["architecture"] as? String else {
+            fatalError("architecture missing from diagnostic report system info")
+        }
+        assertTrue(reportedArch == kAppArchShort, "Diagnostic system architecture must match kAppArchShort")
+        print("  [OK] Architecture (\(kAppArchShort)) & version metadata verified")
+
+
+    }
+
+    do {
+        print("=== Swift Unit Test 27: LaunchAgent Plist Structure & Verification Target Isolation (IMPROVE-V4-01 & IMPROVE-V4-02) ===")
+        let mockBundleId = "io.github.disk-health-monitor.test"
+        let mockBinary = "/Applications/DiskHealthMonitor.app/Contents/MacOS/DiskHealthMonitor"
+        let mockLogs = "/Users/testuser/.config/disk-health-monitor/logs"
+        let plistDict = SettingsViewModel.makeLaunchAgentPlistDict(bundleId: mockBundleId, binaryPath: mockBinary, logsDir: mockLogs)
+
+        assertTrue(plistDict["Label"] as? String == mockBundleId, "Label must match bundleId")
+        guard let progArgs = plistDict["ProgramArguments"] as? [String] else { fatalError("ProgramArguments missing") }
+        assertTrue(progArgs.count == 2, "ProgramArguments must contain 2 arguments")
+        assertTrue(progArgs[0] == mockBinary, "First argument must be binary path")
+        assertTrue(progArgs[1] == "--menubar", "Second argument must be --menubar")
+        assertTrue(plistDict["WorkingDirectory"] as? String == mockLogs, "WorkingDirectory must match logsDir")
+        assertTrue(plistDict["StandardOutPath"] as? String == "\(mockLogs)/launchd.out.log", "StandardOutPath must be in logsDir")
+        assertTrue(plistDict["StandardErrorPath"] as? String == "\(mockLogs)/launchd.err.log", "StandardErrorPath must be in logsDir")
+        assertTrue(plistDict["ProcessType"] as? String == "Interactive", "ProcessType must be Interactive")
+        assertTrue(plistDict["RunAtLoad"] as? Bool == true, "RunAtLoad must be true")
+        let keepAliveDict = plistDict["KeepAlive"] as? [String: Bool]
+        assertTrue(keepAliveDict?["SuccessfulExit"] == false, "KeepAlive must be ['SuccessfulExit': false] to prevent duplicate respawn loops on clean exit")
+
+        let plistData = try? PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
+        assertTrue(plistData != nil && (plistData?.count ?? 0) > 0, "PropertyListSerialization must generate valid XML data")
+        if let data = plistData,
+           let deserialized = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+            assertTrue(deserialized["Label"] as? String == mockBundleId, "Deserialized Label must match")
+            assertTrue(deserialized["WorkingDirectory"] as? String == mockLogs, "Deserialized WorkingDirectory must match")
+            let desKeepAlive = deserialized["KeepAlive"] as? [String: Bool]
+            assertTrue(desKeepAlive?["SuccessfulExit"] == false, "Deserialized KeepAlive must have SuccessfulExit: false")
+        } else {
+            fatalError("Failed to deserialize generated plist XML")
+        }
+
+        // Verify POSIX flock single-instance lock mechanics, PID writing, and 0600 permissions
+        let testLockPath = "\(NSTemporaryDirectory())test_menubar_\(UUID().uuidString).lock"
+        let fd1 = open(testLockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        assertTrue(fd1 >= 0, "First open on lockfile must succeed")
+        fchmod(fd1, 0o600)
+        assertTrue(flock(fd1, LOCK_EX | LOCK_NB) == 0, "First non-blocking exclusive flock must succeed")
+
+        // Verify PID writing into lockfile
+        ftruncate(fd1, 0)
+        lseek(fd1, 0, SEEK_SET)
+        let pidStr = "\(getpid())\n"
+        _ = pidStr.withCString { ptr in
+            write(fd1, ptr, strlen(ptr))
+        }
+        fsync(fd1)
+        if let writtenData = try? Data(contentsOf: URL(fileURLWithPath: testLockPath)),
+           let writtenStr = String(data: writtenData, encoding: .utf8) {
+            assertTrue(writtenStr == pidStr, "Lockfile must accurately contain active process PID")
+        } else {
+            fatalError("Failed to read PID from test lockfile")
+        }
+
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: testLockPath),
+           let perms = attrs[.posixPermissions] as? NSNumber {
+            assertTrue(perms.intValue == 0o600, "Lockfile must enforce 0600 permissions, got \(String(perms.intValue, radix: 8))")
+        }
+
+        let fd2 = open(testLockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        assertTrue(fd2 >= 0, "Second open on lockfile must succeed")
+        assertTrue(flock(fd2, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK, "Second concurrent flock must fail with EWOULDBLOCK")
+
+        flock(fd1, LOCK_UN)
+        close(fd1)
+        assertTrue(flock(fd2, LOCK_EX | LOCK_NB) == 0, "Second descriptor must acquire flock after first releases")
+        flock(fd2, LOCK_UN)
+        close(fd2)
+        try? FileManager.default.removeItem(atPath: testLockPath)
+
+        // Verify O_NOFOLLOW symlink rejection and target protection (IMPROVE-V8-02)
+        let symTarget = "\(NSTemporaryDirectory())test_target_\(UUID().uuidString).txt"
+        let symLock = "\(NSTemporaryDirectory())test_symlink_\(UUID().uuidString).lock"
+        try? "PROTECTED_TARGET_CONTENT".write(toFile: symTarget, atomically: true, encoding: .utf8)
+        try? FileManager.default.createSymbolicLink(atPath: symLock, withDestinationPath: symTarget)
+
+        let symFd = open(symLock, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        assertTrue(symFd < 0, "open() with O_NOFOLLOW on a symlink must fail")
+        let targetContent = try? String(contentsOfFile: symTarget, encoding: .utf8)
+        assertTrue(targetContent == "PROTECTED_TARGET_CONTENT", "Symlink target contents must remain intact and not truncated")
+
+        try? FileManager.default.removeItem(atPath: symLock)
+        try? FileManager.default.removeItem(atPath: symTarget)
+        print("  [OK] LaunchAgent plist structure, --menubar argument, and XML serialization verified")
+
+
+    }
+
+    do {
+        // =========================================================================
+        // Unit Test 39: Argon Hardening Verification (UAT Edge Cases, Concurrency & Optimizations)
+        // =========================================================================
+        print("=== Swift Unit Test 39: Argon Hardening Verification (Subpath Isolation, Tie-Breaker & Reverse Log Tailer) ===")
+        do {
+            let monitor = DiskHealthMonitor.shared
+
+            // 39a. Multi-Disk Subpaths Scoping (UAT-02): Subpaths must not bleed onto unrelated fleet disks
+            let mockHardening = MockTelemetryProvider()
+            let internalDev = makeMockDiskHardwareMetrics(
+                found: true,
+                bsdName: "disk0",
+                serialNumber: "APPLE_INTERNAL_NVME",
+                vendorName: "Apple",
+                productName: "APPLE SSD AP0256Z",
+                isInternal: true,
+                smartValid: true
+            )
+            let externalDev = makeMockDiskHardwareMetrics(
+                found: true,
+                bsdName: "disk5",
+                serialNumber: "SAMSUNG_T7_DATA",
+                vendorName: "Samsung",
+                productName: "Samsung PSSD T7",
+                isInternal: false,
+                smartValid: true
+            )
+            mockHardening.allDevices = [internalDev, externalDev]
+            mockHardening.hardwareMetricsByQuery["disk0"] = internalDev
+            mockHardening.hardwareMetricsByQuery["disk5"] = externalDev
+            mockHardening.mountPointByBsd["disk0"] = "/"
+            mockHardening.mountPointByBsd["disk5"] = "/Volumes/BackupTarget"
+
+            var fsRoot = FilesystemMountMetrics()
+            fsRoot.isMounted = true
+            fsRoot.mountPoint = "/"
+            fsRoot.totalBytes = 250_000_000_000
+            fsRoot.freeBytes = 150_000_000_000
+
+            var fsExt = FilesystemMountMetrics()
+            fsExt.isMounted = true
+            fsExt.mountPoint = "/Volumes/BackupTarget"
+            fsExt.totalBytes = 1_000_000_000_000
+            fsExt.freeBytes = 800_000_000_000
+
+            mockHardening.filesystemMetricsByMount["/"] = fsRoot
+            mockHardening.filesystemMetricsByMount["/Volumes/BackupTarget"] = fsExt
+            mockHardening.canaryResultOverride = CanaryProbeResult(ok: true, latencyMs: 1.0, error: "")
+
+            ConfigManager.shared.updateConfig {
+                $0.monitorAllDisks = true
+                $0.targetVolumePath = "/Volumes/BackupTarget"
+                $0.requiredSubpaths = ["DedicatedBackups"]
+            }
+
+            let fleetSnap = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, telemetryProvider: mockHardening)
+            let rootSnap = fleetSnap.disks.first(where: { $0.bsdName == "disk0" })
+            let rootHasSubpathIssue = rootSnap?.issues.contains(where: { $0.code == "REQUIRED_PATH_MISSING" }) ?? false
+            assertTrue(!rootHasSubpathIssue, "Root volume '/' must NOT be evaluated for external volume's requiredSubpaths")
+
+            // 39b. Primary Snapshot Tie-Breaker (UAT-03): Lower score wins tie on identical severity
+            func makeArgonTestSnapshot(score: Int, key: String) -> DiskHealthSnapshot {
+                return DiskHealthSnapshot(
+                    timestamp: 1000,
+                    formattedTime: "2026-10-22 10:00:00",
+                    formattedShortTime: "10:00",
+                    overallSeverity: .warning,
+                    healthScore: score,
+                    issues: [HealthIssue(code: "TEST_WARN", severity: .warning, title: "Test Warning", detail: "Detail")],
+                    hardwareFound: true,
+                    vendorName: "Vendor",
+                    productName: "Product",
+                    productRevision: "1.0",
+                    bsdName: "disk1",
+                    serialNumber: key,
+                    usbSerialNumber: key,
+                    interconnectType: "USB",
+                    protocolType: "NVMe",
+                    isInternal: false,
+                    isRemovable: true,
+                    linkSpeedBps: 5_000_000_000,
+                    linkSpeedFormatted: "5 Gbps",
+                    isMounted: true,
+                    mountPoint: "/Volumes/\(key)",
+                    filesystemType: "apfs",
+                    isReadOnly: false,
+                    totalBytes: 500_000_000_000,
+                    freeBytes: 100_000_000_000,
+                    purgeableBytes: 0,
+                    usedBytes: 400_000_000_000,
+                    usedPercent: 80.0,
+                    subpathsStatus: [:],
+                    canaryOk: true,
+                    canaryLatencyMs: 1.0,
+                    canaryError: "",
+                    smartValid: true,
+                    criticalWarning: 0,
+                    temperatureCelsius: 35,
+                    temperatureKelvin: 308,
+                    peakTemperatureCelsius: 35,
+                    availableSpare: 100,
+                    availableSpareThreshold: 10,
+                    percentageUsed: 5,
+                    lifeRemainingPercent: 95,
+                    dataUnitsRead: 100,
+                    dataUnitsWritten: 100,
+                    totalTerabytesRead: 0.05,
+                    totalTerabytesWritten: 0.05,
+                    hostReadCommands: 1000,
+                    hostWriteCommands: 1000,
+                    controllerBusyTime: 10,
+                    powerCycles: 10,
+                    powerOnHours: 100,
+                    unsafeShutdowns: 1,
+                    mediaErrors: 0,
+                    errorInfoLogEntries: 0,
+                    statsValid: true,
+                    sessionBytesRead: 1000,
+                    sessionBytesWritten: 1000,
+                    operationsRead: 10,
+                    operationsWritten: 10,
+                    errorsRead: 0,
+                    errorsWritten: 0,
+                    retriesRead: 0,
+                    retriesWritten: 0,
+                    avgReadLatencyMs: 0.5,
+                    avgWriteLatencyMs: 0.5,
+                    readThroughputMBps: 10.0,
+                    writeThroughputMBps: 10.0,
+                    lastVerifyResult: "Verified OK",
+                    lastVerifyOk: true
+                )
+            }
+
+            let mockSnapA = makeArgonTestSnapshot(score: 85, key: "SN_A")
+            let mockSnapB = makeArgonTestSnapshot(score: 60, key: "SN_B")
+
+            let multiTest = MultiDiskHealthSnapshot(
+                timestamp: 1000,
+                formattedTime: "2026-10-22 10:00:00",
+                formattedShortTime: "10:00",
+                overallSeverity: .warning,
+                worstHealthScore: 60,
+                averageHealthScore: 72,
+                totalIssuesCount: 0,
+                disks: [mockSnapA, mockSnapB]
+            )
+            assertTrue(multiTest.primarySnapshot?.driveKey == "SN_B", "primarySnapshot must select DiskB (score 60) over DiskA (score 85) on tie")
+
+            // 39c. Thread-Safe Drive Selection (SYS-01)
+            let dispatchGroup = DispatchGroup()
+            for i in 0..<10 {
+                dispatchGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    monitor.selectDashboardDrive(key: "KEY_\(i)")
+                    dispatchGroup.leave()
+                }
+            }
+            _ = dispatchGroup.wait(timeout: .now() + 2.0)
+            assertTrue(!monitor.selectedDashboardDriveKey.isEmpty, "selectedDashboardDriveKey must be updated safely")
+
+            // 39d. In-Place Canary Probe (OPT-04)
+            let canaryProbePass = CanaryProbeService.shared.runCanaryCheck(targetMount: NSTemporaryDirectory(), force: true)
+            assertTrue(canaryProbePass.ok, "In-place canary probe on temporary directory must succeed")
+
+            // 39e. Bounded Reverse-Seek Log Tailer (OPT-05)
+            let testLogPath = ConfigManager.shared.logFilePath
+            var testLines: [String] = []
+            for i in 1...250 {
+                testLines.append("2026-10-22T10:00:\(String(format: "%02d", i % 60))Z [INFO] Line \(i) payload data")
+            }
+            let fullLogData = testLines.joined(separator: "\n").data(using: .utf8)!
+            _ = AtomicFileWriter.writeRestricted(data: fullLogData, toPath: testLogPath, permissions: 0o600)
+
+            let diagReport = DiagnosticExporter.shared.generateDiagnosticReport(snapshot: mockSnapA)
+            if let recent = diagReport["recentLogLines"] as? [String] {
+                assertTrue(recent.count == 100, "Diagnostic exporter must capture exactly last 100 lines, got \(recent.count)")
+                assertTrue(recent.last?.contains("Line 250") == true, "Last line must be Line 250")
+            } else {
+                assertTrue(false, "recentLogLines must be an array of strings in diagnostic report")
+            }
+
+            print("  [OK] Subpath isolation, tie-breaker selection, concurrent drive selection, and reverse log tailer verified")
+        }
+
+
+    }
+
+        do {
+            print("=== Swift Unit Test 40: Pass 2 Edge-Case Remediations (UAT2, SYS2, and OPT2) ===")
+
+            // 40a. Sector-Aligned Canary Probe & Read-Only (0400) Orphan Self-Healing (UAT2-01 & UAT2-04)
+            let canaryTestDir = NSTemporaryDirectory() + "canary_orphan_test_\(UUID().uuidString)"
+            try? FileManager.default.createDirectory(atPath: canaryTestDir, withIntermediateDirectories: true)
+            let orphanCanaryPath = (canaryTestDir as NSString).appendingPathComponent(".disk_health_canary_\(getuid())")
+            let staleData = "OLD_STALE_CANARY_BEFORE_CRASH\n".data(using: .utf8)!
+            FileManager.default.createFile(atPath: orphanCanaryPath, contents: staleData, attributes: [.posixPermissions: 0o400])
+
+            let probeRes = CanaryProbeService.shared.runCanaryCheck(targetMount: canaryTestDir, force: true)
+            assertTrue(probeRes.ok, "Canary probe must self-heal 0400 orphaned file on writable mount, got error: \(probeRes.error)")
+
+            // Check file size is >= 512 bytes (sector-padded for FAT32/exFAT direct I/O alignment)
+            let fileAttrs = try? FileManager.default.attributesOfItem(atPath: orphanCanaryPath)
+            let fileSize = (fileAttrs?[.size] as? UInt64) ?? 0
+            assertTrue(fileSize >= 512, "Canary file size must be >= 512 bytes (sector-padded), got \(fileSize)")
+            try? FileManager.default.removeItem(atPath: canaryTestDir)
+
+            // 40b. Persistent Dashboard Drive Selection Across Polling Cycles (UAT2-02 & SYS2-02)
+            monitor.selectDashboardDrive(key: "SERIAL_TEST_DRIVE_PASS2")
+            assertTrue(monitor.selectedDashboardDriveKey == "SERIAL_TEST_DRIVE_PASS2", "selectDashboardDrive must immediately update selectedDashboardDriveKey on main thread")
+
+            // 40c. Brand-New Drive (powerOnHours == 0, smartValid == false) Edge Cases
+            let brandNewUsb = DiskHealthSnapshot(
+                timestamp: 1000,
+                formattedTime: "2026-10-22 12:00:00",
+                formattedShortTime: "12:00",
+                overallSeverity: .healthy,
+                healthScore: 100,
+                issues: [],
+                hardwareFound: true,
+                vendorName: "SanDisk",
+                productName: "Ultra USB 3.0",
+                productRevision: "1.0",
+                bsdName: "disk5",
+                serialNumber: "USB_FLASH_1",
+                usbSerialNumber: "USB_FLASH_1",
+                interconnectType: "USB",
+                protocolType: "USB-MassStorage",
+                isInternal: false,
+                isRemovable: true,
+                linkSpeedBps: 5_000_000_000,
+                linkSpeedFormatted: "5 Gbps",
+                isMounted: true,
+                mountPoint: "/Volumes/SANDISK",
+                filesystemType: "msdos",
+                isReadOnly: false,
+                totalBytes: 32_000_000_000,
+                freeBytes: 30_000_000_000,
+                purgeableBytes: 0,
+                usedBytes: 2_000_000_000,
+                usedPercent: 6.2,
+                subpathsStatus: [:],
+                canaryOk: true,
+                canaryLatencyMs: 2.1,
+                canaryError: "",
+                smartValid: false,
+                criticalWarning: 0,
+                temperatureCelsius: 0,
+                temperatureKelvin: 0,
+                peakTemperatureCelsius: 0,
+                availableSpare: 0,
+                availableSpareThreshold: 0,
+                percentageUsed: 0,
+                lifeRemainingPercent: 100,
+                dataUnitsRead: 0,
+                dataUnitsWritten: 0,
+                totalTerabytesRead: 0.0,
+                totalTerabytesWritten: 0.0,
+                hostReadCommands: 0,
+                hostWriteCommands: 0,
+                controllerBusyTime: 0,
+                powerCycles: 1,
+                powerOnHours: 0,
+                unsafeShutdowns: 0,
+                mediaErrors: 0,
+                errorInfoLogEntries: 0,
+                statsValid: false,
+                sessionBytesRead: 0,
+                sessionBytesWritten: 0,
+                operationsRead: 0,
+                operationsWritten: 0,
+                errorsRead: 0,
+                errorsWritten: 0,
+                retriesRead: 0,
+                retriesWritten: 0,
+                avgReadLatencyMs: 0.0,
+                avgWriteLatencyMs: 0.0,
+                readThroughputMBps: 0.0,
+                writeThroughputMBps: 0.0,
+                lastVerifyResult: "Not run yet",
+                lastVerifyOk: true
+            )
+            assertTrue(brandNewUsb.dailyTerabytesWritten == 0.0, "dailyTerabytesWritten must be 0.0 for USB drive with 0 POH")
+            assertTrue(brandNewUsb.estimatedRemainingLifeFormatted == "N/A", "estimatedRemainingLifeFormatted must be 'N/A' when smartValid is false")
+            assertTrue(!brandNewUsb.avgReadLatencyMs.isNaN && !brandNewUsb.avgReadLatencyMs.isInfinite, "avgReadLatencyMs must be finite")
+            assertTrue(!brandNewUsb.avgWriteLatencyMs.isNaN && !brandNewUsb.avgWriteLatencyMs.isInfinite, "avgWriteLatencyMs must be finite")
+
+            // Brand new NVMe with smartValid == true, powerOnHours == 0
+            let brandNewNvme = DiskHealthSnapshot(
+                timestamp: 1000,
+                formattedTime: "2026-10-22 12:00:00",
+                formattedShortTime: "12:00",
+                overallSeverity: .healthy,
+                healthScore: 100,
+                issues: [],
+                hardwareFound: true,
+                vendorName: "Apple",
+                productName: "APPLE SSD AP0512Z",
+                productRevision: "1.0",
+                bsdName: "disk0",
+                serialNumber: "NEW_NVME_0POH",
+                usbSerialNumber: "NEW_NVME_0POH",
+                interconnectType: "PCI-Express",
+                protocolType: "Apple Fabric / NVMe",
+                isInternal: true,
+                isRemovable: false,
+                linkSpeedBps: 0,
+                linkSpeedFormatted: "PCIe NVMe",
+                isMounted: true,
+                mountPoint: "/",
+                filesystemType: "apfs",
+                isReadOnly: false,
+                totalBytes: 500_000_000_000,
+                freeBytes: 400_000_000_000,
+                purgeableBytes: 0,
+                usedBytes: 100_000_000_000,
+                usedPercent: 20.0,
+                subpathsStatus: [:],
+                canaryOk: true,
+                canaryLatencyMs: 0.4,
+                canaryError: "",
+                smartValid: true,
+                criticalWarning: 0,
+                temperatureCelsius: 35,
+                temperatureKelvin: 308,
+                peakTemperatureCelsius: 35,
+                availableSpare: 100,
+                availableSpareThreshold: 10,
+                percentageUsed: 0,
+                lifeRemainingPercent: 100,
+                dataUnitsRead: 1000,
+                dataUnitsWritten: 1000,
+                totalTerabytesRead: 0.5,
+                totalTerabytesWritten: 0.5,
+                hostReadCommands: 1000,
+                hostWriteCommands: 1000,
+                controllerBusyTime: 10,
+                powerCycles: 2,
+                powerOnHours: 0,
+                unsafeShutdowns: 0,
+                mediaErrors: 0,
+                errorInfoLogEntries: 0,
+                statsValid: true,
+                sessionBytesRead: 1000,
+                sessionBytesWritten: 1000,
+                operationsRead: 10,
+                operationsWritten: 10,
+                errorsRead: 0,
+                errorsWritten: 0,
+                retriesRead: 0,
+                retriesWritten: 0,
+                avgReadLatencyMs: 0.1,
+                avgWriteLatencyMs: 0.1,
+                readThroughputMBps: 1.0,
+                writeThroughputMBps: 1.0,
+                lastVerifyResult: "Verified OK",
+                lastVerifyOk: true
+            )
+            assertTrue(brandNewNvme.dailyTerabytesWritten == 0.0, "dailyTerabytesWritten must be 0.0 for NVMe with 0 POH")
+            assertTrue(brandNewNvme.estimatedRemainingLifeFormatted == "Calibrating (< 24h POH)", "Brand new drive (<24h POH) must report Calibrating status, got \(brandNewNvme.estimatedRemainingLifeFormatted)")
+
+            // 40d. Subprocess Grandchild Termination Safety (SYS2-05 / PROC-02)
+            let timeoutResult = SubprocessRunner.run(
+                executable: "/bin/sleep",
+                arguments: ["5"],
+                timeoutSeconds: 0.2
+            )
+            assertTrue(timeoutResult.timedOut, "SubprocessRunner must time out and terminate long-running child process group")
+            assertTrue(timeoutResult.exitCode == -9, "Timed-out SubprocessRunner run must report exitCode -9")
+
+            print("  [OK] Canary sector-alignment, orphan self-healing, UI drive synchronization, brand-new drive metrics, and child termination verified")
+        }
+
+
+    do {
+        // ====================================================================
+        // Test 49: Non-Blocking Snapshot Lock, Duplicate Bridge Serials & Concurrent Canary (ARGON-01)
+        // ====================================================================
+        do {
+            print("=== Swift Unit Test 49: Non-Blocking Snapshot Lock, Duplicate Bridge Serials & Concurrent Canary (ARGON-01) ===")
+            let monitor = DiskHealthMonitor.shared
+            let mock = MockTelemetryProvider()
+
+            // 49a. Duplicate Non-Placeholder Bridge Serial Disambiguation across fleet
+            let clonedSerial = "RTL9210B_BRIDGE_CLONE"
+            let devA = makeMockDiskHardwareMetrics(found: true, bsdName: "disk10", serialNumber: clonedSerial, isInternal: false, smartValid: true)
+            let devB = makeMockDiskHardwareMetrics(found: true, bsdName: "disk11", serialNumber: clonedSerial, isInternal: false, smartValid: true)
+            mock.allDevices = [devA, devB]
+            mock.mountPointByBsd["disk10"] = "/Volumes/CloneA"
+            mock.mountPointByBsd["disk11"] = "/Volumes/CloneB"
+            mock.filesystemMetrics = FilesystemMountMetrics(
+                isMounted: true,
+                mountPoint: "/Volumes/CloneA",
+                filesystemType: "apfs",
+                isReadOnly: false,
+                totalBytes: 500_000_000_000,
+                freeBytes: 400_000_000_000,
+                purgeableBytes: 0,
+                usedBytes: 100_000_000_000,
+                usedPercent: 20.0
+            )
+
+            ConfigManager.shared.updateConfig {
+                $0.monitorAllDisks = true
+                $0.monitoredTargets = []
+                $0.enableActiveCanary = false
+                $0.enableNativeNotifications = false
+            }
+
+            let fleet = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: true, telemetryProvider: mock)
+            assertTrue(fleet.disks.count == 2, "Both drives with cloned bridge serial must be monitored in fleet")
+            let keys = fleet.disks.map { $0.driveKey }
+            assertTrue(keys.contains("\(clonedSerial)#disk10"), "Drive A must disambiguate driveKey to RTL9210B_BRIDGE_CLONE#disk10")
+            assertTrue(keys.contains("\(clonedSerial)#disk11"), "Drive B must disambiguate driveKey to RTL9210B_BRIDGE_CLONE#disk11")
+            assertTrue(keys[0] != keys[1], "Drive keys must be strictly unique to avoid SwiftUI ID collisions")
+
+            // 49b. Non-blocking snapshotLock verification: reading currentSnapshot / currentMultiSnapshot returns instant copy
+            let snapCopy = monitor.currentSnapshot
+            let multiCopy = monitor.currentMultiSnapshot
+            assertTrue(snapCopy != nil, "currentSnapshot must be accessible via leaf snapshotLock")
+            assertTrue(multiCopy != nil && multiCopy?.disks.count == 2, "currentMultiSnapshot must reflect fleet via snapshotLock")
+
+            // 49c. Concurrent Canary Probe safety on the same mount
+            let group = DispatchGroup()
+            var canaryResults = [CanaryProbeResult]()
+            let canaryLock = NSLock()
+            for _ in 0..<4 {
+                group.enter()
+                DispatchQueue.global().async {
+                    let res = CanaryProbeService.shared.runCanaryCheck(targetMount: "/", force: true)
+                    canaryLock.lock()
+                    canaryResults.append(res)
+                    canaryLock.unlock()
+                    group.leave()
+                }
+            }
+            let waitRes = group.wait(timeout: .now() + 5.0)
+            assertTrue(waitRes == .success, "Concurrent force canary checks on root volume must not deadlock or timeout")
+            assertTrue(canaryResults.count == 4, "All 4 concurrent canary passes must complete cleanly")
+
+            print("  [OK] Duplicate bridge serial disambiguation, snapshotLock leaf isolation, and concurrent canary serialization verified")
+        }
+
+
+    }
+
+    do {
+        // ====================================================================
+        // Test 66: Menu Bar Status Title & Concurrent SMART Contention (BRIDGE-09)
+        // ====================================================================
+        do {
+            print("=== Swift Unit Test 66: Menu Bar Status Title & Concurrent SMART Contention (BRIDGE-09) ===")
+            let smartSnap = DiskHealthSnapshot(
+                timestamp: 1000,
+                formattedTime: "2026-10-30 12:00:00",
+                formattedShortTime: "12:00:00",
+                overallSeverity: .healthy,
+                healthScore: 100,
+                issues: [],
+                hardwareFound: true,
+                vendorName: "Samsung",
+                productName: "PSSD T7",
+                productRevision: "0",
+                bsdName: "disk4",
+                serialNumber: "S6XJNS0X904231D",
+                usbSerialNumber: "S6XJNS0X904231D",
+                interconnectType: "USB",
+                protocolType: "NVMe",
+                isInternal: false,
+                isRemovable: false,
+                linkSpeedBps: 10_000_000_000,
+                linkSpeedFormatted: "10 Gbps",
+                isMounted: true,
+                mountPoint: "/Volumes/T7",
+                filesystemType: "apfs",
+                isReadOnly: false,
+                totalBytes: 1_000_000_000,
+                freeBytes: 500_000_000,
+                usedBytes: 500_000_000,
+                usedPercent: 50.0,
+                subpathsStatus: [:],
+                canaryOk: true,
+                canaryLatencyMs: 2.0,
+                canaryError: "",
+                smartValid: true,
+                criticalWarning: 0,
+                temperatureCelsius: 27,
+                peakTemperatureCelsius: 41,
+                availableSpare: 100,
+                availableSpareThreshold: 10,
+                percentageUsed: 0,
+                lifeRemainingPercent: 100,
+                totalTerabytesRead: 1.0,
+                totalTerabytesWritten: 5.66,
+                powerCycles: 10,
+                powerOnHours: 100,
+                unsafeShutdowns: 0,
+                mediaErrors: 0,
+                errorInfoLogEntries: 0,
+                statsValid: true,
+                sessionBytesRead: 0,
+                sessionBytesWritten: 0,
+                operationsRead: 0,
+                operationsWritten: 0,
+                errorsRead: 0,
+                errorsWritten: 0,
+                retriesRead: 0,
+                retriesWritten: 0,
+                avgReadLatencyMs: 0.5,
+                avgWriteLatencyMs: 0.5,
+                readThroughputMBps: 0.0,
+                writeThroughputMBps: 0.0,
+                lastVerifyResult: "Not run yet",
+                lastVerifyOk: true
+            )
+            let singleMulti = MultiDiskHealthSnapshot(
+                timestamp: 1000,
+                formattedTime: "2026-10-30 12:00:00",
+                formattedShortTime: "12:00:00",
+                overallSeverity: .healthy,
+                worstHealthScore: 100,
+                averageHealthScore: 100,
+                totalIssuesCount: 0,
+                disks: [smartSnap]
+            )
+            let titleWithSmart = AppDelegate.formatStatusBarTitle(for: singleMulti)
+            assertTrue(titleWithSmart == " T7 27°C", "Expected ' T7 27°C' for SMART-valid single drive, got '\(titleWithSmart)'")
+
+            // Simulate concurrent menu open (listAllDevices + evaluateAllMonitoredDisks)
+            let baselineDevs = IOKitTelemetryProvider.shared.listAllDevices(maxCount: 16)
+            let hasAnySmart = baselineDevs.contains(where: { $0.smartValid })
+            if hasAnySmart {
+                let group = DispatchGroup()
+                let lock = NSLock()
+                var droppedSmart = false
+                for _ in 0..<4 {
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let devs = IOKitTelemetryProvider.shared.listAllDevices(maxCount: 16)
+                        if !devs.contains(where: { $0.smartValid }) {
+                            lock.lock()
+                            droppedSmart = true
+                            lock.unlock()
+                        }
+                        group.leave()
+                    }
+                }
+                group.wait()
+                assertTrue(!droppedSmart, "Concurrent listAllDevices calls must not drop smartValid due to kIOReturnNotPermitted contention")
+            }
+
+            print("  [OK] Menu bar status title formatting and concurrent SMART contention guard verified")
+        }
+
+
+    }
+
+    do {
+        print("=== Swift Unit Test 67: v3.2 Features: Controller Quarantine, Bad Extent Propagation, OpenMetrics & 90d Retention ===")
+        do {
+            // 67a. ControllerQuarantineRule & IO_CONTROLLER_UNRESPONSIVE (-55)
+            let cfg = ConfigManager.shared.currentConfig
+            let fsMetrics = FilesystemMountMetrics(
+                isMounted: true,
+                mountPoint: "/Volumes/QuarantinedDrive",
+                filesystemType: "apfs",
+                isReadOnly: false,
+                totalBytes: 1000000000,
+                freeBytes: 500000000,
+                purgeableBytes: 0,
+                usedBytes: 500000000,
+                usedPercent: 50.0
+            )
+            let qCtx = HealthEvaluationContext(
+                nowTs: 1000,
+                config: cfg,
+                hardware: DiskHardwareMetrics(),
+                linkSpeedFormatted: "10 Gbps",
+                interconnect: "USB",
+                mountToInspect: "/Volumes/QuarantinedDrive",
+                filesystem: fsMetrics,
+                subpathsStatus: [:],
+                canaryOk: false,
+                canaryLatencyMs: 3000.0,
+                canaryError: "CONTROLLER_UNRESPONSIVE_CIRCUIT_OPEN",
+                avgReadLatMs: 0.0,
+                avgWriteLatMs: 0.0,
+                inWakeGrace: false,
+                hostThermalState: .nominal,
+                driveState: DriveBaselineState(),
+                recentTemperatureSamples: [],
+                apfsContainer: nil,
+                isControllerUnresponsive: true
+            )
+            let qRule = ControllerQuarantineRule()
+            let qOutcome = qRule.evaluate(context: qCtx)
+            assertTrue(qOutcome.scorePenalty == 55, "Expected -55 score penalty for unresponsive controller, got \(qOutcome.scorePenalty)")
+            assertTrue(qOutcome.issues.contains(where: { $0.code == "IO_CONTROLLER_UNRESPONSIVE" }), "Expected IO_CONTROLLER_UNRESPONSIVE issue")
+            assertTrue(StandardHealthRulePipeline.defaultRules.count >= 16, "Standard pipeline must contain at least 16 rules including ControllerQuarantineRule and DamagedExtentsRule")
+
+            // 67b. OpenMetrics / Prometheus Exporter v3.2 Telemetry
+            let promMetrics = OpenMetricsServer.shared.generatePrometheusMetrics()
+            assertTrue(promMetrics.contains("disk_health_score"), "Must contain disk_health_score")
+            assertTrue(promMetrics.contains("disk_total_terabytes_written"), "Must contain disk_total_terabytes_written")
+            assertTrue(promMetrics.contains("disk_total_terabytes_read"), "Must contain disk_total_terabytes_read")
+            assertTrue(promMetrics.contains("disk_power_on_hours"), "Must contain disk_power_on_hours")
+            assertTrue(promMetrics.contains("disk_bus_phy_errors_total"), "Must contain disk_bus_phy_errors_total")
+            assertTrue(promMetrics.contains("disk_bus_resets_total"), "Must contain disk_bus_resets_total")
+            assertTrue(promMetrics.contains("disk_canary_latency_ms"), "Must contain disk_canary_latency_ms")
+            assertTrue(promMetrics.contains("disk_canary_ok"), "Must contain disk_canary_ok")
+            assertTrue(promMetrics.contains("disk_rolling_30d_tbw_per_day"), "Must contain disk_rolling_30d_tbw_per_day")
+            assertTrue(promMetrics.contains("disk_p95_write_latency_ms"), "Must contain disk_p95_write_latency_ms")
+            assertTrue(OpenMetricsServer.defaultPort == 9102, "Default server port must be 9102")
+            assertTrue(ConfigManager.shared.currentConfig.metricsServerPort == 9102, "Config default server port must be 9102")
+
+            // 67c. Damaged Extent Telemetry in DiagnosticExporter
+            var mockSnap = DiskHealthMonitor.shared.evaluateHealth(forceCanary: false, allowNotifications: false, persistState: false)
+            mockSnap.busErrorCount = 3
+            mockSnap.busResetCount = 1
+            mockSnap.damagedExtents = [
+                DamagedPhysicalExtent(filePath: "/Volumes/Test/corrupt.bin", logicalOffset: 4096, physicalLbaOffset: 0x100000, contiguousBytes: 8192, errorCode: 5)
+            ]
+            let diagJson = DiagnosticExporter.shared.generateDiagnosticReport(snapshot: mockSnap)
+            guard let extList = diagJson["damagedExtents"] as? [[String: Any]], !extList.isEmpty else {
+                fatalError("damagedExtents list missing from diagnostic JSON")
+            }
+            assertTrue(extList.count == 1, "Expected 1 damaged extent in diagnostic JSON")
+            assertTrue(extList[0]["filePath"] as? String == "/Volumes/Test/corrupt.bin", "Extent file path mismatch")
+
+            let diagHtml = DiagnosticExporter.shared.exportDiagnosticReportHTML(snapshot: mockSnap)
+            assertTrue(diagHtml.contains("Pinpointed Bad Extents (Physical LBA Mapping)"), "HTML report must render Bad Extents card")
+            assertTrue(diagHtml.contains("corrupt.bin"), "HTML report must list corrupt.bin")
+            assertTrue(diagHtml.contains("0x100000"), "HTML report must list physical LBA 0x100000")
+
+            mockSnap.apfsContainer = ApfsContainerFleetMetrics(
+                containerBsd: "disk3",
+                totalCapacityBytes: 1_000_000_000,
+                freeSpaceBytes: 500_000_000,
+                volumes: [
+                    ApfsVolumeRoleMetrics(bsdName: "disk3s1", name: "Macintosh HD", role: "System", totalBytes: 1_000_000_000, usedBytes: 10_000_000, freeBytes: 500_000_000, isEncrypted: false)
+                ]
+            )
+            let diagJsonWithApfs = DiagnosticExporter.shared.generateDiagnosticReport(snapshot: mockSnap)
+            assertTrue(diagJsonWithApfs["apfsContainer"] != nil, "Diagnostic JSON must include apfsContainer")
+            let diagHtmlWithApfs = DiagnosticExporter.shared.exportDiagnosticReportHTML(snapshot: mockSnap)
+            assertTrue(diagHtmlWithApfs.contains("APFS Container Pool"), "HTML report must render APFS Container Pool")
+
+            let sleepRule = ActionRule(
+                name: "Sleep Shield Test",
+                scope: .allDrives,
+                triggerMetric: .systemWillSleep,
+                conditionOperator: .greaterThanOrEqual,
+                thresholdValue: 1.0,
+                actionType: .preSleepShield
+            )
+            let (awakeMatch, _) = ActionRuleEngine.evaluateRuleCondition(
+                rule: sleepRule,
+                snapshot: mockSnap,
+                isSleepNotificationEvent: false
+            )
+            assertTrue(awakeMatch == false, ".systemWillSleep condition must NOT match during normal awake evaluation")
+            let (sleepMatch, _) = ActionRuleEngine.evaluateRuleCondition(
+                rule: sleepRule,
+                snapshot: mockSnap,
+                isSleepNotificationEvent: true
+            )
+            assertTrue(sleepMatch == true, ".systemWillSleep condition MUST match during kernel sleep notification")
+
+            // 67d. TelemetryHistoryStore 90-Day Retention Compaction
+            let tmpHistoryFile = "\(ConfigManager.shared.configDir)/history/test_retention_drive.jsonl"
+            try? FileManager.default.createDirectory(atPath: "\(ConfigManager.shared.configDir)/history", withIntermediateDirectories: true)
+            let nowTs = Date().timeIntervalSince1970
+            let oldTs = nowTs - (120.0 * 86400.0) // 120 days ago
+            let recentTs = nowTs - (5.0 * 86400.0) // 5 days ago
+
+            let pOld = TelemetryHistoryPoint(timestamp: oldTs, overallSeverity: .healthy, healthScore: 100, temperatureCelsius: 25, freeBytes: 1000, usedPercent: 10, totalTerabytesWritten: 1, avgReadLatencyMs: 1, avgWriteLatencyMs: 1)
+            let pRecent = TelemetryHistoryPoint(timestamp: recentTs, overallSeverity: .healthy, healthScore: 100, temperatureCelsius: 25, freeBytes: 1000, usedPercent: 10, totalTerabytesWritten: 2, avgReadLatencyMs: 1, avgWriteLatencyMs: 1)
+            let enc = JSONEncoder()
+            if let dOld = try? enc.encode(pOld), let dRecent = try? enc.encode(pRecent),
+               let sOld = String(data: dOld, encoding: .utf8), let sRecent = String(data: dRecent, encoding: .utf8) {
+                // Populate file with padding to exceed compaction threshold
+                var fileContent = sOld + "\n" + sRecent + "\n"
+                while fileContent.utf8.count < 130 * 1024 {
+                    fileContent += sOld + "\n"
+                }
+                fileContent += sRecent + "\n"
+                try? fileContent.write(toFile: tmpHistoryFile, atomically: true, encoding: .utf8)
+                TelemetryHistoryStore.shared.pruneArchiveFileIfNeeded(filePath: tmpHistoryFile, nowTs: nowTs)
+
+                let compacted = (try? String(contentsOfFile: tmpHistoryFile, encoding: .utf8)) ?? ""
+                let compactedLines = compacted.split(separator: "\n")
+                // All kept lines should be >= cutoffTs
+                let cutoff = nowTs - (90.0 * 86400.0)
+                let allKeptRecent = compactedLines.allSatisfy { line in
+                    if let d = line.data(using: .utf8), let pt = try? JSONDecoder().decode(TelemetryHistoryPoint.self, from: d) {
+                        return pt.timestamp >= cutoff
+                    }
+                    return false
+                }
+                assertTrue(allKeptRecent, "Compacted archive must contain only points within 90 days")
+                try? FileManager.default.removeItem(atPath: tmpHistoryFile)
+            }
+
+            // 67e. SubprocessResult combinedOutput
+            let resSuccess = SubprocessResult(exitCode: 0, stdout: "diskutil unmount successful", stderr: "", timedOut: false)
+            assertTrue(resSuccess.combinedOutput == "diskutil unmount successful", "combinedOutput must return stdout when stderr is empty")
+            let resFailure = SubprocessResult(exitCode: 1, stdout: "", stderr: "Volume could not be unmounted", timedOut: false)
+            assertTrue(resFailure.combinedOutput == "Volume could not be unmounted", "combinedOutput must return stderr when stdout is empty")
+
+            // 67f. ParallelDriveProber Integration, SurfaceScannerService Isolation, Blocker Termination & NoteSystemWillSleep
+            let mockProv = MockTelemetryProvider()
+            mockProv.filesystemMetrics = FilesystemMountMetrics(
+                isMounted: true,
+                mountPoint: "/Volumes/MockVol",
+                filesystemType: "apfs",
+                isReadOnly: false,
+                totalBytes: 1_000_000_000,
+                freeBytes: 500_000_000,
+                purgeableBytes: 0,
+                usedBytes: 500_000_000,
+                usedPercent: 50.0
+            )
+            let pt1 = DriveProbeTarget(driveKey: "disk99", mountPath: "/Volumes/MockVol", isInternal: false, runCanary: true)
+            let probeRes = ParallelDriveProber.shared.probeAll(
+                targets: [pt1],
+                forceCanary: true,
+                isSystemSleeping: false,
+                nowTs: nowTs,
+                timeoutSeconds: 2.0,
+                telemetry: mockProv
+            )
+            assertTrue(probeRes["disk99"] != nil, "ParallelDriveProber must return result for disk99")
+            assertTrue(probeRes["disk99"]?.fsMetrics.isMounted == true, "Probe result must reflect mock filesystem mount")
+            assertTrue(probeRes["disk99"]?.canaryResult?.ok == true, "Probe result must reflect mock canary probe ok")
+            assertTrue(probeRes["disk99"]?.timedOut == false, "Probe must not time out for mock provider")
+
+            let sss = SurfaceScannerService.shared
+            let extentsA = sss.damagedExtents(forMount: "/Volumes/DriveA")
+            let extentsB = sss.damagedExtents(forMount: "/Volumes/DriveB_Healthy")
+            assertTrue(extentsA.isEmpty, "DriveA should have empty extents initially")
+            assertTrue(extentsB.isEmpty, "DriveB must have empty extents (no fallback to another drive)")
+
+            let safeBlocker = OpenFileBlocker(pid: 99999, processName: "unresponsive_app", filePath: "/Volumes/External/data.raw", fd: 4)
+            let systemBlocker = OpenFileBlocker(pid: 1, processName: "launchd", filePath: "/Volumes/External/data.raw", fd: 4)
+            let finderBlocker = OpenFileBlocker(pid: 500, processName: "Finder", filePath: "/Volumes/External/data.raw", fd: 4)
+            let rootMountBlocker = OpenFileBlocker(pid: 99999, processName: "unresponsive_app", filePath: "/etc/hosts", fd: 4)
+
+            assertTrue(OpenFileBlockerInspector.canSafelyTerminate(blocker: safeBlocker, mountPath: "/Volumes/External") == false, "Non-existent PID 99999 must fail kill(0) permission check")
+            assertTrue(OpenFileBlockerInspector.canSafelyTerminate(blocker: systemBlocker, mountPath: "/Volumes/External") == false, "PID 1 (launchd) must be rejected")
+            assertTrue(OpenFileBlockerInspector.canSafelyTerminate(blocker: finderBlocker, mountPath: "/Volumes/External") == false, "Finder must be protected")
+            assertTrue(OpenFileBlockerInspector.canSafelyTerminate(blocker: rootMountBlocker, mountPath: "/") == false, "Root mount '/' must be protected from termination")
+            let zeroStartBlocker = OpenFileBlocker(pid: ProcessInfo.processInfo.processIdentifier, processName: "test_core_logic", filePath: "/Volumes/External/data.raw", fd: 4, startTimeSec: 0, isTerminatable: true)
+            assertTrue(OpenFileBlockerInspector.canSafelyTerminate(blocker: zeroStartBlocker, mountPath: "/Volumes/External") == false, "Blocker missing startTimeSec (> 0) must fail closed against PID reuse")
+
+            DiskHealthMonitor.shared.noteSystemWillSleep()
+            DiskHealthMonitor.shared.noteSystemWillSleep()
+            DiskHealthMonitor.shared.noteSystemDidWake()
+
+            assertTrue(OpenMetricsServer.defaultPort == 9102, "OpenMetricsServer.defaultPort must be 9102")
+
+            print("  [OK] v3.2 Controller Quarantine, Bad Extents, OpenMetrics & 90d Retention verified")
+            print("  [OK] v3.2 ParallelDriveProber integration, Extent isolation, Blocker safety & Sleep deduplication verified")
+        }
+
+
+    }
+
+    do {
+        // ====================================================================
+        // Test 68: v3.2 Architecture Hardening & Post-Refactor Regressions
+        // ====================================================================
+        print("=== Swift Unit Test 68: v3.2 Architecture Hardening & Post-Refactor Regressions ===")
+        do {
+            // 68a. Decoupled HID temperature visibility vs SMART validity + ThermalAndSpikeRule
+            func makeSampleSnapshot(
+                smartValid: Bool,
+                tempC: Int,
+                isInternal: Bool = true,
+                bsdName: String = "disk9",
+                serialNumber: String = "TEST_KEY",
+                timestamp: TimeInterval = 2000,
+                totalTerabytesWritten: Double = 2.0,
+                avgWriteLatencyMs: Double = 0.5
+            ) -> DiskHealthSnapshot {
+                return DiskHealthSnapshot(
+                    timestamp: timestamp,
+                    formattedTime: "2026-11-13 12:00:00",
+                    formattedShortTime: "12:00:00",
+                    overallSeverity: .healthy,
+                    healthScore: 100,
+                    issues: [],
+                    hardwareFound: true,
+                    vendorName: "Apple",
+                    productName: "Internal SSD",
+                    productRevision: "0",
+                    bsdName: bsdName,
+                    serialNumber: serialNumber,
+                    usbSerialNumber: "",
+                    interconnectType: "NVMe",
+                    protocolType: "NVMe",
+                    isInternal: isInternal,
+                    isRemovable: !isInternal,
+                    linkSpeedBps: 0,
+                    linkSpeedFormatted: "PCIe",
+                    isMounted: true,
+                    mountPoint: isInternal ? "/" : "/Volumes/Ext",
+                    filesystemType: "apfs",
+                    isReadOnly: false,
+                    totalBytes: 1_000_000_000,
+                    freeBytes: 500_000_000,
+                    usedBytes: 500_000_000,
+                    usedPercent: 50.0,
+                    subpathsStatus: [:],
+                    canaryOk: true,
+                    canaryLatencyMs: 1.0,
+                    canaryError: "",
+                    smartValid: smartValid,
+                    criticalWarning: 0,
+                    temperatureCelsius: tempC,
+                    peakTemperatureCelsius: tempC,
+                    availableSpare: 100,
+                    availableSpareThreshold: 10,
+                    percentageUsed: 0,
+                    lifeRemainingPercent: 100,
+                    totalTerabytesRead: 1.0,
+                    totalTerabytesWritten: totalTerabytesWritten,
+                    powerCycles: 1,
+                    powerOnHours: 100,
+                    unsafeShutdowns: 0,
+                    mediaErrors: 0,
+                    errorInfoLogEntries: 0,
+                    statsValid: true,
+                    sessionBytesRead: 0,
+                    sessionBytesWritten: 0,
+                    operationsRead: 0,
+                    operationsWritten: 0,
+                    errorsRead: 0,
+                    errorsWritten: 0,
+                    retriesRead: 0,
+                    retriesWritten: 0,
+                    avgReadLatencyMs: 0.5,
+                    avgWriteLatencyMs: avgWriteLatencyMs,
+                    readThroughputMBps: 0.0,
+                    writeThroughputMBps: 0.0,
+                    lastVerifyResult: "OK",
+                    lastVerifyOk: true
+                )
+            }
+
+            let hidOnlySnap = makeSampleSnapshot(smartValid: false, tempC: 36)
+            assertTrue(hidOnlySnap.hasTemperature == true, "HID die temperature must set hasTemperature even when smartValid == false")
+
+            var hidWarnHw = DiskHardwareMetrics()
+            hidWarnHw.smartValid = false
+            hidWarnHw.temperatureCelsius = 52
+            var hidCfg = DiskHealthConfig()
+            hidCfg.tempWarningCelsius = 48
+            hidCfg.tempCriticalCelsius = 60
+            let dummyFs = FilesystemMountMetrics(
+                isMounted: true,
+                mountPoint: "/",
+                filesystemType: "apfs",
+                isReadOnly: false,
+                totalBytes: 1_000_000_000,
+                freeBytes: 500_000_000,
+                purgeableBytes: 0,
+                usedBytes: 500_000_000,
+                usedPercent: 50.0
+            )
+            let hidCtx = HealthEvaluationContext(
+                nowTs: 2000,
+                config: hidCfg,
+                hardware: hidWarnHw,
+                linkSpeedFormatted: "PCIe",
+                interconnect: "NVMe",
+                mountToInspect: "/",
+                filesystem: dummyFs,
+                subpathsStatus: [:],
+                canaryOk: true,
+                canaryLatencyMs: 1.0,
+                canaryError: "",
+                avgReadLatMs: 0.0,
+                avgWriteLatMs: 0.0,
+                inWakeGrace: false,
+                hostThermalState: .nominal,
+                driveState: DriveBaselineState(),
+                recentTemperatureSamples: [],
+                apfsContainer: nil,
+                isControllerUnresponsive: false
+            )
+            let thermalOutcome = ThermalAndSpikeRule().evaluate(context: hidCtx)
+            assertTrue(thermalOutcome.issues.contains(where: { $0.code == "TEMP_WARNING" }), "ThermalAndSpikeRule must alert on unprivileged HID die temperature when above warning threshold")
+
+            // 68b. .systemWillSleep non-numeric trigger summary & simulation behavior
+            assertTrue(ActionTriggerMetric.systemWillSleep.usesNumericThreshold == false, ".systemWillSleep must not use numeric thresholds")
+            let sleepRuleDesc = ActionRule(
+                name: "Pre-Sleep Drain",
+                scope: .externalOnly,
+                triggerMetric: .systemWillSleep,
+                conditionOperator: .greaterThanOrEqual,
+                thresholdValue: 1.0,
+                actionType: .preSleepShield
+            )
+            assertTrue(!sleepRuleDesc.conditionSummary.contains(">="), "Non-numeric sleep trigger summary must omit numeric comparator")
+            let awakeOnlySnap = makeSampleSnapshot(smartValid: true, tempC: 30, isInternal: false)
+            let simSleepRec = DiskHealthMonitor.shared.simulateActionRule(
+                sleepRuleDesc,
+                on: awakeOnlySnap,
+                executeLive: false,
+                persistAuditRecord: false
+            )
+            assertTrue(simSleepRec.triggerReason.contains("System power pre-sleep event triggered"), "simulateActionRule for .systemWillSleep must synthesize sleep event trigger reason, got '\(simSleepRec.triggerReason)'")
+
+            // 68c. BusSignalIntegrityRule defers baseline capture when baselineBusErrors == nil
+            var unbaselinedHw = DiskHardwareMetrics()
+            unbaselinedHw.busErrorCount = 12
+            unbaselinedHw.busResetCount = 2
+            let busOutcomeNil = BusSignalIntegrityRule().evaluate(context: HealthEvaluationContext(
+                nowTs: 2100,
+                config: hidCfg,
+                hardware: unbaselinedHw,
+                linkSpeedFormatted: "10 Gbps",
+                interconnect: "USB",
+                mountToInspect: "/Volumes/Ext",
+                filesystem: dummyFs,
+                subpathsStatus: [:],
+                canaryOk: true,
+                canaryLatencyMs: 1.0,
+                canaryError: "",
+                avgReadLatMs: 0.0,
+                avgWriteLatMs: 0.0,
+                inWakeGrace: false,
+                hostThermalState: .nominal,
+                driveState: DriveBaselineState(),
+                recentTemperatureSamples: [],
+                apfsContainer: nil,
+                isControllerUnresponsive: false
+            ))
+            assertTrue(busOutcomeNil.issues.isEmpty, "BusSignalIntegrityRule must capture baseline cleanly when baselineBusErrors is nil")
+
+            // 68d. OpenFileBlocker startTimeSec / isTerminatable defaults
+            let defaultBlocker = OpenFileBlocker(pid: 4242, processName: "worker", filePath: "/Volumes/Ext/file", fd: 5)
+            assertTrue(defaultBlocker.startTimeSec == 0, "OpenFileBlocker startTimeSec must default to 0")
+            assertTrue(defaultBlocker.isTerminatable == false, "OpenFileBlocker isTerminatable must default fail-closed to false")
+
+            // 68e. ConfigManager env mapping for metrics server & pre-sleep shield
+            let envCfg = ConfigManager.applyEnvironmentVariables(
+                into: DiskHealthConfig(),
+                env: [
+                    "DISK_HEALTH_METRICS_SERVER": "true",
+                    "DISK_HEALTH_METRICS_PORT": "9205",
+                    "DISK_HEALTH_PRE_SLEEP_SHIELD": "true"
+                ]
+            )
+            assertTrue(envCfg.metricsServerEnabled == true, "DISK_HEALTH_METRICS_SERVER env must enable metricsServerEnabled")
+            assertTrue(envCfg.metricsServerPort == 9205, "DISK_HEALTH_METRICS_PORT env must set metricsServerPort")
+            assertTrue(envCfg.preSleepShieldEnabled == true, "DISK_HEALTH_PRE_SLEEP_SHIELD env must enable preSleepShieldEnabled")
+
+            // 68f. MockTelemetryProvider.isDarkWakeActive propagation through ParallelDriveProber
+            let darkMock = MockTelemetryProvider()
+            darkMock.darkWakeActive = true
+            darkMock.filesystemMetrics = FilesystemMountMetrics(
+                isMounted: true, mountPoint: "/Volumes/DarkExt", filesystemType: "apfs", isReadOnly: false,
+                totalBytes: 1_000_000_000, freeBytes: 500_000_000, purgeableBytes: 0, usedBytes: 500_000_000, usedPercent: 50.0
+            )
+            let darkRes = ParallelDriveProber.shared.probeAll(
+                targets: [DriveProbeTarget(driveKey: "darkDisk1", mountPath: "/Volumes/DarkExt", isInternal: false, runCanary: true)],
+                forceCanary: true,
+                isSystemSleeping: false,
+                nowTs: Date().timeIntervalSince1970,
+                timeoutSeconds: 2.0,
+                telemetry: darkMock
+            )
+            assertTrue(darkRes["darkDisk1"]?.canaryResult == nil && darkRes["darkDisk1"]?.timedOut == false, "ParallelDriveProber must defer external canary probes during Dark Wake (canaryResult == nil)")
+
+            // 68g. TelemetryHistoryStore isolated 90-day hourly JSONL forecast merge
+            let tmpDir68 = NSTemporaryDirectory()
+            let isoHistFile = (tmpDir68 as NSString).appendingPathComponent("dhm_test68_\(ProcessInfo.processInfo.processIdentifier)_history.json")
+            let isoArchDir = "\(isoHistFile).archive"
+            defer {
+                try? FileManager.default.removeItem(atPath: isoHistFile)
+                try? FileManager.default.removeItem(atPath: isoArchDir)
+            }
+            let isoStore = TelemetryHistoryStore(customFilePath: isoHistFile)
+            let nowEpoch = Date().timeIntervalSince1970
+            try FileManager.default.createDirectory(atPath: isoArchDir, withIntermediateDirectories: true)
+            let pArchive1 = TelemetryHistoryPoint(timestamp: nowEpoch - (20.0 * 86400.0), overallSeverity: .healthy, healthScore: 100, temperatureCelsius: 30, freeBytes: 100, usedPercent: 10, totalTerabytesWritten: 10.0, avgReadLatencyMs: 1, avgWriteLatencyMs: 1.0)
+            let pArchive2 = TelemetryHistoryPoint(timestamp: nowEpoch - (10.0 * 86400.0), overallSeverity: .healthy, healthScore: 100, temperatureCelsius: 34, freeBytes: 100, usedPercent: 10, totalTerabytesWritten: 20.0, avgReadLatencyMs: 1, avgWriteLatencyMs: 2.0)
+            let d1 = try JSONEncoder().encode(pArchive1)
+            let d2 = try JSONEncoder().encode(pArchive2)
+            let s1 = String(data: d1, encoding: .utf8)!
+            let s2 = String(data: d2, encoding: .utf8)!
+            let archFile68 = "\(isoArchDir)/SERIAL_TEST68.jsonl"
+            try (s1 + "\n" + s2 + "\n").write(toFile: archFile68, atomically: true, encoding: .utf8)
+            assertTrue(FileManager.default.fileExists(atPath: archFile68), "Archive seed file must exist at \(archFile68)")
+            let snap68 = makeSampleSnapshot(
+                smartValid: true,
+                tempC: 35,
+                bsdName: "disk68",
+                serialNumber: "SERIAL_TEST68",
+                timestamp: nowEpoch,
+                totalTerabytesWritten: 30.0,
+                avgWriteLatencyMs: 3.0
+            )
+            assertTrue(snap68.driveKey == "SERIAL_TEST68", "Expected driveKey SERIAL_TEST68, got \(snap68.driveKey)")
+            isoStore.recordSnapshot(snap68, force: true, persistToDisk: true)
+            let forecast68 = isoStore.computeRollingForecasts(for: snap68)
+            assertTrue(forecast68.rolling30dTBPerDay > 0.9 && forecast68.rolling30dTBPerDay < 1.1, "30-day rolling TBW/day regression should compute ~1.0 TB/day from 90d hourly archive, got \(forecast68.rolling30dTBPerDay)")
+
+            print("  [OK] v3.2 Architecture Hardening & Post-Refactor Regressions verified")
+        } catch {
+            assertTrue(false, "Test 68 threw unexpected error: \(error)")
+        }
+
+
+    }
+
+    do {
+        // ====================================================================
+        // Test 69: End-to-End Code Review Hardening Regressions
+        // ====================================================================
+        do {
+            print("=== Swift Unit Test 69: End-to-End Code Review Hardening Regressions ===")
+
+            // 69a. Resilient decodeIfPresent for legacy ActionRule & DiskHealthSnapshot payloads
+            let legacyRuleJSON = """
+            {"name":"Legacy Thermal Rule","triggerMetric":"TEMP_CELSIUS","thresholdValue":55,"cooldownSeconds":9999999,"actionType":"SEND_NOTIFICATION"}
+            """.data(using: .utf8)!
+            let decodedRule = try JSONDecoder().decode(ActionRule.self, from: legacyRuleJSON)
+            assertTrue(decodedRule.name == "Legacy Thermal Rule", "Legacy ActionRule name must decode")
+            assertTrue(decodedRule.cooldownSeconds <= 604_800, "Legacy ActionRule cooldown must clamp to <= 604800s, got \(decodedRule.cooldownSeconds)")
+            assertTrue(decodedRule.scope == .allDrives, "Legacy ActionRule missing scope must default to .allDrives")
+
+            let legacySnapJSON = """
+            {"timestamp":1700000000,"productName":"LegacySSD","bsdName":"disk9","serialNumber":"LEG123","overallSeverity":"HEALTHY","healthScore":100}
+            """.data(using: .utf8)!
+            let decodedSnap = try JSONDecoder().decode(DiskHealthSnapshot.self, from: legacySnapJSON)
+            assertTrue(decodedSnap.productName == "LegacySSD" && decodedSnap.driveKey == "LEG123", "Legacy DiskHealthSnapshot must decode with synthesized driveKey")
+            assertTrue(decodedSnap.damagedExtents.isEmpty && decodedSnap.apfsContainer == nil, "Legacy DiskHealthSnapshot missing optional collections must default cleanly")
+
+            // 69b. Exact redacted placeholder check & non-finite Double sanitization
+            assertTrue(ConfigManager.isRealSecretToken("123456:myProtectedSecretToken"), "Real secret containing substring 'Protected' must be treated as real secret")
+            assertTrue(!ConfigManager.isRealSecretToken("•••••••• (Protected)"), "Exact redacted placeholder must not be treated as real secret")
+            assertTrue(!ConfigManager.isRealSecretToken("REDACTED_IN_KEYCHAIN"), "Keychain marker must not be treated as real secret")
+
+            var nanCfg = DiskHealthConfig()
+            nanCfg.pollIntervalSeconds = Double.nan
+            nanCfg.alertCooldownSeconds = Double.infinity
+            nanCfg.diskUsedWarningPercent = Double.nan
+            nanCfg.diskUsedCriticalPercent = Double.infinity
+            nanCfg.minFreeSpaceWarningGB = -Double.infinity
+            nanCfg.minFreeSpaceCriticalGB = Double.nan
+            nanCfg.scheduledVerifyIntervalHours = -5
+            let sanitizedNanCfg = nanCfg.validated()
+            assertTrue(sanitizedNanCfg.pollIntervalSeconds.isFinite && sanitizedNanCfg.alertCooldownSeconds.isFinite, "validated() must sanitize NaN/Inf timing fields")
+            assertTrue(sanitizedNanCfg.diskUsedWarningPercent.isFinite && sanitizedNanCfg.diskUsedCriticalPercent.isFinite, "validated() must sanitize NaN/Inf disk space thresholds")
+            assertTrue(sanitizedNanCfg.diskUsedWarningPercent < sanitizedNanCfg.diskUsedCriticalPercent, "validated() must maintain warn < crit after NaN sanitization")
+            assertTrue(sanitizedNanCfg.minFreeSpaceWarningGB.isFinite && sanitizedNanCfg.minFreeSpaceCriticalGB.isFinite, "validated() must sanitize NaN/Inf free-space GB thresholds")
+            assertTrue(sanitizedNanCfg.scheduledVerifyIntervalHours == 0, "validated() must clamp negative scheduledVerifyIntervalHours to 0")
+
+            // 69c. SubprocessRunner keeps STDIN open (/dev/null) and decodes truncated UTF-8 safely
+            let catRes = SubprocessRunner.run(executable: "/bin/cat", arguments: [], timeoutSeconds: 3.0)
+            assertTrue(catRes.exitCode == 0 && !catRes.timedOut, "/bin/cat with /dev/null stdin must exit 0 cleanly, got exit=\(catRes.exitCode)")
+            let utf8Res = SubprocessRunner.run(
+                executable: "/usr/bin/printf",
+                arguments: ["hello\\360\\237"],
+                timeoutSeconds: 3.0
+            )
+            assertTrue(utf8Res.exitCode == 0 && utf8Res.stdout.hasPrefix("hello"), "Truncated multi-byte UTF-8 stdout must decode lossily instead of empty, got '\(utf8Res.stdout)'")
+
+            // 69d. ParallelDriveProber never quarantines internal '/' even on timeout
+            ParallelDriveProber.shared.clearQuarantinedMount("/")
+            let slowMock = MockTelemetryProvider()
+            slowMock.filesystemMetrics = FilesystemMountMetrics(
+                isMounted: true, mountPoint: "/", filesystemType: "apfs", isReadOnly: false,
+                totalBytes: 500_000_000_000, freeBytes: 250_000_000_000, purgeableBytes: 0, usedBytes: 250_000_000_000, usedPercent: 50.0
+            )
+            let rootProbe = ParallelDriveProber.shared.probeAll(
+                targets: [DriveProbeTarget(driveKey: "rootDisk69", mountPath: "/", isInternal: true, runCanary: false)],
+                forceCanary: false,
+                isSystemSleeping: false,
+                nowTs: Date().timeIntervalSince1970,
+                timeoutSeconds: 2.0,
+                telemetry: slowMock
+            )
+            assertTrue(rootProbe["rootDisk69"]?.isQuarantined == false && rootProbe["rootDisk69"]?.fsMetrics.isMounted == true, "Internal root '/' probe must succeed without quarantine")
+
+            // 69e. OpenMetricsServer 503 on nil snapshot, RFC 9110 HEAD, and gated non-SMART/unmounted gauges
+            let monitor = DiskHealthMonitor.shared
+            monitor.clearCurrentSnapshotForTesting()
+            let status503 = OpenMetricsServer.shared.routeRequest("GET /status.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            assertTrue(status503.hasPrefix("HTTP/1.1 503 Service Unavailable\r\n"), "/status.json must return 503 when snapshot is nil, got: \(status503.prefix(60))")
+
+            let headHealthz = OpenMetricsServer.shared.routeRequest("HEAD /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            let headParts = headHealthz.components(separatedBy: "\r\n\r\n")
+            assertTrue(headHealthz.hasPrefix("HTTP/1.1 200 OK\r\n"), "HEAD /healthz must return 200 OK")
+            assertTrue(headParts.count == 2 && headParts[1].isEmpty, "HEAD /healthz must return empty body")
+            assertTrue(!headParts[0].contains("Content-Length: 0\r\n"), "HEAD /healthz must preserve real Content-Length header")
+
+            let mock69 = MockTelemetryProvider()
+            var hw69 = DiskHardwareMetrics()
+            hw69.found = true
+            hw69.isInternal = false
+            hw69.isRemovable = true
+            hw69.smartValid = false
+            hw69.temperatureCelsius = 0
+            hw69.statsValid = false
+            _ = "RawEnclosure".withCString { strlcpy(&hw69.productName.0, $0, 128) }
+            _ = "disk69".withCString { strlcpy(&hw69.bsdName.0, $0, 32) }
+            _ = "NOSMART69".withCString { strlcpy(&hw69.serialNumber.0, $0, 64) }
+            _ = "USB".withCString { strlcpy(&hw69.interconnectType.0, $0, 64) }
+            mock69.hardwareMetrics = hw69
+            mock69.filesystemMetrics = FilesystemMountMetrics(
+                isMounted: false, mountPoint: "", filesystemType: "", isReadOnly: false,
+                totalBytes: 0, freeBytes: 0, purgeableBytes: 0, usedBytes: 0, usedPercent: 0
+            )
+            let savedCfg69 = ConfigManager.shared.currentConfig
+            defer {
+                ConfigManager.shared.updateConfig { cfg in
+                    cfg.monitorAllDisks = savedCfg69.monitorAllDisks
+                    cfg.targetDeviceQuery = savedCfg69.targetDeviceQuery
+                    cfg.targetVolumePath = savedCfg69.targetVolumePath
+                }
+            }
+            ConfigManager.shared.updateConfig { cfg in
+                cfg.monitorAllDisks = false
+                cfg.targetDeviceQuery = "disk69"
+                cfg.targetVolumePath = nil
+            }
+            _ = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, persistState: false, telemetryProvider: mock69)
+            let metrics69 = OpenMetricsServer.shared.generatePrometheusMetrics()
+            assertTrue(metrics69.contains("disk_health_score{"), "OpenMetrics must emit health score for drive")
+            assertTrue(metrics69.contains("drive_key=\"NOSMART69\""), "OpenMetrics must include drive_key label")
+            assertTrue(!metrics69.contains("disk_temperature_celsius{drive_key=\"NOSMART69\""), "OpenMetrics must omit bogus 0C temperature gauge when !hasTemperature")
+            assertTrue(!metrics69.contains("disk_life_remaining_percent{drive_key=\"NOSMART69\""), "OpenMetrics must omit SMART wear gauge when !smartValid")
+            assertTrue(!metrics69.contains("disk_capacity_total_bytes{drive_key=\"NOSMART69\""), "OpenMetrics must omit capacity gauges when !isMounted")
+
+            // 69f. AlertCoordinator recovery cooldown purge preserves DAILY_DIGEST while clearing expired issue cooldowns
+            var recState = DiskPersistentState()
+            let now69 = Date().timeIntervalSince1970
+            let key69 = "REC_DIGEST_69"
+            recState.dailySummaryEnabled = false
+            recState.lastAlertTimestampByCode["\(key69):DAILY_DIGEST"] = now69 - 3600.0
+            recState.lastAlertTimestampByCode["\(key69):TEMP_WARNING"] = now69 - 3600.0
+            recState.updateDriveState(key: key69) { d in
+                d.lastNotifiedSeverity = HealthSeverity.warning.rawValue
+                d.consecutiveHealthyPolls = 1
+            }
+            var hwRec69 = DiskHardwareMetrics()
+            hwRec69.found = true
+            hwRec69.smartValid = true
+            hwRec69.temperatureCelsius = 30
+            _ = "disk69".withCString { strlcpy(&hwRec69.bsdName.0, $0, 32) }
+            _ = key69.withCString { strlcpy(&hwRec69.serialNumber.0, $0, 64) }
+            let healthyRecSnap = try JSONDecoder().decode(
+                DiskHealthSnapshot.self,
+                from: """
+                {"timestamp":\(now69),"driveKey":"\(key69)","productName":"HealthySSD","bsdName":"disk69","serialNumber":"\(key69)","smartValid":true,"temperatureCelsius":30,"overallSeverity":"HEALTHY","healthScore":100}
+                """.data(using: .utf8)!
+            )
+            var recCfg = DiskHealthConfig()
+            recCfg.enableNativeNotifications = false
+            recCfg.telegramBotToken = ""
+            recCfg.webhookUrl = ""
+            recCfg.alertScriptPath = ""
+            _ = AlertCoordinator.shared.processAlertsAndDigestLocked(
+                snapshot: healthyRecSnap,
+                rawMetrics: hwRec69,
+                driveKey: key69,
+                state: &recState,
+                config: recCfg
+            )
+            assertTrue(recState.lastAlertTimestampByCode["\(key69):DAILY_DIGEST"] != nil, "Recovery cooldown purge must preserve DAILY_DIGEST timestamp")
+            assertTrue(recState.lastAlertTimestampByCode["\(key69):TEMP_WARNING"] == nil, "Recovery cooldown purge must clear expired issue cooldown")
+
+            // 69g. OpenFileBlockerInspector.unmountVolume refuses empty, '/', and flag-prefixed paths
+            let emptyUnmount = OpenFileBlockerInspector.shared.unmountVolume(mountPath: "")
+            let rootUnmount = OpenFileBlockerInspector.shared.unmountVolume(mountPath: "/")
+            let flagUnmount = OpenFileBlockerInspector.shared.unmountVolume(mountPath: "-force")
+            assertTrue(emptyUnmount.exitCode != 0 && rootUnmount.exitCode != 0 && flagUnmount.exitCode != 0, "unmountVolume must reject empty, '/', and flag-prefixed mount paths")
+
+            // 69h. DiagnosticExporter HTML escaping (including quotes) & readLastLogLines mid-line boundary drop
+            let escapedDoc = DiagnosticExporter.escapeHTML("<a title=\"x\" data-k='y'>&</a>")
+            assertTrue(escapedDoc.contains("&quot;") && escapedDoc.contains("&#39;") && escapedDoc.contains("&amp;") && escapedDoc.contains("&lt;") && escapedDoc.contains("&gt;"), "DiagnosticExporter.escapeHTML must escape all 5 HTML entities")
+            assertTrue(TelegramNotifier.shared.escapeHTML("it's <ok>") == "it's &lt;ok&gt;", "TelegramNotifier.escapeHTML must preserve single quotes")
+
+            let tmpLog69 = (NSTemporaryDirectory() as NSString).appendingPathComponent("dhm_logtail69_\(UUID().uuidString).log")
+            defer { try? FileManager.default.removeItem(atPath: tmpLog69) }
+            let longPrefix = String(repeating: "A", count: 70_000) + "\nLINE_ONE\nLINE_TWO\n"
+            try longPrefix.write(toFile: tmpLog69, atomically: true, encoding: .utf8)
+            let tailed = DiagnosticExporter.readLastLogLines(path: tmpLog69, maxLines: 5, maxTailBytes: 64)
+            assertTrue(tailed == ["LINE_ONE", "LINE_TWO"], "readLastLogLines must drop truncated mid-line prefix cleanly, got \(tailed)")
+
+            print("  [OK] End-to-End Code Review Hardening Regressions (69a-69h) verified")
+        } catch {
+            assertTrue(false, "Test 69 threw unexpected error: \(error)")
+        }
+
+
+    }
+
+    do {
+        // ====================================================================
+        // Test 78: M4-1 SettingsViewModel Reliability (Off-Main Commits, Bind Errors, Transient Reset)
+        // ====================================================================
+        do {
+            print("Swift Unit Test 78: M4-1 SettingsViewModel Reliability & Transient Reset...")
+            let vm78 = SettingsViewModel()
+
+            // 78a. OpenMetrics bind error state propagation off main thread (fail-closed LAN bind)
+            vm78.updateMetricsServer(enabled: true, portString: "19193", bindAddress: "0.0.0.0", authToken: "")
+            let errDeadline = Date().addingTimeInterval(2.5)
+            while vm78.metricsServerError == nil && Date() < errDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            assertTrue(vm78.metricsServerError != nil && vm78.metricsServerError!.contains("non-loopback"), "SettingsViewModel must surface non-loopback OpenMetrics bind error")
+            assertTrue(!vm78.metricsServerRunning, "metricsServerRunning must be false after failed bind")
+            vm78.updateMetricsServer(enabled: false, portString: "9102", bindAddress: "loopback", authToken: "")
+
+            // 78b. Target selection helper reflects unified config
+            ConfigManager.shared.updateTarget(volumePath: "/Volumes/TestM41", deviceQuery: nil)
+            assertTrue(vm78.isTargetSelected("/Volumes/TestM41"), "isTargetSelected must match active targetVolumePath")
+            assertTrue(!vm78.isTargetSelected("/Volumes/OtherDrive"), "isTargetSelected must return false for unselected target")
+
+            // 78c. resetTransientWindowState clears all transient banners and modal flags
+            vm78.testResult = "stale"
+            vm78.webhookTestResult = "stale"
+            vm78.alertScriptTestResult = "stale"
+            vm78.diagnosticsStatusMsg = "stale"
+            vm78.unmountStatusMessage = "stale"
+            vm78.snapshotThinningStatus = "stale"
+            vm78.simulationBannerText = "stale"
+            vm78.throttleStatusMessage = "stale"
+            vm78.isEditingAutomationRule = true
+            vm78.editingAutomationRuleId = "rule-1"
+            vm78.resetTransientWindowState()
+            assertTrue(
+                vm78.testResult == nil &&
+                vm78.webhookTestResult == nil &&
+                vm78.alertScriptTestResult == nil &&
+                vm78.diagnosticsStatusMsg == nil &&
+                vm78.unmountStatusMessage == nil &&
+                vm78.snapshotThinningStatus == nil &&
+                vm78.simulationBannerText == nil &&
+                vm78.throttleStatusMessage == nil &&
+                !vm78.isEditingAutomationRule &&
+                vm78.editingAutomationRuleId == nil,
+                "resetTransientWindowState must clear all transient banners and editor state"
+            )
+
+            print("  [OK] M4-1 SettingsViewModel Reliability & Transient Reset (78a-78c) verified")
+        }
+
+
+    }
+
+}

@@ -21,8 +21,8 @@ public let kAppArchitecture = "unknown"
 public let kAppArchShort = "unknown"
 #endif
 
-public let kAppVersion = "3.2.0"
-public let kAppBuildNumber = "15"
+public let kAppVersion = "3.6.0"
+public let kAppBuildNumber = "19"
 
 // MARK: - Data Models
 
