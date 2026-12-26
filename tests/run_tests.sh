@@ -44,7 +44,7 @@ while IFS= read -r -d '' file; do
     fi
 done < <(find "${ROOT_DIR}/src" -name "*.swift" -print0 | sort -z)
 
-swiftc -O -whole-module-optimization -Xlinker -dead_strip \
+swiftc -DTESTING -O -whole-module-optimization -Xlinker -dead_strip \
     -module-cache-path "${BUILD_CACHE}/ModuleCache" \
     -import-objc-header "${ROOT_DIR}/src/bridge/DiskHealthBridge.h" \
     "${TEST_SWIFT_SOURCES[@]}" \
@@ -56,6 +56,7 @@ swiftc -O -whole-module-optimization -Xlinker -dead_strip \
     -framework CoreFoundation \
     -framework UserNotifications \
     -framework Security \
+    -framework LocalAuthentication \
     -framework DiskArbitration \
     -framework Network \
     -o "${BUILD_CACHE}/test_core_logic"

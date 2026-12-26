@@ -123,12 +123,19 @@ final class AlertCoordinator: @unchecked Sendable {
 
             if cfg.enableNativeNotifications {
                 let body = snapshot.issues.map { "• \($0.title)" }.joined(separator: "\n")
+                group.enter()
                 MacOSNotifier.shared.postNotification(
                     title: alertTitle,
                     subtitle: "Score: \(snapshot.healthScore)/100 (\(snapshot.overallSeverity.rawValue))",
                     body: body,
-                    identifier: "disk-health-alert-\(driveKey)"
-                )
+                    identifier: "disk-health-alert-\(driveKey)",
+                    isCritical: snapshot.overallSeverity == .critical,
+                    playSound: true,
+                    driveKey: driveKey,
+                    issueCode: snapshot.issues.first?.code
+                ) {
+                    group.leave()
+                }
             }
 
             // Advance persistent baselines so user is not repeatedly alerted for the same historical event
@@ -168,14 +175,81 @@ final class AlertCoordinator: @unchecked Sendable {
                 $0.lastNotifiedSeverity = snapshot.overallSeverity.rawValue
             }
 
+            let primaryIssueCode = snapshot.issues.first?.code ?? "HEALTH_ALERT"
             let htmlMsg = TelegramNotifier.shared.formatReportHTML(snapshot: snapshot, title: alertTitle)
-            group.enter()
-            TelegramNotifier.shared.sendMessageAsync(htmlText: htmlMsg, disableNotification: false) { _ in
-                group.leave()
+            let snapData = try? JSONEncoder().encode(snapshot)
+
+            // Telegram dispatch with per-channel outbox fallback (including locked Keychain deferral)
+            let tgToken = ConfigManager.shared.resolvedTelegramBotToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tgChatId = ConfigManager.shared.resolvedTelegramChatId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tgToken.isEmpty && !tgChatId.isEmpty {
+                group.enter()
+                TelegramNotifier.shared.sendMessageDetailedAsync(htmlText: htmlMsg, disableNotification: false) { ok, retryAfter, err in
+                    if !ok {
+                        AlertOutboxStore.shared.enqueue(
+                            channel: .telegram,
+                            driveKey: driveKey,
+                            issueCode: primaryIssueCode,
+                            title: alertTitle,
+                            eventType: "health_alert",
+                            htmlText: htmlMsg,
+                            snapshotJSON: snapData,
+                            nowTs: nowTs,
+                            retryAfterSeconds: retryAfter,
+                            lastError: err
+                        )
+                    }
+                    group.leave()
+                }
+            } else if SecretStore.shared.isKeychainLockedWarning && cfg.telegramBotToken == "REDACTED_IN_KEYCHAIN" && !tgChatId.isEmpty {
+                AlertOutboxStore.shared.enqueue(
+                    channel: .telegram,
+                    driveKey: driveKey,
+                    issueCode: primaryIssueCode,
+                    title: alertTitle,
+                    eventType: "health_alert",
+                    htmlText: htmlMsg,
+                    snapshotJSON: snapData,
+                    nowTs: nowTs,
+                    retryAfterSeconds: 120.0,
+                    lastError: "Keychain locked — queued until unlocked"
+                )
             }
-            group.enter()
-            WebhookNotifier.shared.sendWebhookAsync(snapshot: snapshot, title: alertTitle, eventType: "health_alert") { _ in
-                group.leave()
+
+            // Webhook dispatch with per-channel outbox fallback (including locked Keychain deferral)
+            let whUrl = ConfigManager.shared.resolvedWebhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !whUrl.isEmpty {
+                group.enter()
+                WebhookNotifier.shared.sendWebhookDetailedAsync(snapshot: snapshot, title: alertTitle, eventType: "health_alert") { ok, retryAfter, err in
+                    if !ok {
+                        AlertOutboxStore.shared.enqueue(
+                            channel: .webhook,
+                            driveKey: driveKey,
+                            issueCode: primaryIssueCode,
+                            title: alertTitle,
+                            eventType: "health_alert",
+                            htmlText: nil,
+                            snapshotJSON: snapData,
+                            nowTs: nowTs,
+                            retryAfterSeconds: retryAfter,
+                            lastError: err
+                        )
+                    }
+                    group.leave()
+                }
+            } else if SecretStore.shared.isKeychainLockedWarning && cfg.webhookUrl == "REDACTED_IN_KEYCHAIN" {
+                AlertOutboxStore.shared.enqueue(
+                    channel: .webhook,
+                    driveKey: driveKey,
+                    issueCode: primaryIssueCode,
+                    title: alertTitle,
+                    eventType: "health_alert",
+                    htmlText: nil,
+                    snapshotJSON: snapData,
+                    nowTs: nowTs,
+                    retryAfterSeconds: 120.0,
+                    lastError: "Keychain locked — queued until unlocked"
+                )
             }
             executeAlertScriptAsync(snapshot: snapshot, title: alertTitle, eventType: "health_alert")
         } else if snapshot.overallSeverity == .healthy {
@@ -190,33 +264,43 @@ final class AlertCoordinator: @unchecked Sendable {
                 driveState.lastNotifiedSeverity = HealthSeverity.healthy.rawValue
                 driveState.lastRecoveryTimestamp = nowTs
 
+                // Immediately clear per-drive issue cooldowns on recovery (preserving DAILY_DIGEST)
+                // so a genuine re-failure after recovery is never silently suppressed for 58 minutes.
                 let prefix = "\(driveKey):"
                 let digestScopedKey = "\(driveKey):DAILY_DIGEST"
                 for key in Array(state.lastAlertTimestampByCode.keys)
                 where key != digestScopedKey && (key.hasPrefix(prefix) || !key.contains(":")) {
-                    let ts = state.lastAlertTimestampByCode[key] ?? 0
-                    if (nowTs - ts) > 900.0 {
-                        state.lastAlertTimestampByCode.removeValue(forKey: key)
-                    }
+                    state.lastAlertTimestampByCode.removeValue(forKey: key)
                 }
 
                 if cfg.enableNativeNotifications {
+                    group.enter()
                     MacOSNotifier.shared.postNotification(
                         title: recoveryTitle,
                         subtitle: "Score: \(snapshot.healthScore)/100",
                         body: "All storage and filesystem health checks passed.",
-                        identifier: "disk-health-alert-\(driveKey)"
-                    )
+                        identifier: "disk-health-alert-\(driveKey)",
+                        isCritical: false,
+                        playSound: false,
+                        driveKey: driveKey,
+                        issueCode: "RECOVERED"
+                    ) {
+                        group.leave()
+                    }
                 }
 
                 let msg = TelegramNotifier.shared.formatReportHTML(snapshot: snapshot, title: recoveryTitle)
-                group.enter()
-                TelegramNotifier.shared.sendMessageAsync(htmlText: msg, disableNotification: false) { _ in
-                    group.leave()
+                if !ConfigManager.shared.resolvedTelegramBotToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    group.enter()
+                    TelegramNotifier.shared.sendMessageAsync(htmlText: msg, disableNotification: true) { _ in
+                        group.leave()
+                    }
                 }
-                group.enter()
-                WebhookNotifier.shared.sendWebhookAsync(snapshot: snapshot, title: recoveryTitle, eventType: "health_recovered") { _ in
-                    group.leave()
+                if !ConfigManager.shared.resolvedWebhookUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    group.enter()
+                    WebhookNotifier.shared.sendWebhookAsync(snapshot: snapshot, title: recoveryTitle, eventType: "health_recovered") { _ in
+                        group.leave()
+                    }
                 }
                 executeAlertScriptAsync(snapshot: snapshot, title: recoveryTitle, eventType: "health_recovered")
             }
@@ -281,6 +365,8 @@ final class AlertCoordinator: @unchecked Sendable {
         env["DISK_HEALTH_SEVERITY"] = snapshot.overallSeverity.rawValue
         env["DISK_HEALTH_SCORE"] = "\(snapshot.healthScore)"
         env["DISK_HEALTH_DEVICE"] = "\(snapshot.vendorName) \(snapshot.productName)".trimmingCharacters(in: .whitespaces)
+        env["DISK_HEALTH_DRIVE_KEY"] = snapshot.driveKey
+        env["DISK_HEALTH_SERIAL"] = snapshot.serialNumber
         env["DISK_HEALTH_BSD_NAME"] = snapshot.bsdName
         env["DISK_HEALTH_MOUNT_POINT"] = snapshot.mountPoint
         env["DISK_HEALTH_TEMP_C"] = "\(snapshot.temperatureCelsius)"
@@ -373,9 +459,82 @@ final class AlertCoordinator: @unchecked Sendable {
             )
             if runResult.timedOut {
                 ConfigManager.shared.log("Alert script timed out after 15s (\(expandedPath))")
+            } else if runResult.exitCode != 0 {
+                let errOut = String(runResult.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
+                let suffix = errOut.isEmpty ? "" : " | output: \(errOut)"
+                ConfigManager.shared.log("Alert script failed (\(expandedPath)): exit=\(runResult.exitCode)\(suffix)")
             } else {
-                ConfigManager.shared.log("Alert script executed (\(expandedPath)): exit=\(runResult.exitCode)")
+                ConfigManager.shared.log("Alert script executed (\(expandedPath)): exit=0")
             }
         }
+    }
+
+    /// Drains due alert outbox retries (used both by Menu Bar polls and headless CLI `--check` before exit).
+    @discardableResult
+    func drainOutbox(maxDurationSeconds: TimeInterval = 10.0) -> (delivered: Int, remaining: Int) {
+        return AlertOutboxStore.shared.drainDueItems(maxDurationSeconds: maxDurationSeconds) { item in
+            switch item.channel {
+            case .telegram:
+                guard let html = item.htmlText, !html.isEmpty else {
+                    return (true, nil, "")
+                }
+                let token = ConfigManager.shared.resolvedTelegramBotToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                let chatId = ConfigManager.shared.resolvedTelegramChatId.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !token.isEmpty && !chatId.isEmpty else {
+                    return (false, 120.0, SecretStore.shared.isKeychainLockedWarning ? "Keychain locked" : "Telegram unconfigured")
+                }
+                let sem = DispatchSemaphore(value: 0)
+                let box = LockedDeliveryOutcome()
+                TelegramNotifier.shared.sendMessageDetailedAsync(htmlText: html, disableNotification: false) { ok, retryAfter, err in
+                    box.set((ok, retryAfter, err))
+                    sem.signal()
+                }
+                if sem.wait(timeout: .now() + 8.0) == .timedOut {
+                    return (false, nil, "Telegram outbox retry timed out")
+                }
+                return box.get()
+
+            case .webhook:
+                let url = ConfigManager.shared.resolvedWebhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !url.isEmpty else {
+                    return (false, 120.0, SecretStore.shared.isKeychainLockedWarning ? "Keychain locked" : "Webhook unconfigured")
+                }
+                guard let data = item.snapshotJSON,
+                      let snap = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: data) else {
+                    return (true, nil, "")
+                }
+                let sem = DispatchSemaphore(value: 0)
+                let box = LockedDeliveryOutcome()
+                WebhookNotifier.shared.sendWebhookDetailedAsync(snapshot: snap, title: item.title, eventType: item.eventType) { ok, retryAfter, err in
+                    box.set((ok, retryAfter, err))
+                    sem.signal()
+                }
+                if sem.wait(timeout: .now() + 8.0) == .timedOut {
+                    return (false, nil, "Webhook outbox retry timed out")
+                }
+                return box.get()
+
+            case .script:
+                guard let data = item.snapshotJSON,
+                      let snap = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: data),
+                      case .success(let path) = Self.validateExecutableScript(rawPath: ConfigManager.shared.resolvedAlertScriptPath, missingReason: "") else {
+                    return (true, nil, "")
+                }
+                let env = Self.makeCleanAlertScriptEnvironment(snapshot: snap, title: item.title, eventType: item.eventType)
+                let res = SubprocessRunner.run(executable: path, arguments: [], environment: env, timeoutSeconds: 8.0)
+                return (res.exitCode == 0 && !res.timedOut, nil, res.combinedOutput)
+            }
+        }
+    }
+}
+
+private final class LockedDeliveryOutcome: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outcome: (Bool, TimeInterval?, String) = (false, nil, "Unknown")
+    func set(_ val: (Bool, TimeInterval?, String)) {
+        lock.lock(); outcome = val; lock.unlock()
+    }
+    func get() -> (Bool, TimeInterval?, String) {
+        lock.lock(); defer { lock.unlock() }; return outcome
     }
 }

@@ -157,7 +157,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         forecastCacheByDriveKey.removeValue(forKey: key)
 
         if persistToDisk {
-            saveLocked()
+            saveLocked(replaceAll: false)
             appendArchiveRecordLocked(snapshot: snapshot, point: point)
         }
         return true
@@ -533,7 +533,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         forecastCacheByDriveKey.removeAll()
         lastPruneAttemptByKey.removeAll()
         if persistToDisk {
-            saveLocked()
+            saveLocked(replaceAll: true)
             let dir = archiveDirectoryPath
             if let files = try? FileManager.default.contentsOfDirectory(atPath: dir) {
                 for file in files where file.hasSuffix(".jsonl") {
@@ -546,9 +546,44 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         }
     }
 
-    private func saveLocked() {
+    private func saveLocked(replaceAll: Bool = false) {
+        let path = historyFilePath
+        let lockPath = "\(path).lock"
+        let parentDir = (lockPath as NSString).deletingLastPathComponent
+        if !parentDir.isEmpty {
+            try? FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        let lockFd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        if lockFd >= 0 { _ = flock(lockFd, LOCK_EX) }
+        defer {
+            if lockFd >= 0 {
+                _ = flock(lockFd, LOCK_UN)
+                close(lockFd)
+            }
+        }
+
+        if !replaceAll,
+           let diskData = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let onDisk = try? JSONDecoder().decode(TelemetryHistoryContainer.self, from: diskData) {
+            for (driveKey, diskPoints) in onDisk.pointsByDriveKey {
+                var merged = container.pointsByDriveKey[driveKey] ?? []
+                if merged.isEmpty {
+                    merged = diskPoints
+                } else {
+                    var byTs: [Int64: TelemetryHistoryPoint] = [:]
+                    for p in diskPoints { byTs[Int64(p.timestamp.rounded())] = p }
+                    for p in merged { byTs[Int64(p.timestamp.rounded())] = p }
+                    merged = byTs.values.sorted { $0.timestamp < $1.timestamp }
+                    if merged.count > Self.maxPointsPerDrive {
+                        merged = Array(merged.suffix(Self.maxPointsPerDrive))
+                    }
+                }
+                container.pointsByDriveKey[driveKey] = merged
+            }
+        }
+
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(container) else { return }
-        _ = AtomicFileWriter.writeRestricted(data: data, toPath: historyFilePath, permissions: 0o600)
+        _ = AtomicFileWriter.writeRestricted(data: data, toPath: path, permissions: 0o600)
     }
 }

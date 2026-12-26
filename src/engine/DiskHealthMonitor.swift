@@ -160,8 +160,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         PersistentStateStore.loadState()
     }
 
-    private func saveStateLocked(force: Bool = false) {
-        PersistentStateStore.saveState(self.state, lastSavedState: &self.lastSavedState, force: force)
+    private func saveStateLocked(force: Bool = false, replaceAll: Bool = false) {
+        PersistentStateStore.saveState(self.state, lastSavedState: &self.lastSavedState, force: force, replaceAll: replaceAll)
     }
 
     func recordActionExecutions(_ records: [ActionExecutionRecord], persistState: Bool = true) {
@@ -324,7 +324,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             SurfaceScannerService.shared.clearDamagedExtents(forMount: snap.mountPoint)
         }
         self.recentTemperatureSamples.removeAll()
-        saveStateLocked(force: true)
+        saveStateLocked(force: true, replaceAll: true)
         ConfigManager.shared.log("Persistent baselines and health state reset for active fleet.")
     }
 

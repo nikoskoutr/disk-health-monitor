@@ -188,12 +188,11 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         try? FileManager.default.setAttributes(dirAttrs, ofItemAtPath: self.configDir)
         SecretStore.shared.configDir = self.configDir
 
-        // 2. Resolve State and Logs Directory
+        // 2. Resolve State and Logs Directory (stateDir stays pinned to configDir; DISK_HEALTH_LOGS_DIR moves logs only)
+        self.stateDir = self.configDir
         if let envLogsDir = ProcessInfo.processInfo.environment["DISK_HEALTH_LOGS_DIR"], !envLogsDir.isEmpty {
             self.logsDir = (envLogsDir as NSString).standardizingPath
-            self.stateDir = self.logsDir
         } else {
-            self.stateDir = self.configDir
             self.logsDir = "\(self.configDir)/logs"
         }
         try? FileManager.default.createDirectory(atPath: self.logsDir, withIntermediateDirectories: true, attributes: dirAttrs)
@@ -685,8 +684,9 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
 
     private static let telegramBotRegex = try? NSRegularExpression(pattern: "bot[0-9]{5,}:[A-Za-z0-9_-]{15,}")
     private static let tokenRegex = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9])[0-9]{6,}:[A-Za-z0-9_-]{20,}")
-    private static let webhookRegex = try? NSRegularExpression(pattern: "https?://[^\\s\"']+/webhooks/[^\\s\"']+")
+    private static let webhookRegex = try? NSRegularExpression(pattern: "https?://[^\\s\"']+/(?:webhooks|api/webhook|hooks)/[^\\s\"']+")
     private static let slackWebhookRegex = try? NSRegularExpression(pattern: "https?://hooks\\.slack\\.com/services/[^\\s\"']+")
+    private static let ntfyGotifyRegex = try? NSRegularExpression(pattern: "https?://(?:ntfy\\.sh/[^\\s\"']+|[^\\s\"']+\\?[^\\s\"']*token=[^\\s\"'&]+)")
 
     static func redactSensitiveLogText(_ text: String) -> String {
         guard text.contains("bot") || text.contains("http") || text.contains(":") else {
@@ -704,6 +704,9 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         }
         if let regex = slackWebhookRegex {
             sanitized = regex.stringByReplacingMatches(in: sanitized, range: NSRange(location: 0, length: sanitized.utf16.count), withTemplate: "https://hooks.slack.com/services/<REDACTED>")
+        }
+        if let regex = ntfyGotifyRegex {
+            sanitized = regex.stringByReplacingMatches(in: sanitized, range: NSRange(location: 0, length: sanitized.utf16.count), withTemplate: "https://<REDACTED_WEBHOOK_URL>")
         }
         return sanitized
     }

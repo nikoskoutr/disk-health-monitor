@@ -89,20 +89,106 @@ enum PersistentStateStore {
         }
     }
 
-    /// Saves `state` to `state.json` under `flock` on `state.lock`, skipping lock & disk I/O when unchanged.
+    /// Merges an incoming state snapshot with the latest on-disk state so concurrent
+    /// CLI/LaunchAgent/Menu Bar processes never overwrite each other's disjoint drives,
+    /// cooldowns, acknowledgments, snoozes, or action audit logs.
+    static func mergeStates(onDisk: DiskPersistentState, incoming: DiskPersistentState) -> DiskPersistentState {
+        var merged = incoming
+        if merged.monitoredTarget.isEmpty { merged.monitoredTarget = onDisk.monitoredTarget }
+        if merged.lastDailySummaryDate.isEmpty { merged.lastDailySummaryDate = onDisk.lastDailySummaryDate }
+
+        for (driveKey, diskDrive) in onDisk.drives {
+            if var incDrive = merged.drives[driveKey] {
+                if diskDrive.peakTemperatureCelsius > incDrive.peakTemperatureCelsius {
+                    incDrive.peakTemperatureCelsius = diskDrive.peakTemperatureCelsius
+                }
+                if diskDrive.lastVerifyTimestamp > incDrive.lastVerifyTimestamp {
+                    incDrive.lastVerifyTimestamp = diskDrive.lastVerifyTimestamp
+                    incDrive.lastVerifyResult = diskDrive.lastVerifyResult
+                    incDrive.lastVerifyOk = diskDrive.lastVerifyOk
+                }
+                if incDrive.damagedExtents.isEmpty && !diskDrive.damagedExtents.isEmpty {
+                    incDrive.damagedExtents = diskDrive.damagedExtents
+                } else if !diskDrive.damagedExtents.isEmpty {
+                    incDrive.damagedExtents = SurfaceScannerService.mergeDamagedExtents(
+                        existing: diskDrive.damagedExtents,
+                        incoming: incDrive.damagedExtents
+                    )
+                }
+                if let diskMediaAlerted = diskDrive.lastAlertedMediaErrors {
+                    incDrive.lastAlertedMediaErrors = max(diskMediaAlerted, incDrive.lastAlertedMediaErrors ?? 0)
+                }
+                if incDrive.wasWritable == nil { incDrive.wasWritable = diskDrive.wasWritable }
+                merged.drives[driveKey] = incDrive
+            } else {
+                merged.drives[driveKey] = diskDrive
+            }
+        }
+
+        for (k, diskTs) in onDisk.lastAlertTimestampByCode {
+            if let incTs = merged.lastAlertTimestampByCode[k] {
+                merged.lastAlertTimestampByCode[k] = max(diskTs, incTs)
+            } else {
+                merged.lastAlertTimestampByCode[k] = diskTs
+            }
+        }
+        for (k, diskAck) in onDisk.acknowledgedFaults {
+            if let incAck = merged.acknowledgedFaults[k] {
+                merged.acknowledgedFaults[k] = max(diskAck, incAck)
+            } else {
+                merged.acknowledgedFaults[k] = diskAck
+            }
+        }
+        for (k, diskSnooze) in onDisk.snoozedAlerts {
+            if let incSnooze = merged.snoozedAlerts[k] {
+                merged.snoozedAlerts[k] = max(diskSnooze, incSnooze)
+            } else {
+                merged.snoozedAlerts[k] = diskSnooze
+            }
+        }
+        for (k, diskRuleTs) in onDisk.lastRuleFiredTimestampById {
+            if let incRuleTs = merged.lastRuleFiredTimestampById[k] {
+                merged.lastRuleFiredTimestampById[k] = max(diskRuleTs, incRuleTs)
+            } else {
+                merged.lastRuleFiredTimestampById[k] = diskRuleTs
+            }
+        }
+        if !onDisk.recentActionExecutions.isEmpty {
+            var seen = Set<String>()
+            var combined: [ActionExecutionRecord] = []
+            for rec in (merged.recentActionExecutions + onDisk.recentActionExecutions).sorted(by: { $0.timestamp > $1.timestamp }) {
+                if seen.insert(rec.id).inserted {
+                    combined.append(rec)
+                    if combined.count >= 50 { break }
+                }
+            }
+            merged.recentActionExecutions = combined
+        }
+        return merged
+    }
+
+    /// Saves `state` to `state.json` under `flock` on `state.lock` using reload-and-merge
+    /// (unless `replaceAll == true`, used by explicit baseline reset).
     static func saveState(
         _ state: DiskPersistentState,
         lastSavedState: inout DiskPersistentState?,
-        force: Bool = false
+        force: Bool = false,
+        replaceAll: Bool = false
     ) {
         let path = ConfigManager.shared.stateFilePath
         if !force, let last = lastSavedState, last == state, FileManager.default.fileExists(atPath: path) {
             return
         }
         withStateFileLock {
-            if let data = try? prettyJSONEncoder.encode(state),
+            var toWrite = state
+            if !replaceAll,
+               let diskData = try? Data(contentsOf: URL(fileURLWithPath: path)),
+               let onDisk = try? JSONDecoder().decode(DiskPersistentState.self, from: diskData) {
+                toWrite = mergeStates(onDisk: onDisk, incoming: state)
+            }
+            if let data = try? prettyJSONEncoder.encode(toWrite),
                AtomicFileWriter.writeRestricted(data: data, toPath: path, permissions: 0o600) {
-                lastSavedState = state
+                lastSavedState = toWrite
             }
         }
     }

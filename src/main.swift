@@ -632,7 +632,13 @@ func parseCommandLine() {
 
     let isCheckMode = args.contains("--cli") || args.contains("--status") || args.contains("--check") || args.contains("--watch-mounts") || args.contains("--deep") || args.contains("--all")
     if isCheckMode {
-        let notify = args.contains("--notify") || args.contains("--notify-if-unhealthy") || args.contains("--check") || args.contains("--watch-mounts")
+        let requestedNotify = args.contains("--notify") || args.contains("--notify-if-unhealthy") || args.contains("--check") || args.contains("--watch-mounts")
+        let forceNotify = args.contains("--force-notify")
+        let guiOwnsAlerts = !forceNotify && SingleInstanceLock.isHeldByAnotherProcess()
+        let notify = requestedNotify && !guiOwnsAlerts
+        if requestedNotify && guiOwnsAlerts {
+            ConfigManager.shared.log("Headless CLI check skipping duplicate alert dispatch because Menu Bar agent holds menubar.lock (pass --force-notify to override).")
+        }
         let ranDeepVerify = args.contains("--deep")
         if ranDeepVerify {
             let sem = DispatchSemaphore(value: 0)
@@ -671,6 +677,7 @@ func parseCommandLine() {
             print("============================================================")
             if notify {
                 DiskHealthMonitor.shared.waitForPendingNotifications(timeout: 16.0)
+                _ = AlertCoordinator.shared.drainOutbox(maxDurationSeconds: 10.0)
             }
             exit(Int32(multi.overallSeverity.rank))
         } else {
@@ -717,6 +724,7 @@ func parseCommandLine() {
             print("============================================================")
             if notify {
                 DiskHealthMonitor.shared.waitForPendingNotifications(timeout: 16.0)
+                _ = AlertCoordinator.shared.drainOutbox(maxDurationSeconds: 10.0)
             }
             exit(Int32(snap.overallSeverity.rank))
         }

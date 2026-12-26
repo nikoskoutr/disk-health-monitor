@@ -36,29 +36,50 @@ final class SingleInstanceLock: @unchecked Sendable {
 
         let path = customPath ?? lockFilePath
         let parentDir = (path as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir)
 
-        let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard fd >= 0 else {
             return false
         }
-        fchmod(fd, 0o600)
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, (st.st_uid == getuid() || st.st_uid == 0) else {
+            close(fd)
+            return false
+        }
+        _ = fchmod(fd, 0o600)
 
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
             close(fd)
             return false
         }
 
-        ftruncate(fd, 0)
-        lseek(fd, 0, SEEK_SET)
+        _ = ftruncate(fd, 0)
+        _ = lseek(fd, 0, SEEK_SET)
         let pidStr = "\(getpid())\n"
         _ = pidStr.withCString { ptr in
             write(fd, ptr, strlen(ptr))
         }
-        fsync(fd)
+        _ = fsync(fd)
 
         lockFd = fd
         return true
+    }
+
+    /// Probes whether another process currently holds the exclusive menu bar lock without acquiring it permanently.
+    static func isHeldByAnotherProcess(customPath: String? = nil) -> Bool {
+        let path = customPath ?? shared.lockFilePath
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            return errno == EWOULDBLOCK || errno == EAGAIN
+        }
+        _ = flock(fd, LOCK_UN)
+        return false
     }
 
     func release() {
@@ -66,7 +87,8 @@ final class SingleInstanceLock: @unchecked Sendable {
         defer { stateLock.unlock() }
 
         if lockFd >= 0 {
-            flock(lockFd, LOCK_UN)
+            _ = ftruncate(lockFd, 0)
+            _ = flock(lockFd, LOCK_UN)
             close(lockFd)
             lockFd = -1
         }

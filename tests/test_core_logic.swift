@@ -5125,6 +5125,132 @@ struct CoreLogicTestRunner {
             assertTrue(false, "Test 71 threw unexpected error: \(error)")
         }
 
+        // =========================================================================
+        // Swift Unit Test 72: M1-4 & M1-5 State Merge, Alert Outbox, Notifiers & Keychain-Only Mode
+        // =========================================================================
+        print("Swift Unit Test 72: M1-4 & M1-5 State Merge, Alert Outbox, Notifiers & Keychain-Only Mode...")
+        do {
+            // 72a. ConfigManager keeps stateDir pinned to configDir even when DISK_HEALTH_LOGS_DIR is set
+            assertTrue(ConfigManager.shared.stateDir == ConfigManager.shared.configDir, "stateDir must stay pinned to configDir regardless of DISK_HEALTH_LOGS_DIR")
+
+            // 72b. PersistentStateStore concurrent reload-merge preserves disjoint mutations
+            var stateA = DiskPersistentState()
+            stateA.updateDriveState(key: "DRIVE_A_72") { $0.peakTemperatureCelsius = 55 }
+            stateA.lastAlertTimestampByCode["DRIVE_A_72:TEMP_WARNING"] = 1000.0
+            var savedA: DiskPersistentState? = nil
+            PersistentStateStore.saveState(stateA, lastSavedState: &savedA, force: true)
+
+            // Process B has stale in-memory copy missing DRIVE_A_72, adds DRIVE_B_72
+            var stateB = DiskPersistentState()
+            stateB.updateDriveState(key: "DRIVE_B_72") { $0.peakTemperatureCelsius = 61 }
+            stateB.lastAlertTimestampByCode["DRIVE_B_72:DISK_SPACE_WARNING"] = 2000.0
+            var savedB: DiskPersistentState? = nil
+            PersistentStateStore.saveState(stateB, lastSavedState: &savedB, force: true)
+
+            let merged72 = PersistentStateStore.loadState()
+            assertTrue(merged72.drives["DRIVE_A_72"]?.peakTemperatureCelsius == 55, "Reload-merge must preserve DRIVE_A_72 from disk")
+            assertTrue(merged72.drives["DRIVE_B_72"]?.peakTemperatureCelsius == 61, "Reload-merge must include DRIVE_B_72 from writer B")
+            assertTrue(merged72.lastAlertTimestampByCode["DRIVE_A_72:TEMP_WARNING"] == 1000.0 && merged72.lastAlertTimestampByCode["DRIVE_B_72:DISK_SPACE_WARNING"] == 2000.0, "Reload-merge must preserve both alert cooldown keys")
+
+            // 72c. AlertOutboxStore dedup, backoff, HTTP 429 Retry-After, and bounded drain
+            let outboxPath72 = (NSTemporaryDirectory() as NSString).appendingPathComponent("dhm_outbox72_\(UUID().uuidString).jsonl")
+            defer {
+                try? FileManager.default.removeItem(atPath: outboxPath72)
+                try? FileManager.default.removeItem(atPath: "\(outboxPath72).lock")
+            }
+            let outbox72 = AlertOutboxStore(customFilePath: outboxPath72)
+            let t0: TimeInterval = 1_700_000_000.0
+            outbox72.enqueue(channel: .telegram, driveKey: "D1", issueCode: "MEDIA_ERRORS", title: "Alert 1", eventType: "health_alert", htmlText: "<b>1</b>", snapshotJSON: nil, nowTs: t0, retryAfterSeconds: nil, lastError: "DNS error")
+            outbox72.enqueue(channel: .telegram, driveKey: "D1", issueCode: "MEDIA_ERRORS", title: "Alert 1 Updated", eventType: "health_alert", htmlText: "<b>2</b>", snapshotJSON: nil, nowTs: t0 + 10, retryAfterSeconds: nil, lastError: "DNS error")
+            outbox72.enqueue(channel: .webhook, driveKey: "D1", issueCode: "MEDIA_ERRORS", title: "Alert 1 Webhook", eventType: "health_alert", htmlText: nil, snapshotJSON: Data("{}".utf8), nowTs: t0 + 10, retryAfterSeconds: 90.0, lastError: "HTTP 429")
+            let itemsAfterDedup = outbox72.pendingItems(nowTs: t0 + 15.0)
+            assertTrue(itemsAfterDedup.count == 2, "Outbox must deduplicate by (channel, driveKey, issueCode), got \(itemsAfterDedup.count)")
+            assertTrue(itemsAfterDedup.first(where: { $0.channel == .telegram })?.htmlText == "<b>2</b>", "Dedup must keep latest payload")
+            assertTrue((itemsAfterDedup.first(where: { $0.channel == .webhook })?.nextAttemptAt ?? 0) >= t0 + 100.0, "HTTP 429 Retry-After must push nextAttemptAt forward")
+
+            // Drain at t0 + 45: telegram is due (backoff 30s), webhook is not due yet (90s)
+            let drain1 = outbox72.drainDueItems(nowTs: t0 + 45.0, maxDurationSeconds: 5.0) { item in
+                return (true, nil, "")
+            }
+            assertTrue(drain1.delivered == 1 && drain1.remaining == 1, "Drain at +45s must deliver telegram only and leave webhook pending, got \(drain1)")
+            let drain2 = outbox72.drainDueItems(nowTs: t0 + 120.0, maxDurationSeconds: 5.0) { _ in (true, nil, "") }
+            assertTrue(drain2.delivered == 1 && drain2.remaining == 0, "Drain at +120s must deliver remaining webhook item")
+
+            // 72d. Recovery clears issue cooldown immediately so re-failure after flap window alerts immediately
+            var recState72 = DiskPersistentState()
+            recState72.dailySummaryEnabled = false
+            let k72 = "FLAP_72"
+            recState72.lastAlertTimestampByCode["\(k72):TEMP_CRITICAL"] = t0
+            recState72.updateDriveState(key: k72) {
+                $0.lastNotifiedSeverity = HealthSeverity.critical.rawValue
+                $0.consecutiveHealthyPolls = 1
+            }
+            var hw72 = DiskHardwareMetrics()
+            hw72.found = true
+            hw72.smartValid = true
+            hw72.temperatureCelsius = 32
+            let healthySnap72 = try JSONDecoder().decode(
+                DiskHealthSnapshot.self,
+                from: """
+                {"timestamp":\(t0 + 60.0),"driveKey":"\(k72)","productName":"SSD72","bsdName":"disk72","serialNumber":"\(k72)","smartValid":true,"temperatureCelsius":32,"overallSeverity":"HEALTHY","healthScore":100}
+                """.data(using: .utf8)!
+            )
+            var alertCfg72 = DiskHealthConfig()
+            alertCfg72.enableNativeNotifications = false
+            alertCfg72.telegramBotToken = ""
+            alertCfg72.webhookUrl = ""
+            alertCfg72.alertScriptPath = ""
+            _ = AlertCoordinator.shared.processAlertsAndDigestLocked(snapshot: healthySnap72, rawMetrics: hw72, driveKey: k72, state: &recState72, config: alertCfg72)
+            assertTrue(recState72.lastAlertTimestampByCode["\(k72):TEMP_CRITICAL"] == nil, "Recovery must immediately clear issue cooldown key so genuine re-failure is not suppressed for 58m")
+
+            // 72e. WebhookNotifier mention neutralization & Slack/Discord formatting + broad log URL redaction
+            let mentionSnap = try JSONDecoder().decode(
+                DiskHealthSnapshot.self,
+                from: """
+                {"timestamp":\(t0),"driveKey":"M72","productName":"@everyone Disk","bsdName":"disk72","serialNumber":"SN72","smartValid":true,"temperatureCelsius":40,"overallSeverity":"WARNING","healthScore":80,"issues":[{"code":"TEMP_WARNING","severity":"WARNING","title":"Hot @here","detail":"Warm"}]}
+                """.data(using: .utf8)!
+            )
+            let whPayload = WebhookNotifier.buildPayload(snapshot: mentionSnap, title: "Alert @everyone", eventType: "health_alert")
+            let discordContent = whPayload["content"] as? String ?? ""
+            let slackText = whPayload["text"] as? String ?? ""
+            assertTrue(!discordContent.contains("@everyone") && !discordContent.contains("@here"), "Webhook Discord content must neutralize @everyone/@here mentions")
+            assertTrue(!slackText.contains("**"), "Webhook Slack text field must convert **bold** to Slack *bold*")
+            let redactedHA = ConfigManager.redactSensitiveLogText("POST https://ha.local/api/webhook/supersecret123 failed and https://ntfy.sh/myprivatetopic99")
+            assertTrue(!redactedHA.contains("supersecret123") && !redactedHA.contains("myprivatetopic99"), "redactSensitiveLogText must redact Home Assistant /api/webhook/ and ntfy.sh paths, got \(redactedHA)")
+
+            // 72f. SingleInstanceLock.isHeldByAnotherProcess check
+            let lockPath72 = (NSTemporaryDirectory() as NSString).appendingPathComponent("dhm_lock72_\(UUID().uuidString).lock")
+            defer { try? FileManager.default.removeItem(atPath: lockPath72) }
+            assertTrue(!SingleInstanceLock.isHeldByAnotherProcess(customPath: lockPath72), "Unlocked file must report not held")
+
+            // 72g. SecretStore true Keychain-only purge & locked-Keychain warning
+            SecretStore.shared.resetForTesting()
+            _ = SecretStore.shared.setSecret("kc_only_token_72", forKey: "telegramBotToken")
+            assertTrue(FileManager.default.fileExists(atPath: SecretStore.shared.fallbackSecretsPath), "Local default mode must store secret in .secrets.json")
+            SecretStore.shared.simulatedKeychainStatusForTesting = errSecSuccess
+            let kcOnboard = SecretStore.shared.onboardOrUnlockKeychainInteractive(secretsToStore: ["telegramBotToken": "kc_only_token_72"])
+            if case .failure(let e) = kcOnboard { assertTrue(false, "Simulated Keychain onboard must succeed, got \(e)") }
+            assertTrue(!FileManager.default.fileExists(atPath: SecretStore.shared.fallbackSecretsPath), "Keychain-only mode must purge plaintext .secrets.json after successful Keychain migration")
+            SecretStore.shared.clearSessionCacheForTesting()
+            SecretStore.shared.simulatedKeychainStatusForTesting = errSecInteractionNotAllowed
+            let lockedRead = SecretStore.shared.getSecret(forKey: "telegramBotToken", allowInteractiveKeychain: false)
+            assertTrue(lockedRead == nil && SecretStore.shared.isKeychainLockedWarning, "Locked Keychain non-interactive read must return nil and set isKeychainLockedWarning without popup")
+            SecretStore.shared.resetForTesting()
+
+            // 72h. AtomicFileWriter enforces 0700 on pre-existing loose parent directory
+            let looseDir72 = (NSTemporaryDirectory() as NSString).appendingPathComponent("dhm_loose72_\(UUID().uuidString)")
+            try FileManager.default.createDirectory(atPath: looseDir72, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+            defer { try? FileManager.default.removeItem(atPath: looseDir72) }
+            let targetFile72 = (looseDir72 as NSString).appendingPathComponent("sec.json")
+            assertTrue(AtomicFileWriter.writeRestricted(data: Data("{}".utf8), toPath: targetFile72, permissions: 0o600), "AtomicFileWriter must succeed")
+            let dirPerms = (try? FileManager.default.attributesOfItem(atPath: looseDir72)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            assertTrue((dirPerms & 0o777) == 0o700, "AtomicFileWriter must tighten existing parentDir permissions to 0700, got \(String(dirPerms, radix: 8))")
+
+            print("  [OK] M1-4 & M1-5 State Merge, Alert Outbox, Notifiers & Keychain-Only Mode (72a-72h) verified")
+        } catch {
+            assertTrue(false, "Test 72 threw unexpected error: \(error)")
+        }
+
         print("✅ All Swift Core Logic Unit Tests Passed!")
     }
 }

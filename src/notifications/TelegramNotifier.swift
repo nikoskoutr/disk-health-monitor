@@ -31,13 +31,14 @@ final class TelegramNotifier {
         return result
     }
 
-    /// Truncates Telegram HTML safely on line boundaries so open `<b>`/`<code>` tags are never split mid-tag.
+    /// Truncates Telegram HTML safely on line boundaries using UTF-16 code units (matching Telegram API limit)
+    /// so open `<b>`/`<code>` tags are never split mid-tag.
     private static func truncateTelegramHTML(_ html: String, maxLength: Int = 3980) -> String {
-        guard html.count > maxLength else { return html }
+        guard html.utf16.count > maxLength else { return html }
         var kept: [String] = []
         var total = 0
         for line in html.components(separatedBy: "\n") {
-            let addition = line.count + (kept.isEmpty ? 0 : 1)
+            let addition = line.utf16.count + (kept.isEmpty ? 0 : 1)
             if total + addition > maxLength { break }
             kept.append(line)
             total += addition
@@ -69,22 +70,25 @@ final class TelegramNotifier {
     }
 
     private func postTelegramPayload(
-        token: String,
-        chatId: String,
+        token rawToken: String,
+        chatId rawChatId: String,
         htmlText: String,
         disableNotification: Bool,
-        completion: @escaping (Bool, String) -> Void
+        isTest: Bool = false,
+        completion: @escaping (Bool, TimeInterval?, String) -> Void
     ) {
+        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chatId = rawChatId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else {
-            completion(false, "Bot token cannot be empty.")
+            completion(false, nil, "Bot token cannot be empty.")
             return
         }
         guard !chatId.isEmpty else {
-            completion(false, "Chat ID cannot be empty.")
+            completion(false, nil, "Chat ID cannot be empty.")
             return
         }
         guard let url = URL(string: "https://api.telegram.org/bot\(token)/sendMessage") else {
-            completion(false, "Invalid Telegram API URL.")
+            completion(false, nil, "Invalid Telegram API URL.")
             return
         }
 
@@ -98,7 +102,7 @@ final class TelegramNotifier {
 
         guard JSONSerialization.isValidJSONObject(payload),
               let body = try? JSONSerialization.data(withJSONObject: payload) else {
-            completion(false, "Failed to serialize Telegram payload.")
+            completion(false, nil, "Failed to serialize Telegram payload.")
             return
         }
 
@@ -110,44 +114,62 @@ final class TelegramNotifier {
         let task = session.dataTask(with: request) { data, response, error in
             if let error = error {
                 let safeErr = TelegramNotifier.redactToken(error.localizedDescription, token: token)
-                completion(false, safeErr)
+                completion(false, nil, safeErr)
                 return
             }
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let httpResp = response as? HTTPURLResponse
+            let statusCode = httpResp?.statusCode ?? 0
             if statusCode == 200,
                let data = data,
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let ok = json["ok"] as? Bool, ok {
-                completion(true, "Test message delivered successfully!")
+                completion(true, nil, isTest ? "Test message delivered successfully!" : "Telegram message delivered successfully.")
             } else {
+                var retryAfter: TimeInterval? = nil
+                if let hdr = httpResp?.value(forHTTPHeaderField: "Retry-After"), let secs = TimeInterval(hdr) {
+                    retryAfter = secs
+                }
                 let desc: String
                 if let data = data,
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let errDesc = json["description"] as? String {
-                    desc = errDesc
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let params = json["parameters"] as? [String: Any],
+                       let ra = params["retry_after"] as? NSNumber {
+                        retryAfter = ra.doubleValue
+                    }
+                    desc = (json["description"] as? String) ?? "HTTP \(statusCode)"
                 } else {
                     desc = data.flatMap { String(data: $0, encoding: .utf8) } ?? "HTTP \(statusCode)"
                 }
                 let safeDesc = TelegramNotifier.redactToken(desc, token: token)
-                completion(false, safeDesc)
+                completion(false, retryAfter, safeDesc)
             }
         }
         task.resume()
     }
 
-    func sendMessageAsync(htmlText: String, disableNotification: Bool = false, completion: ((Bool) -> Void)? = nil) {
-        let token = ConfigManager.shared.resolvedTelegramBotToken
-        let chatId = ConfigManager.shared.resolvedTelegramChatId
+    func sendMessageDetailedAsync(
+        htmlText: String,
+        disableNotification: Bool = false,
+        completion: @escaping (Bool, TimeInterval?, String) -> Void
+    ) {
+        let token = ConfigManager.shared.resolvedTelegramBotToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chatId = ConfigManager.shared.resolvedTelegramChatId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty, !chatId.isEmpty else {
-            completion?(false)
+            completion(false, nil, "Telegram not configured")
             return
         }
-        postTelegramPayload(token: token, chatId: chatId, htmlText: htmlText, disableNotification: disableNotification) { ok, msg in
+        postTelegramPayload(token: token, chatId: chatId, htmlText: htmlText, disableNotification: disableNotification, isTest: false) { ok, retryAfter, msg in
             if ok {
                 ConfigManager.shared.log("Telegram notification sent successfully.")
             } else {
                 ConfigManager.shared.log("Telegram send error: \(msg)")
             }
+            completion(ok, retryAfter, msg)
+        }
+    }
+
+    func sendMessageAsync(htmlText: String, disableNotification: Bool = false, completion: ((Bool) -> Void)? = nil) {
+        sendMessageDetailedAsync(htmlText: htmlText, disableNotification: disableNotification) { ok, _, _ in
             completion?(ok)
         }
     }
@@ -176,8 +198,10 @@ final class TelegramNotifier {
             chatId: chatId,
             htmlText: "🔔 <b>Disk Health Monitor Test Alert</b>\n\nTelegram notification connection is working properly!",
             disableNotification: false,
-            completion: completion
-        )
+            isTest: true
+        ) { ok, _, msg in
+            completion(ok, msg)
+        }
     }
 
     func escapeHTML(_ raw: String) -> String {

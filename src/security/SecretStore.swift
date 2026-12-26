@@ -8,6 +8,7 @@
 
 import Foundation
 import Security
+import LocalAuthentication
 import Darwin
 
 // MARK: - POSIX Atomic File Writer with Hardened 0600 Permissions
@@ -18,15 +19,21 @@ enum AtomicFileWriter {
     static func writeRestricted(data: Data, toPath path: String, permissions: mode_t = 0o600) -> Bool {
         let fm = FileManager.default
         let parentDir = (path as NSString).deletingLastPathComponent
-        if !parentDir.isEmpty && !fm.fileExists(atPath: parentDir) {
-            try? fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if !parentDir.isEmpty {
+            if !fm.fileExists(atPath: parentDir) {
+                try? fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            }
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir)
         }
 
         let tmpPath = "\(path).tmp.\(getpid()).\(UUID().uuidString)"
         let fd = open(tmpPath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, permissions)
         guard fd >= 0 else { return false }
-        fchmod(fd, permissions)
+        guard fchmod(fd, permissions) == 0 else {
+            close(fd)
+            unlink(tmpPath)
+            return false
+        }
 
         let writtenOk: Bool = data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return data.isEmpty }
@@ -100,9 +107,11 @@ final class SecretStore: @unchecked Sendable {
     private var sessionKeychainCache: [String: String] = [:]
     private var cachedFallbackPath: String? = nil
     private var cachedFallbackSecrets: [String: String]? = nil
+    private var _isKeychainLockedWarning: Bool = false
+    #if TESTING
     private var _simulatedKeychainStatusForTesting: OSStatus? = nil
 
-    /// Test injection hook to simulate macOS Keychain OSStatus responses (e.g. errSecAuthFailed / -25293 or errSecUserCanceled / -128) without triggering a GUI modal dialog during automated tests.
+    /// Test injection hook (compiled only with -DTESTING) to simulate macOS Keychain OSStatus responses.
     var simulatedKeychainStatusForTesting: OSStatus? {
         get {
             lock.lock()
@@ -114,6 +123,23 @@ final class SecretStore: @unchecked Sendable {
             defer { lock.unlock() }
             _simulatedKeychainStatusForTesting = newValue
         }
+    }
+
+    func clearSessionCacheForTesting() {
+        lock.lock()
+        sessionKeychainCache.removeAll()
+        cachedFallbackPath = nil
+        cachedFallbackSecrets = nil
+        lock.unlock()
+    }
+    #endif
+
+    /// True when Keychain-only mode is enabled and a non-interactive read hit `errSecInteractionNotAllowed`
+    /// (e.g. locked login keychain at boot or changed CDHash after an ad-hoc rebuild).
+    var isKeychainLockedWarning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isKeychainLockedWarning
     }
 
     var configDir: String? {
@@ -165,9 +191,11 @@ final class SecretStore: @unchecked Sendable {
     }
 
     private var isCustomConfigDirOverride: Bool {
+        #if TESTING
         if let env = ProcessInfo.processInfo.environment["DISK_HEALTH_CONFIG_DIR"], !env.isEmpty {
             return true
         }
+        #endif
         return false
     }
 
@@ -189,7 +217,10 @@ final class SecretStore: @unchecked Sendable {
     func resetForTesting() {
         lock.lock()
         defer { lock.unlock() }
+        #if TESTING
         _simulatedKeychainStatusForTesting = nil
+        #endif
+        _isKeychainLockedWarning = false
         sessionKeychainCache.removeAll()
         cachedFallbackPath = nil
         cachedFallbackSecrets = nil
@@ -198,18 +229,59 @@ final class SecretStore: @unchecked Sendable {
     }
 
     /// Stores a secret.
-    /// - IMPORTANT: By default (`allowInteractiveKeychain == false`), this writes ONLY to the local `0600` `.secrets.json` file (and updates the in-memory session cache) so it NEVER triggers an unprompted macOS Keychain popup.
-    /// - If `allowInteractiveKeychain == true` (called when user explicitly clicks "Onboard to Keychain"), it writes to the macOS Keychain and handles denial gracefully.
+    /// - In local-only mode (`useKeychainOptIn == false`): writes to `0600` `.secrets.json` + session cache.
+    /// - In Keychain-only mode (`useKeychainOptIn == true` and `allowInteractiveKeychain == true`):
+    ///   writes to Keychain outside lock, purges plaintext `.secrets.json` on success, and falls back only on failure.
     @discardableResult
     func setSecret(_ value: String, forKey key: String, allowInteractiveKeychain: Bool = false) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-
         if value.isEmpty {
             return deleteSecret(forKey: key, allowInteractiveKeychain: allowInteractiveKeychain)
         }
 
-        // Always persist to 0600 fallback file first so credentials are never lost even if Keychain is denied or locked
+        lock.lock()
+        let optIn = _useKeychainOptIn
+        #if TESTING
+        let simulated = _simulatedKeychainStatusForTesting
+        #else
+        let simulated: OSStatus? = nil
+        #endif
+        let customOverride = isCustomConfigDirOverride
+        lock.unlock()
+
+        if optIn && allowInteractiveKeychain {
+            let status: OSStatus
+            if let sim = simulated {
+                status = sim
+            } else if customOverride {
+                status = errSecSuccess
+            } else {
+                status = writeSecretToKeychainRaw(value, forKey: key)
+            }
+
+            lock.lock()
+            defer { lock.unlock() }
+            if status == errSecSuccess {
+                sessionKeychainCache[key] = value
+                _keychainState = .keychainReadyAndUnlocked
+                _isKeychainLockedWarning = false
+                if var secrets = loadFallbackSecrets(forMutation: true) {
+                    secrets.removeValue(forKey: key)
+                    _ = saveFallbackSecrets(secrets)
+                }
+                return true
+            } else {
+                _ = handleKeychainFailureStatusLocked(status)
+                // Fall through to save locally so user credentials are never lost on denial
+                guard var secrets = loadFallbackSecrets(forMutation: true) else { return false }
+                secrets[key] = value
+                let saved = saveFallbackSecrets(secrets)
+                if saved { sessionKeychainCache[key] = value }
+                return saved
+            }
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
         guard var secrets = loadFallbackSecrets(forMutation: true) else {
             return false
         }
@@ -219,85 +291,101 @@ final class SecretStore: @unchecked Sendable {
             return false
         }
         sessionKeychainCache[key] = value
-
-        guard allowInteractiveKeychain && _useKeychainOptIn else {
-            return localSaved
-        }
-
-        let kcResult = writeSecretToKeychainInteractiveLocked(value, forKey: key)
-        switch kcResult {
-        case .success:
-            return true
-        case .failure:
-            // Fallback file already saved above; return localSaved so caller never breaks
-            return localSaved
-        }
+        return localSaved
     }
 
     /// Reads a secret without EVER triggering an unprompted macOS Keychain modal dialog.
-    /// Only reads from macOS Keychain if `allowInteractiveKeychain == true` (explicit user button click).
+    /// When `useKeychainOptIn == true`, queries Keychain non-interactively (`kSecUseAuthenticationUIFail`)
+    /// if not in session cache; on `errSecInteractionNotAllowed`, sets `isKeychainLockedWarning = true`.
     func getSecret(forKey key: String, allowInteractiveKeychain: Bool = false) -> String? {
         lock.lock()
-        defer { lock.unlock() }
-
-        // 1. Check in-memory session cache first
         if let cached = sessionKeychainCache[key], !cached.isEmpty {
+            lock.unlock()
             return cached
         }
+        let optIn = _useKeychainOptIn
+        #if TESTING
+        let simulated = _simulatedKeychainStatusForTesting
+        #else
+        let simulated: OSStatus? = nil
+        #endif
+        let customOverride = isCustomConfigDirOverride
 
-        // 2. Check local 0600 .secrets.json file (cached in memory to avoid repeated disk reads on absent keys)
-        let fallback = loadFallbackSecrets(forMutation: false) ?? [:]
-        if let val = fallback[key], !val.isEmpty {
-            sessionKeychainCache[key] = val
-            return val
-        }
-
-        // 3. Only query macOS Keychain if explicitly requested by user interaction
-        guard allowInteractiveKeychain && _useKeychainOptIn else {
+        if !optIn {
+            let fallback = loadFallbackSecrets(forMutation: false) ?? [:]
+            if let val = fallback[key], !val.isEmpty {
+                sessionKeychainCache[key] = val
+                lock.unlock()
+                return val
+            }
+            lock.unlock()
             return nil
         }
+        lock.unlock()
 
-        if let simulated = _simulatedKeychainStatusForTesting {
-            handleKeychainFailureStatusLocked(simulated)
-            return nil
+        if let sim = simulated {
+            lock.lock()
+            defer { lock.unlock() }
+            if sim == errSecInteractionNotAllowed {
+                _isKeychainLockedWarning = true
+                _keychainState = .keychainLockedOrUnverified
+                return nil
+            } else if sim != errSecSuccess {
+                handleKeychainFailureStatusLocked(sim)
+                return nil
+            }
+            return sessionKeychainCache[key]
         }
 
-        guard !isCustomConfigDirOverride else {
-            return nil
+        if customOverride {
+            lock.lock()
+            defer { lock.unlock() }
+            let fallback = loadFallbackSecrets(forMutation: false) ?? [:]
+            return fallback[key]
         }
 
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: key,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
+        if !allowInteractiveKeychain {
+            let authCtx = LAContext()
+            authCtx.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = authCtx
+        }
 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
+
+        lock.lock()
+        defer { lock.unlock() }
         if status == errSecSuccess,
            let data = item as? Data,
            let str = String(data: data, encoding: .utf8),
            !str.isEmpty {
             sessionKeychainCache[key] = str
             _keychainState = .keychainReadyAndUnlocked
+            _isKeychainLockedWarning = false
             return str
+        } else if status == errSecInteractionNotAllowed {
+            _isKeychainLockedWarning = true
+            _keychainState = .keychainLockedOrUnverified
+            return nil
         } else if status != errSecItemNotFound {
             handleKeychainFailureStatusLocked(status)
         }
-
         return nil
     }
 
-    /// Explicit User Action: Onboards the provided secrets into macOS Keychain (or unlocks existing ones).
-    /// Releases internal lock during interactive Security framework calls so UI/config readers never stall on a modal prompt.
+    /// Explicit User Action: Onboards the provided secrets into macOS Keychain (or unlocks existing ones),
+    /// then purges migrated plaintext entries from `.secrets.json` so Keychain-only mode leaves zero plaintext on disk.
     func onboardOrUnlockKeychainInteractive(secretsToStore: [String: String]) -> Result<KeychainIntegrationState, DiskHealthError> {
         lock.lock()
         _useKeychainOptIn = true
 
-        // Always ensure non-empty secrets are saved in local 0600 fallback first so nothing is lost on Deny.
-        // Fail closed when existing .secrets.json is unreadable or corrupt to avoid wiping other secrets.
         let secretsPath = fallbackSecretsPath
         guard var localSecrets = loadFallbackSecrets(forMutation: true) else {
             lock.unlock()
@@ -320,9 +408,14 @@ final class SecretStore: @unchecked Sendable {
             sessionKeychainCache[k] = v
         }
 
+        #if TESTING
         if let simulated = _simulatedKeychainStatusForTesting {
             if simulated == errSecSuccess {
+                // Purge migrated secrets from plaintext .secrets.json in Keychain-only mode
+                for k in localSecrets.keys { localSecrets.removeValue(forKey: k) }
+                _ = saveFallbackSecrets(localSecrets)
                 _keychainState = .keychainReadyAndUnlocked
+                _isKeychainLockedWarning = false
                 lock.unlock()
                 return .success(.keychainReadyAndUnlocked)
             } else {
@@ -331,9 +424,13 @@ final class SecretStore: @unchecked Sendable {
                 return .failure(err)
             }
         }
+        #endif
 
         if isCustomConfigDirOverride {
+            for k in localSecrets.keys { localSecrets.removeValue(forKey: k) }
+            _ = saveFallbackSecrets(localSecrets)
             _keychainState = .keychainReadyAndUnlocked
+            _isKeychainLockedWarning = false
             lock.unlock()
             return .success(.keychainReadyAndUnlocked)
         }
@@ -351,9 +448,9 @@ final class SecretStore: @unchecked Sendable {
             }
         }
 
-        // Also attempt to read telegramBotToken and webhookUrl from Keychain if local was empty
+        // Recover any secrets already stored in Keychain when local was empty
         var recovered: [String: String] = [:]
-        for key in ["telegramBotToken", "webhookUrl"] where (secretsSnapshot[key] ?? "").isEmpty {
+        for key in ["telegramBotToken", "webhookUrl", "metricsServerAuthToken"] where (secretsSnapshot[key] ?? "").isEmpty {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: serviceName,
@@ -377,41 +474,48 @@ final class SecretStore: @unchecked Sendable {
         }
 
         lock.lock()
-        if !recovered.isEmpty {
-            if var merged = loadFallbackSecrets(forMutation: true) {
-                for (k, v) in recovered {
-                    merged[k] = v
-                }
-                if saveFallbackSecrets(merged) {
-                    for (k, v) in recovered {
-                        sessionKeychainCache[k] = v
-                    }
-                }
-            } else {
-                for (k, v) in recovered {
-                    sessionKeychainCache[k] = v
-                }
-            }
+        for (k, v) in recovered {
+            sessionKeychainCache[k] = v
+        }
+        // Purge plaintext .secrets.json now that secrets are verified in macOS Keychain
+        if var remaining = loadFallbackSecrets(forMutation: true) {
+            for k in secretsSnapshot.keys { remaining.removeValue(forKey: k) }
+            for k in recovered.keys { remaining.removeValue(forKey: k) }
+            _ = saveFallbackSecrets(remaining)
         }
         _keychainState = .keychainReadyAndUnlocked
+        _isKeychainLockedWarning = false
         lock.unlock()
         return .success(.keychainReadyAndUnlocked)
     }
 
-    /// Disables macOS Keychain integration and uses strictly `.secrets.json` (0600) + `.env`.
+    /// Disables macOS Keychain integration and restores cached secrets to `.secrets.json` (0600).
     func switchToLocalRestrictedStorageOnly() {
         lock.lock()
         defer { lock.unlock() }
+        if !sessionKeychainCache.isEmpty, var existing = loadFallbackSecrets(forMutation: true) {
+            for (k, v) in sessionKeychainCache where !v.isEmpty {
+                existing[k] = v
+            }
+            _ = saveFallbackSecrets(existing)
+        }
         _useKeychainOptIn = false
+        _isKeychainLockedWarning = false
         _keychainState = .localOnlyDefault
     }
 
     @discardableResult
     func deleteSecret(forKey key: String, allowInteractiveKeychain: Bool = false) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-
+        let optIn = _useKeychainOptIn
+        let customOverride = isCustomConfigDirOverride
+        #if TESTING
+        let simulated = _simulatedKeychainStatusForTesting
+        #else
+        let simulated: OSStatus? = nil
+        #endif
         guard var secrets = loadFallbackSecrets(forMutation: true) else {
+            lock.unlock()
             return false
         }
         secrets.removeValue(forKey: key)
@@ -419,9 +523,10 @@ final class SecretStore: @unchecked Sendable {
         if localOk {
             sessionKeychainCache.removeValue(forKey: key)
         }
+        lock.unlock()
 
-        if allowInteractiveKeychain && _useKeychainOptIn && !isCustomConfigDirOverride && _simulatedKeychainStatusForTesting == nil {
-            _ = deleteSecretFromKeychainLocked(key: key)
+        if (allowInteractiveKeychain || optIn) && optIn && !customOverride && simulated == nil {
+            _ = deleteSecretFromKeychainRaw(key: key)
         }
         return localOk
     }
@@ -459,33 +564,6 @@ final class SecretStore: @unchecked Sendable {
         return status
     }
 
-    private func writeSecretToKeychainInteractiveLocked(_ value: String, forKey key: String) -> Result<Void, DiskHealthError> {
-        guard value.data(using: .utf8) != nil else {
-            return .failure(.secretStoreFailure(key: key))
-        }
-
-        if let simulated = _simulatedKeychainStatusForTesting {
-            if simulated == errSecSuccess {
-                _keychainState = .keychainReadyAndUnlocked
-                return .success(())
-            } else {
-                return .failure(handleKeychainFailureStatusLocked(simulated))
-            }
-        }
-
-        if isCustomConfigDirOverride {
-            _keychainState = .keychainReadyAndUnlocked
-            return .success(())
-        }
-
-        let status = writeSecretToKeychainRaw(value, forKey: key)
-        if status == errSecSuccess {
-            _keychainState = .keychainReadyAndUnlocked
-            return .success(())
-        }
-        return .failure(handleKeychainFailureStatusLocked(status))
-    }
-
     private func isUserDeniedOrCancelled(_ status: OSStatus) -> Bool {
         return status == errSecAuthFailed ||           // -25293 (User clicked Deny or auth failed)
                status == errSecUserCanceled ||         // -128   (User cancelled dialog)
@@ -504,7 +582,7 @@ final class SecretStore: @unchecked Sendable {
         }
     }
 
-    private func deleteSecretFromKeychainLocked(key: String) -> Bool {
+    private func deleteSecretFromKeychainRaw(key: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
@@ -549,6 +627,8 @@ final class SecretStore: @unchecked Sendable {
                 data.append(buf, count: n)
             } else if n < 0 && errno == EINTR {
                 continue
+            } else if n < 0 {
+                return forMutation ? nil : [:]
             } else {
                 break
             }

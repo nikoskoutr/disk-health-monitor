@@ -37,7 +37,7 @@ final class WebhookNotifier {
                 if let host = url.host, !host.isEmpty {
                     result = result.replacingOccurrences(of: "\(host)\(url.path)", with: "\(host)/[REDACTED_WEBHOOK_PATH]")
                 }
-                if url.path.count >= 12 {
+                if url.path.count >= 6 {
                     result = result.replacingOccurrences(of: url.path, with: "/[REDACTED_WEBHOOK_PATH]")
                 }
             }
@@ -48,8 +48,30 @@ final class WebhookNotifier {
         return result
     }
 
-    static func buildPayload(snapshot: DiskHealthSnapshot, title: String, eventType: String) -> [String: Any] {
-        let issueSummaries = snapshot.issues.map { "\($0.severity.emoji) [\($0.code)] \($0.title): \($0.detail)" }
+    private static func sanitizeMentions(_ text: String) -> String {
+        return text
+            .replacingOccurrences(of: "@everyone", with: "@\u{200B}everyone")
+            .replacingOccurrences(of: "@here", with: "@\u{200B}here")
+    }
+
+    private static func truncateLineBounded(_ text: String, maxLength: Int) -> String {
+        guard text.count > maxLength else { return text }
+        var kept: [String] = []
+        var total = 0
+        for line in text.components(separatedBy: "\n") {
+            let add = line.count + (kept.isEmpty ? 0 : 1)
+            if total + add > maxLength { break }
+            kept.append(line)
+            total += add
+        }
+        if kept.isEmpty {
+            return String(text.prefix(maxLength)) + "\n... [truncated]"
+        }
+        return kept.joined(separator: "\n") + "\n... [truncated]"
+    }
+
+    static func buildPayload(snapshot: DiskHealthSnapshot, title: String, eventType: String, redactSerials: Bool = false) -> [String: Any] {
+        let issueSummaries = snapshot.issues.map { "\($0.severity.emoji) [\($0.code)] \(sanitizeMentions($0.title)): \(sanitizeMentions($0.detail))" }
         let issuesText = issueSummaries.isEmpty ? "All storage and filesystem health checks passed." : issueSummaries.joined(separator: "\n")
         let tempText: String = {
             guard snapshot.hasTemperature else { return "N/A" }
@@ -57,32 +79,40 @@ final class WebhookNotifier {
                 ? "\(snapshot.temperatureCelsius)°C (Peak: \(snapshot.peakTemperatureCelsius)°C)"
                 : "\(snapshot.temperatureCelsius)°C (Die Sensor)"
         }()
-        let markdownSummary = """
-        \(snapshot.overallSeverity.emoji) **\(title)**
+        let safeTitle = sanitizeMentions(title)
+        let safeDevice = sanitizeMentions("\(snapshot.vendorName) \(snapshot.productName)".trimmingCharacters(in: .whitespaces))
+        let safeMount = snapshot.isMounted ? sanitizeMentions(snapshot.mountPoint) : "UNMOUNTED"
+        let discordMarkdown = """
+        \(snapshot.overallSeverity.emoji) **\(safeTitle)**
         • **Status:** \(snapshot.overallSeverity.rawValue) (Score: \(snapshot.healthScore)/100)
-        • **Device:** \(snapshot.vendorName) \(snapshot.productName) (`\(snapshot.bsdName.isEmpty ? "offline" : snapshot.bsdName)`)
+        • **Device:** \(safeDevice) (`\(snapshot.bsdName.isEmpty ? "offline" : snapshot.bsdName)`)
         • **Bus / Link:** \(snapshot.interconnectType) • \(snapshot.linkSpeedFormatted)
-        • **Volume:** \(snapshot.isMounted ? snapshot.mountPoint : "UNMOUNTED")
+        • **Volume:** \(safeMount)
         • **Temperature:** \(tempText)
         • **Findings:**
         \(issuesText)
         """
+        let slackMarkdown = """
+        \(snapshot.overallSeverity.emoji) *\(safeTitle)*
+        • *Status:* \(snapshot.overallSeverity.rawValue) (Score: \(snapshot.healthScore)/100)
+        • *Device:* \(safeDevice) (`\(snapshot.bsdName.isEmpty ? "offline" : snapshot.bsdName)`)
+        • *Bus / Link:* \(snapshot.interconnectType) • \(snapshot.linkSpeedFormatted)
+        • *Volume:* \(safeMount)
+        • *Temperature:* \(tempText)
+        • *Findings:*
+        \(issuesText)
+        """
 
-        let trimmedSummary: String
-        if markdownSummary.count > 1900 {
-            trimmedSummary = String(markdownSummary.prefix(1900)) + "\n... [truncated]"
-        } else {
-            trimmedSummary = markdownSummary
-        }
-
+        let trimmedDiscord = truncateLineBounded(discordMarkdown, maxLength: 1900)
+        let trimmedSlack = truncateLineBounded(slackMarkdown, maxLength: 1900)
         let safeUsedPercent = snapshot.usedPercent.isFinite ? snapshot.usedPercent : 0.0
 
         return [
-            "content": trimmedSummary, // Discord / Mattermost compatibility
-            "text": trimmedSummary,    // Slack compatibility
-            "message": trimmedSummary, // ntfy compatibility
+            "content": trimmedDiscord, // Discord / Mattermost compatibility
+            "text": trimmedSlack,      // Slack compatibility
+            "message": trimmedSlack,   // ntfy compatibility
             "event": eventType,
-            "title": title,
+            "title": safeTitle,
             "timestamp": snapshot.formattedTime,
             "overallSeverity": snapshot.overallSeverity.rawValue,
             "healthScore": snapshot.healthScore,
@@ -90,7 +120,7 @@ final class WebhookNotifier {
                 "vendorName": snapshot.vendorName,
                 "productName": snapshot.productName,
                 "bsdName": snapshot.bsdName,
-                "serialNumber": snapshot.serialNumber,
+                "serialNumber": redactSerials ? "[REDACTED]" : snapshot.serialNumber,
                 "interconnectType": snapshot.interconnectType,
                 "linkSpeedFormatted": snapshot.linkSpeedFormatted
             ],
@@ -104,11 +134,19 @@ final class WebhookNotifier {
             ],
             "smart": [
                 "valid": snapshot.smartValid,
+                "sourceType": snapshot.smartSourceType,
+                "hasTemperature": snapshot.hasTemperature,
                 "temperatureCelsius": snapshot.temperatureCelsius,
+                "peakTemperatureCelsius": snapshot.peakTemperatureCelsius,
                 "lifeRemainingPercent": snapshot.lifeRemainingPercent,
                 "availableSpare": snapshot.availableSpare,
                 "mediaErrors": snapshot.mediaErrors,
-                "unsafeShutdowns": snapshot.unsafeShutdowns
+                "unsafeShutdowns": snapshot.unsafeShutdowns,
+                "totalTerabytesWritten": snapshot.totalTerabytesWritten,
+                "busErrorCount": snapshot.busErrorCount,
+                "busResetCount": snapshot.busResetCount,
+                "isControllerUnresponsive": snapshot.isControllerUnresponsive,
+                "damagedExtentsCount": snapshot.damagedExtents.count
             ],
             "issues": snapshot.issues.map { [
                 "code": $0.code,
@@ -122,20 +160,21 @@ final class WebhookNotifier {
     private func postWebhook(
         rawUrl: String,
         payload: [String: Any],
-        completion: @escaping (Bool, Int, String) -> Void
+        isTest: Bool = false,
+        completion: @escaping (Bool, Int, TimeInterval?, String) -> Void
     ) {
         let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
               (scheme == "https" || scheme == "http") else {
-            completion(false, 0, "Please enter a valid HTTP/HTTPS Webhook URL.")
+            completion(false, 0, nil, "Please enter a valid HTTP/HTTPS Webhook URL.")
             return
         }
 
         guard JSONSerialization.isValidJSONObject(payload),
               let body = try? JSONSerialization.data(withJSONObject: payload) else {
-            completion(false, 0, "Failed to serialize webhook JSON payload.")
+            completion(false, 0, nil, "Failed to serialize webhook JSON payload.")
             return
         }
 
@@ -147,34 +186,50 @@ final class WebhookNotifier {
         let task = session.dataTask(with: request) { data, response, error in
             if let error = error {
                 let safeErr = WebhookNotifier.redactWebhookUrl(error.localizedDescription, webhookUrl: trimmed)
-                completion(false, 0, safeErr)
+                completion(false, 0, nil, safeErr)
                 return
             }
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let httpResp = response as? HTTPURLResponse
+            let statusCode = httpResp?.statusCode ?? 0
+            var retryAfter: TimeInterval? = nil
+            if let hdr = httpResp?.value(forHTTPHeaderField: "Retry-After"), let secs = TimeInterval(hdr) {
+                retryAfter = secs
+            }
             if (200...299).contains(statusCode) {
-                completion(true, statusCode, "Webhook test payload delivered (HTTP \(statusCode))!")
+                completion(true, statusCode, nil, isTest ? "Webhook test payload delivered (HTTP \(statusCode))!" : "Webhook payload delivered (HTTP \(statusCode)).")
             } else {
                 let rawResp = data.flatMap { String(data: $0, encoding: .utf8) } ?? "HTTP \(statusCode)"
                 let safeResp = WebhookNotifier.redactWebhookUrl(rawResp, webhookUrl: trimmed)
-                completion(false, statusCode, "HTTP \(statusCode): \(safeResp)")
+                completion(false, statusCode, retryAfter, "HTTP \(statusCode): \(safeResp)")
             }
         }
         task.resume()
     }
 
-    func sendWebhookAsync(snapshot: DiskHealthSnapshot, title: String, eventType: String = "health_alert", completion: ((Bool) -> Void)? = nil) {
-        let webhookUrlStr = ConfigManager.shared.resolvedWebhookUrl
+    func sendWebhookDetailedAsync(
+        snapshot: DiskHealthSnapshot,
+        title: String,
+        eventType: String = "health_alert",
+        completion: @escaping (Bool, TimeInterval?, String) -> Void
+    ) {
+        let webhookUrlStr = ConfigManager.shared.resolvedWebhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !webhookUrlStr.isEmpty else {
-            completion?(false)
+            completion(false, nil, "Webhook not configured")
             return
         }
         let payload = WebhookNotifier.buildPayload(snapshot: snapshot, title: title, eventType: eventType)
-        postWebhook(rawUrl: webhookUrlStr, payload: payload) { ok, statusCode, msg in
+        postWebhook(rawUrl: webhookUrlStr, payload: payload, isTest: false) { ok, statusCode, retryAfter, msg in
             if ok {
                 ConfigManager.shared.log("Webhook notification sent successfully (HTTP \(statusCode)).")
             } else {
                 ConfigManager.shared.log("Webhook send error: \(msg)")
             }
+            completion(ok, retryAfter, msg)
+        }
+    }
+
+    func sendWebhookAsync(snapshot: DiskHealthSnapshot, title: String, eventType: String = "health_alert", completion: ((Bool) -> Void)? = nil) {
+        sendWebhookDetailedAsync(snapshot: snapshot, title: title, eventType: eventType) { ok, _, _ in
             completion?(ok)
         }
     }
@@ -189,9 +244,9 @@ final class WebhookNotifier {
             return
         }
 
-        let snap = DiskHealthMonitor.shared.currentSnapshot ?? DiskHealthMonitor.shared.evaluateHealth(forceCanary: false, allowNotifications: false)
+        let snap = DiskHealthMonitor.shared.currentSnapshot ?? DiskHealthMonitor.shared.evaluateHealth(forceCanary: false, allowNotifications: false, persistState: false)
         let payload = WebhookNotifier.buildPayload(snapshot: snap, title: "Disk Health Monitor Webhook Test", eventType: "test_alert")
-        postWebhook(rawUrl: trimmed, payload: payload) { ok, _, msg in
+        postWebhook(rawUrl: trimmed, payload: payload, isTest: true) { ok, _, _, msg in
             completion(ok, msg)
         }
     }

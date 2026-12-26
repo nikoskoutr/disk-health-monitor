@@ -134,7 +134,7 @@ if [[ "${OPT_UNIVERSAL}" == "true" ]]; then
         -import-objc-header "${SCRIPT_DIR}/src/bridge/DiskHealthBridge.h" \
         "${SWIFT_SOURCES[@]}" \
         "${BRIDGE_OBJECTS[@]}" \
-        -framework Cocoa -framework SwiftUI -framework IOKit -framework CoreFoundation -framework UserNotifications -framework Security -framework DiskArbitration -framework Network \
+        -framework Cocoa -framework SwiftUI -framework IOKit -framework CoreFoundation -framework UserNotifications -framework Security -framework LocalAuthentication -framework DiskArbitration -framework Network \
         -o "${BUILD_CACHE_DIR}/${APP_NAME}-arm64"
 
     swiftc -O -whole-module-optimization -Xlinker -dead_strip -target x86_64-apple-macos13.0 \
@@ -142,7 +142,7 @@ if [[ "${OPT_UNIVERSAL}" == "true" ]]; then
         -import-objc-header "${SCRIPT_DIR}/src/bridge/DiskHealthBridge.h" \
         "${SWIFT_SOURCES[@]}" \
         "${BRIDGE_OBJECTS[@]}" \
-        -framework Cocoa -framework SwiftUI -framework IOKit -framework CoreFoundation -framework UserNotifications -framework Security -framework DiskArbitration -framework Network \
+        -framework Cocoa -framework SwiftUI -framework IOKit -framework CoreFoundation -framework UserNotifications -framework Security -framework LocalAuthentication -framework DiskArbitration -framework Network \
         -o "${BUILD_CACHE_DIR}/${APP_NAME}-x86_64"
 
     lipo -create -output "${BINARY_PATH}" "${BUILD_CACHE_DIR}/${APP_NAME}-arm64" "${BUILD_CACHE_DIR}/${APP_NAME}-x86_64"
@@ -161,6 +161,7 @@ else
         -framework CoreFoundation \
         -framework UserNotifications \
         -framework Security \
+    -framework LocalAuthentication \
         -framework DiskArbitration \
         -framework Network \
         -o "${BINARY_PATH}"
