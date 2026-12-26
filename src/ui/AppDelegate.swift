@@ -25,14 +25,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var cachedDevices: [DiskHardwareMetrics] = []
     private var cachedMounts: [MountedVolumeInfo] = []
     private let cacheLock = NSLock()
+    private let powerStateQueue = DispatchQueue(label: "io.github.disk-health.power-events", qos: .utility)
     private var mountDebounceWorkItem: DispatchWorkItem?
     private var wakeWorkItem: DispatchWorkItem?
     private var configRefreshWorkItem: DispatchWorkItem?
     private var isRefreshingHealth: Bool = false
+    private var pendingRefresh: Bool = false
     private var pendingForceCanary: Bool = false
     private var pendingRefreshDiskCache: Bool = false
+    private var isMenuOpen: Bool = false
+    private var pendingMenuRebuildAfterClose: Bool = false
     private var lastStatusSymbolSeverity: HealthSeverity?
-    private var lastStatusTitle: String = ""
     private var statusSymbolCache: [HealthSeverity: NSImage] = [:]
 
     private func cachedStatusImage(for severity: HealthSeverity) -> NSImage? {
@@ -216,7 +219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         dailyDigestItem = NSMenuItem(title: "Daily Telegram Health Digest (09:00)", action: #selector(toggleDailyDigest), keyEquivalent: "")
         dailyDigestItem.target = self
-        dailyDigestItem.state = DiskHealthMonitor.shared.dailySummaryEnabled ? .on : .off
+        dailyDigestItem.state = DiskHealthMonitor.shared.publishedDailySummaryEnabled ? .on : .off
         menu.addItem(dailyDigestItem)
 
         menu.addItem(NSMenuItem.separator())
@@ -262,25 +265,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         selectDiskMenu.removeAllItems()
 
         cacheLock.lock()
-        var devices = cachedDevices
-        var mounts = cachedMounts
+        let devices = cachedDevices
+        let mounts = cachedMounts
         cacheLock.unlock()
 
         if devices.isEmpty && mounts.isEmpty && triggerBackgroundUpdateIfEmpty {
-            if Thread.isMainThread {
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    guard let self = self else { return }
-                    self.updateDiskCache()
-                    DispatchQueue.main.async {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self else { return }
+                self.updateDiskCache()
+                DispatchQueue.main.async {
+                    if !self.isMenuOpen {
                         self.populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: false)
+                    } else {
+                        self.pendingMenuRebuildAfterClose = true
                     }
                 }
-            } else {
-                updateDiskCache()
-                cacheLock.lock()
-                devices = cachedDevices
-                mounts = cachedMounts
-                cacheLock.unlock()
             }
         }
 
@@ -319,11 +318,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var label = "\(vendor.isEmpty ? "" : vendor + " ")\(prod) (\(bsd), \(bus))"
 
             if let dSnap = multi?.disks.first(where: { $0.bsdName == bsd || (!serial.isEmpty && $0.serialNumber == serial) }) {
-                let statusText = (dSnap.smartValid && dSnap.temperatureCelsius > 0)
+                let statusText = dSnap.hasTemperature
                     ? "\(dSnap.temperatureCelsius)°C"
-                    : ((d.smartValid && d.temperatureCelsius > 0) ? "\(d.temperatureCelsius)°C" : "OK")
+                    : (d.temperatureCelsius > 0 ? "\(d.temperatureCelsius)°C" : "OK")
                 label += " [\(dSnap.overallSeverity.emoji) \(statusText)]"
-            } else if d.smartValid && d.temperatureCelsius > 0 {
+            } else if d.temperatureCelsius > 0 {
                 label += " [🟢 \(d.temperatureCelsius)°C]"
             }
 
@@ -378,29 +377,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleMonitorAllDisksAction(_ sender: NSMenuItem) {
-        ConfigManager.shared.updateConfig {
-            $0.monitorAllDisks.toggle()
-            if $0.monitorAllDisks {
-                $0.monitoredTargets.removeAll()
+        configRefreshWorkItem?.cancel()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            ConfigManager.shared.updateConfig {
+                $0.monitorAllDisks.toggle()
+                if $0.monitorAllDisks {
+                    $0.monitoredTargets.removeAll()
+                }
+            }
+            DispatchQueue.main.async {
+                self?.configRefreshWorkItem?.cancel()
+                self?.refreshHealth(forceCanary: true)
             }
         }
-        refreshHealth(forceCanary: true)
     }
 
     @objc private func selectDiskTarget(_ sender: NSMenuItem) {
         guard let target = sender.representedObject as? String else { return }
         ConfigManager.shared.log("User selected disk target: \(target)")
-        if ConfigManager.shared.currentConfig.monitorAllDisks {
-            ConfigManager.shared.setMonitorAllDisks(false)
+        configRefreshWorkItem?.cancel()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if ConfigManager.shared.currentConfig.monitorAllDisks {
+                ConfigManager.shared.setMonitorAllDisks(false)
+            }
+            if target == "auto" {
+                DiskHealthMonitor.shared.setMonitoredTarget(volumePath: nil, deviceQuery: nil)
+            } else if target.hasPrefix("/") {
+                DiskHealthMonitor.shared.setMonitoredTarget(volumePath: target, deviceQuery: nil)
+            } else {
+                DiskHealthMonitor.shared.setMonitoredTarget(volumePath: nil, deviceQuery: target)
+            }
+            DispatchQueue.main.async {
+                self?.configRefreshWorkItem?.cancel()
+                self?.refreshHealth(forceCanary: true)
+            }
         }
-        if target == "auto" {
-            DiskHealthMonitor.shared.setMonitoredTarget(volumePath: nil, deviceQuery: nil)
-        } else if target.hasPrefix("/") {
-            DiskHealthMonitor.shared.setMonitoredTarget(volumePath: target, deviceQuery: nil)
-        } else {
-            DiskHealthMonitor.shared.setMonitoredTarget(volumePath: nil, deviceQuery: target)
-        }
-        refreshHealth(forceCanary: true)
     }
 
     func testingSetSelectDiskMenu(_ menu: NSMenu) {
@@ -412,13 +423,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        dailyDigestItem.state = DiskHealthMonitor.shared.dailySummaryEnabled ? .on : .off
+        isMenuOpen = true
+        pendingMenuRebuildAfterClose = false
+        dailyDigestItem.state = DiskHealthMonitor.shared.publishedDailySummaryEnabled ? .on : .off
         populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: false)
         refreshHealth(forceCanary: false, refreshDiskCache: true)
         if let hostingView = menu.items.first?.view {
             hostingView.invalidateIntrinsicContentSize()
             let fitting = hostingView.fittingSize
             hostingView.frame = NSRect(x: 0, y: 0, width: 385, height: max(310, fitting.height))
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
+        if pendingMenuRebuildAfterClose {
+            pendingMenuRebuildAfterClose = false
+            populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: false)
         }
     }
 
@@ -459,16 +480,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
+    /// Safely dismisses the status bar dropdown menu without touching open Settings windows.
+    static func dismissStatusMenu() {
+        let dismiss: () -> Void = {
+            (NSApp.delegate as? AppDelegate)?.statusItem?.menu?.cancelTracking()
+        }
+        if Thread.isMainThread {
+            dismiss()
+        } else {
+            DispatchQueue.main.async(execute: dismiss)
+        }
+    }
+
     @objc private func systemWillSleep(_ note: Notification) {
         pollTimer?.invalidate()
         mountDebounceWorkItem?.cancel()
         wakeWorkItem?.cancel()
         configRefreshWorkItem?.cancel()
-        DiskHealthMonitor.shared.noteSystemWillSleep()
+        powerStateQueue.async {
+            DiskHealthMonitor.shared.noteSystemWillSleep()
+        }
     }
 
     @objc private func systemDidWake(_ note: Notification) {
-        DiskHealthMonitor.shared.noteSystemDidWake()
+        powerStateQueue.async {
+            DiskHealthMonitor.shared.noteSystemDidWake()
+        }
         wakeWorkItem?.cancel()
         // Wait 8 seconds for external USB/Thunderbolt buses to re-enumerate before polling
         let work = DispatchWorkItem { [weak self] in
@@ -492,6 +529,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshHealth(forceCanary: Bool, refreshDiskCache: Bool = false) {
         cacheLock.lock()
         if isRefreshingHealth {
+            pendingRefresh = true
             if forceCanary { pendingForceCanary = true }
             if refreshDiskCache { pendingRefreshDiskCache = true }
             cacheLock.unlock()
@@ -500,6 +538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isRefreshingHealth = true
         var runForceCanary = forceCanary || pendingForceCanary
         var runRefreshDiskCache = refreshDiskCache || pendingRefreshDiskCache
+        pendingRefresh = false
         pendingForceCanary = false
         pendingRefreshDiskCache = false
         cacheLock.unlock()
@@ -512,15 +551,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: runForceCanary, allowNotifications: true)
                 DispatchQueue.main.async {
                     if runRefreshDiskCache {
-                        self.populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: false)
+                        if self.isMenuOpen {
+                            self.pendingMenuRebuildAfterClose = true
+                        } else {
+                            self.populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: false)
+                        }
                     }
                     self.updateStatusBarButton(with: multi)
                 }
 
                 self.cacheLock.lock()
-                if self.pendingForceCanary || self.pendingRefreshDiskCache {
+                if self.pendingRefresh || self.pendingForceCanary || self.pendingRefreshDiskCache {
                     runForceCanary = self.pendingForceCanary
                     runRefreshDiskCache = self.pendingRefreshDiskCache
+                    self.pendingRefresh = false
                     self.pendingForceCanary = false
                     self.pendingRefreshDiskCache = false
                     self.cacheLock.unlock()
@@ -548,7 +592,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return " \(multi.disks.count) Disks\(tempStr)"
             }
         } else if let snap = multi.primarySnapshot ?? multi.disks.first {
-            let rawName = snap.mountPoint.isEmpty ? (snap.bsdName.isEmpty ? "Disk" : snap.bsdName) : (snap.mountPoint as NSString).lastPathComponent
+            let rawName: String
+            if snap.mountPoint == "/" {
+                rawName = snap.bsdName.isEmpty ? "Macintosh HD" : snap.bsdName
+            } else if !snap.mountPoint.isEmpty {
+                rawName = (snap.mountPoint as NSString).lastPathComponent
+            } else {
+                rawName = snap.bsdName.isEmpty ? "Disk" : snap.bsdName
+            }
             let shortName = rawName.count > 18 ? String(rawName.prefix(16)) + "…" : rawName
             let hasValidTemp = snap.hasTemperature
             if !snap.isMounted || !snap.hardwareFound {
@@ -579,25 +630,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let newTitle = AppDelegate.formatStatusBarTitle(for: multi)
         if !newTitle.isEmpty && button.title != newTitle {
             button.title = newTitle
-            lastStatusTitle = newTitle
-        }
-    }
-
-    private func updateStatusBarButton(with snap: DiskHealthSnapshot) {
-        if let multi = DiskHealthMonitor.shared.publishedMultiSnapshot {
-            updateStatusBarButton(with: multi)
-        } else {
-            let dummyMulti = MultiDiskHealthSnapshot(
-                timestamp: snap.timestamp,
-                formattedTime: snap.formattedTime,
-                formattedShortTime: snap.formattedShortTime,
-                overallSeverity: snap.overallSeverity,
-                worstHealthScore: snap.healthScore,
-                averageHealthScore: snap.healthScore,
-                totalIssuesCount: snap.issues.count,
-                disks: [snap]
-            )
-            updateStatusBarButton(with: dummyMulti)
         }
     }
 
@@ -648,26 +680,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func verifyVolumeNow() {
-        DiskHealthMonitor.shared.runVolumeVerification(sendTelegram: true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            DiskHealthMonitor.shared.runVolumeVerification(sendTelegram: true)
+        }
     }
 
     @objc private func sendTelegramReportNow() {
+        let selectedKey = DiskHealthMonitor.shared.selectedDashboardDriveKey
         DispatchQueue.global(qos: .userInitiated).async {
             let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: false)
-            let selectedKey = DiskHealthMonitor.shared.selectedDashboardDriveKey
-            let snap = multi.disks.first(where: { $0.driveKey == selectedKey })
+            guard let snap = multi.disks.first(where: { $0.driveKey == selectedKey })
                 ?? DiskHealthMonitor.shared.currentSnapshot
                 ?? multi.primarySnapshot
-                ?? multi.disks[0]
+                ?? multi.disks.first else {
+                return
+            }
             let html = TelegramNotifier.shared.formatReportHTML(snapshot: snap, title: "On-Demand Disk Health Report")
             TelegramNotifier.shared.sendMessage(htmlText: html, disableNotification: false)
         }
     }
 
     @objc private func toggleDailyDigest() {
-        let next = !DiskHealthMonitor.shared.dailySummaryEnabled
-        DiskHealthMonitor.shared.dailySummaryEnabled = next
+        let next = !DiskHealthMonitor.shared.publishedDailySummaryEnabled
         dailyDigestItem.state = next ? .on : .off
+        DiskHealthMonitor.shared.setDailySummaryEnabledAsync(next)
     }
 
     @objc private func openVolumeInFinder() {
@@ -686,6 +722,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        mountDebounceWorkItem?.cancel()
+        wakeWorkItem?.cancel()
+        configRefreshWorkItem?.cancel()
+        configCancellable?.cancel()
+        configCancellable = nil
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        OpenMetricsServer.shared.stop()
+        PowerManagementService.shared.stopPreSleepShield()
         SingleInstanceLock.shared.release()
     }
 }

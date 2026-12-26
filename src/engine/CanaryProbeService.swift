@@ -47,27 +47,31 @@ final class CanaryProbeService: @unchecked Sendable {
         return newLock
     }
 
-    /// Clears the 300-second per-mount canary result cache.
+    /// Clears the 300-second per-mount canary result cache and prunes idle lock entries.
     func resetCache() {
         lock.lock()
         cacheByMount.removeAll()
+        if mountExecutionLocks.count > 32 {
+            // Only evict locks that are currently unheld to preserve per-mount serialization.
+            for (mountKey, mountLock) in Array(mountExecutionLocks) where mountLock.try() {
+                mountLock.unlock()
+                mountExecutionLocks.removeValue(forKey: mountKey)
+            }
+        }
         lock.unlock()
     }
 
     /// Executes an active canary probe on target volume, using 300s cache unless forced.
-    ///
-    /// - Parameters:
-    ///   - targetMount: Filesystem mount path (e.g. "/" or "/Volumes/T7").
-    ///   - force: If true, bypasses the 300s cache and executes live I/O immediately.
-    ///   - nowTs: Current Unix epoch timestamp for cache expiration.
-    /// - Returns: `CanaryProbeResult` indicating probe health and I/O latency.
     func runCanaryCheck(targetMount: String, force: Bool, nowTs: TimeInterval = Date().timeIntervalSince1970) -> CanaryProbeResult {
         let key = targetMount.isEmpty ? "/" : targetMount
         lock.lock()
-        if !force, let entry = cacheByMount[key], (nowTs - entry.timestamp) < 300, entry.timestamp > 0 {
-            let res = entry.result
-            lock.unlock()
-            return res
+        if !force, let entry = cacheByMount[key], entry.timestamp > 0 {
+            let age = nowTs - entry.timestamp
+            if age >= 0 && age < 300 {
+                let res = entry.result
+                lock.unlock()
+                return res
+            }
         }
         lock.unlock()
 
@@ -78,19 +82,23 @@ final class CanaryProbeService: @unchecked Sendable {
         // Re-check cache under mountLock in case another thread just completed the pass
         if !force {
             lock.lock()
-            if let entry = cacheByMount[key], (nowTs - entry.timestamp) < 300, entry.timestamp > 0 {
-                let res = entry.result
-                lock.unlock()
-                return res
+            if let entry = cacheByMount[key], entry.timestamp > 0 {
+                let age = nowTs - entry.timestamp
+                if age >= 0 && age < 300 {
+                    let res = entry.result
+                    lock.unlock()
+                    return res
+                }
             }
             lock.unlock()
         }
 
-        var result = performSingleCanaryPass(targetMount: targetMount)
+        var result = performSingleCanaryPass(targetMount: key)
         if !result.ok || result.latencyMs > 300.0 {
             usleep(50_000) // 50ms settle before retry pass to filter transient scheduler spikes
-            let secondPass = performSingleCanaryPass(targetMount: targetMount)
-            if secondPass.ok || !result.ok {
+            let secondPass = performSingleCanaryPass(targetMount: key)
+            // Always propagate a real failure on pass 2 or a healthier/lower-latency pass 2
+            if !secondPass.ok || !result.ok || secondPass.latencyMs < result.latencyMs {
                 result = secondPass
             }
         }
@@ -100,16 +108,6 @@ final class CanaryProbeService: @unchecked Sendable {
         lock.unlock()
 
         return result
-    }
-
-    /// Synchronous variant returning a Result type for CLI or export callers.
-    func runCanaryCheckResult(targetMount: String, force: Bool, nowTs: TimeInterval = Date().timeIntervalSince1970) -> Result<CanaryProbeResult, DiskHealthError> {
-        let res = runCanaryCheck(targetMount: targetMount, force: force, nowTs: nowTs)
-        if res.ok {
-            return .success(res)
-        } else {
-            return .failure(.canaryFailed(reason: res.error))
-        }
     }
 
     // MARK: - Internal I/O Execution
@@ -179,11 +177,21 @@ final class CanaryProbeService: @unchecked Sendable {
                     return CanaryProbeResult(ok: false, latencyMs: 0, error: "opendir failed: \(dirErr)")
                 }
                 var entryCount = 0
-                while let entry = readdir(dir) {
+                var dirReadErr: Int32 = 0
+                while true {
+                    errno = 0
+                    guard let entry = readdir(dir) else {
+                        dirReadErr = errno
+                        break
+                    }
                     entryCount += 1
                     _ = entry.pointee.d_ino
                 }
                 closedir(dir)
+                if dirReadErr != 0 {
+                    let errStr = String(cString: strerror(dirReadErr))
+                    return CanaryProbeResult(ok: false, latencyMs: 0, error: "readdir failed: \(errStr)")
+                }
                 if entryCount == 0 {
                     return CanaryProbeResult(ok: false, latencyMs: 0, error: "readdir returned 0 entries")
                 }
@@ -197,17 +205,28 @@ final class CanaryProbeService: @unchecked Sendable {
 
         _ = fcntl(fd, F_NOCACHE, 1)
 
-        var written = pwrite(fd, alignedWriteBuf, blockSize, 0)
+        var written: Int = -1
+        while true {
+            written = pwrite(fd, alignedWriteBuf, blockSize, 0)
+            if written < 0 && errno == EINTR { continue }
+            break
+        }
         if written < 0 && errno == EINVAL {
             // Filesystem driver rejected F_NOCACHE; disable F_NOCACHE and retry pwrite
             _ = fcntl(fd, F_NOCACHE, 0)
-            written = pwrite(fd, alignedWriteBuf, blockSize, 0)
+            while true {
+                written = pwrite(fd, alignedWriteBuf, blockSize, 0)
+                if written < 0 && errno == EINTR { continue }
+                break
+            }
         }
         if written != blockSize {
-            let errStr = String(cString: strerror(errno))
+            let errMsg = written < 0
+                ? String(cString: strerror(errno))
+                : "short write (\(written)/\(blockSize) bytes)"
             close(fd)
             unlink(canaryPath)
-            return CanaryProbeResult(ok: false, latencyMs: 0, error: "write failed: \(errStr)")
+            return CanaryProbeResult(ok: false, latencyMs: 0, error: "write failed: \(errMsg)")
         }
 
         if fcntl(fd, F_FULLFSYNC) != 0 {
@@ -219,7 +238,12 @@ final class CanaryProbeService: @unchecked Sendable {
             }
         }
 
-        let bytesRead = pread(fd, alignedReadBuf, blockSize, 0)
+        var bytesRead: Int = -1
+        while true {
+            bytesRead = pread(fd, alignedReadBuf, blockSize, 0)
+            if bytesRead < 0 && errno == EINTR { continue }
+            break
+        }
         close(fd)
 
         guard bytesRead == blockSize, memcmp(alignedWriteBuf, alignedReadBuf, blockSize) == 0 else {

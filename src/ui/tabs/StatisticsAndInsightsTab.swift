@@ -63,6 +63,10 @@ struct StatisticsAndInsightsTab: View {
             }
             .padding(.bottom, 16)
         }
+        .onReceive(monitor.$selectedDashboardDriveKey.dropFirst()) { _ in
+            viewModel.apfsSnapshots = []
+            viewModel.snapshotThinningStatus = nil
+        }
     }
 
     // MARK: - 1. Fleet Summary Card
@@ -75,8 +79,8 @@ struct StatisticsAndInsightsTab: View {
             let worstScore = currentMulti?.worstHealthScore ?? (disks.first?.healthScore ?? 100)
             let avgScore = currentMulti?.averageHealthScore ?? (disks.first?.healthScore ?? 100)
             let totalTBW = disks.reduce(0.0) { $0 + $1.totalTerabytesWritten }
-            let smartDisks = disks.filter(\.smartValid)
-            let maxTemp = smartDisks.map(\.temperatureCelsius).max()
+            let thermalDisks = disks.filter(\.hasTemperature)
+            let maxTemp = thermalDisks.map(\.temperatureCelsius).max()
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center) {
@@ -102,25 +106,29 @@ struct StatisticsAndInsightsTab: View {
                 Divider()
 
                 HStack(spacing: 10) {
-                    insightStatPill(
+                    MetricStatPill(
                         title: "FLEET STATUS",
                         value: "\(worstSeverity.rawValue) (\(worstScore)%)",
-                        color: statusColor(worstSeverity)
+                        color: worstSeverity.statusColor,
+                        compact: true
                     )
-                    insightStatPill(
+                    MetricStatPill(
                         title: "AVERAGE HEALTH",
                         value: "\(avgScore) / 100",
-                        color: avgScore >= 90 ? .green : (avgScore >= 75 ? .orange : .red)
+                        color: avgScore >= 90 ? .green : (avgScore >= 75 ? .orange : .red),
+                        compact: true
                     )
-                    insightStatPill(
+                    MetricStatPill(
                         title: "COMBINED TBW",
                         value: String(format: "%.2f TB", totalTBW),
-                        color: .purple
+                        color: .purple,
+                        compact: true
                     )
-                    insightStatPill(
+                    MetricStatPill(
                         title: "PEAK FLEET TEMP",
                         value: maxTemp != nil ? "\(maxTemp!) °C" : "N/A",
-                        color: (maxTemp ?? 0) >= configMgr.config.tempCriticalCelsius ? .red : ((maxTemp ?? 0) >= configMgr.config.tempWarningCelsius ? .orange : .teal)
+                        color: (maxTemp ?? 0) >= configMgr.config.tempCriticalCelsius ? .red : ((maxTemp ?? 0) >= configMgr.config.tempWarningCelsius ? .orange : .teal),
+                        compact: true
                     )
                 }
             }
@@ -201,11 +209,11 @@ struct StatisticsAndInsightsTab: View {
                             Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
                                 .font(.system(size: 12, weight: .medium))
                             Spacer()
-                            if disk.smartValid {
+                            if disk.hasTemperature {
                                 Text("\(disk.temperatureCelsius) °C")
                                     .font(.system(size: 12, weight: .bold))
                                     .foregroundColor(tempColor(disk.temperatureCelsius, warn: warnTemp, crit: critTemp))
-                                Text("(Peak: \(disk.peakTemperatureCelsius) °C)")
+                                Text(disk.smartValid ? "(Peak: \(disk.peakTemperatureCelsius) °C)" : "(Die Sensor)")
                                     .font(.system(size: 10))
                                     .foregroundColor(.secondary)
                             } else {
@@ -215,7 +223,7 @@ struct StatisticsAndInsightsTab: View {
                             }
                         }
 
-                        if disk.smartValid {
+                        if disk.hasTemperature {
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
                                     RoundedRectangle(cornerRadius: 3)
@@ -343,7 +351,7 @@ struct StatisticsAndInsightsTab: View {
                             }
                             .font(.system(size: 11))
                         }
-                        .disabled(!canManageSnapshots || viewModel.isLoadingSnapshots || viewModel.apfsSnapshots.isEmpty)
+                        .disabled(!canManageSnapshots || viewModel.isLoadingSnapshots || viewModel.apfsSnapshots.isEmpty || viewModel.apfsSnapshotsMount != activeMount)
                     }
                 }
 
@@ -483,7 +491,7 @@ struct StatisticsAndInsightsTab: View {
                             Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
                                 .font(.system(size: 12, weight: .semibold))
                             Spacer()
-                            Text("Archive: \(sampleCount) samples")
+                            Text("Ring Buffer: \(sampleCount) samples")
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundColor(.secondary)
                         }
@@ -571,17 +579,21 @@ struct StatisticsAndInsightsTab: View {
                                     .foregroundColor(.secondary)
                             }
 
-                            // Horizontal Allocation Bar
+                            // Horizontal Allocation Bar (proportionally scaled within available width so free segment never clips)
                             GeometryReader { geo in
+                                let segmentCount = container.volumes.count + 1
+                                let spacingTotal = CGFloat(max(0, segmentCount - 1))
+                                let usableWidth = max(1, geo.size.width - spacingTotal)
+                                let usedSum = container.volumes.reduce(UInt64(0)) { $0 &+ $1.usedBytes }
+                                let denom = CGFloat(max(1, max(container.totalCapacityBytes, usedSum &+ container.freeSpaceBytes)))
                                 HStack(spacing: 1) {
-                                    let total = max(1, container.totalCapacityBytes)
                                     ForEach(container.volumes) { vol in
-                                        let width = max(4, CGFloat(vol.usedBytes) / CGFloat(total) * geo.size.width)
+                                        let width = max(1, CGFloat(vol.usedBytes) / denom * usableWidth)
                                         Rectangle()
                                             .fill(roleColor(vol.role))
                                             .frame(width: width)
                                     }
-                                    let freeWidth = max(2, CGFloat(container.freeSpaceBytes) / CGFloat(total) * geo.size.width)
+                                    let freeWidth = max(1, CGFloat(container.freeSpaceBytes) / denom * usableWidth)
                                     Rectangle()
                                         .fill(Color.secondary.opacity(0.2))
                                         .frame(width: freeWidth)
@@ -648,26 +660,7 @@ struct StatisticsAndInsightsTab: View {
         SettingsCard(title: "Per-Drive Hardware Register Inspection", icon: "cpu.fill", iconColor: .purple) {
             VStack(alignment: .leading, spacing: 8) {
                 if activeDisks.count > 1 {
-                    HStack {
-                        Text("Select Monitored Drive:")
-                            .font(.system(size: 11, weight: .medium))
-                        Picker("", selection: Binding(
-                            get: {
-                                if monitor.selectedDashboardDriveKey.isEmpty {
-                                    return activeDisks.first?.driveKey ?? ""
-                                }
-                                return monitor.selectedDashboardDriveKey
-                            },
-                            set: { monitor.selectDashboardDrive(key: $0) }
-                        )) {
-                            ForEach(activeDisks) { d in
-                                Text(d.displayLabel).tag(d.driveKey)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 280)
-                        Spacer()
-                    }
+                    DriveSelectorPicker(label: "Select Monitored Drive:", disks: activeDisks, monitor: monitor)
                     Divider()
                 }
 
@@ -689,31 +682,6 @@ struct StatisticsAndInsightsTab: View {
     }
 
     // MARK: - Component Helpers
-
-    private func insightStatPill(title: String, value: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.system(size: 9, weight: .bold))
-                .foregroundColor(.secondary)
-            Text(value)
-                .font(.system(size: 12, weight: .bold))
-                .foregroundColor(color)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(color.opacity(0.12))
-        .cornerRadius(6)
-    }
-
-    private func statusColor(_ severity: HealthSeverity) -> Color {
-        switch severity {
-        case .healthy: return .green
-        case .warning: return .orange
-        case .critical: return .red
-        }
-    }
 
     private func wearColor(_ used: UInt8) -> Color {
         if used >= 90 { return .red }

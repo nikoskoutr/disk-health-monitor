@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include <math.h>
 #include <pthread.h>
 #include <sys/param.h>
 #include <sys/mount.h>
@@ -581,6 +582,66 @@ int main(void) {
     assert(!DiskVerifyBlockerForTermination(getpid(), 0, NULL, "/Nonexistent/Mount/999", &isZombie));
     printf("  Process safety verification and scoped blocker helpers verified\n");
 
-    printf("\n=== All 26 Bridge Tests Passed Successfully! ===\n");
+    printf("\n=== Test 27: Hardening Regressions (APFS Prefix, Extent FD Offset, CFNumber NaN/Inf) ===\n");
+    // 27a. APFS container prefix must never truncate 'disk3s5' to 'di' and must reject nonexistent /dev/ paths
+    DiskApfsContainerMetrics apfsCheck;
+    DiskApfsVolumeMetrics apfsVols[32];
+    int apfsCount = DiskListApfsContainerVolumes("/", &apfsCheck, apfsVols, 32);
+    if (apfsCount > 0) {
+        assert(strncmp(apfsCheck.containerBsd, "disk", 4) == 0);
+        assert(apfsCheck.containerBsd[4] >= '0' && apfsCheck.containerBsd[4] <= '9');
+        size_t cLen = strlen(apfsCheck.containerBsd);
+        for (int vi = 0; vi < apfsCount; vi++) {
+            assert(strncmp(apfsVols[vi].bsdName, apfsCheck.containerBsd, cLen) == 0);
+            assert(apfsVols[vi].bsdName[cLen] == 's' || apfsVols[vi].bsdName[cLen] == '\0');
+        }
+    }
+    assert(DiskListApfsContainerVolumes("/Nonexistent/Volume/XYZ_999", &apfsCheck, apfsVols, 32) == 0);
+    assert(DiskListApfsContainerVolumes("/dev/disk999", &apfsCheck, apfsVols, 32) == 0);
+
+    // 27b. DiskResolvePhysicalExtent must reject negative inputs and preserve caller FD offset
+    assert(DiskResolvePhysicalExtent(-1, 0, 4096, &physOffset, &contigBytes) == -EINVAL);
+    char extPath[] = "/tmp/dhm_ext_offset_XXXXXX";
+    int extFd = mkstemp(extPath);
+    assert(extFd >= 0);
+    char extData[8192];
+    memset(extData, 0xCD, sizeof(extData));
+    assert(write(extFd, extData, sizeof(extData)) == (ssize_t)sizeof(extData));
+    fsync(extFd);
+    assert(DiskResolvePhysicalExtent(extFd, -1, 4096, &physOffset, &contigBytes) == -EINVAL);
+    assert(DiskResolvePhysicalExtent(extFd, 0, -1, &physOffset, &contigBytes) == -EINVAL);
+    assert(lseek(extFd, 1234, SEEK_SET) == 1234);
+    (void)DiskResolvePhysicalExtent(extFd, 0, 4096, &physOffset, &contigBytes);
+    assert(lseek(extFd, 0, SEEK_CUR) == 1234);
+    close(extFd);
+    unlink(extPath);
+
+    // 27c. DiskExtractCFNumberU64 must handle NaN, -Inf, +Inf, and huge doubles safely
+    CFMutableDictionaryRef numDict = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    double nanVal = NAN;
+    double negInfVal = -INFINITY;
+    double posInfVal = INFINITY;
+    double hugeVal = 1e30;
+    CFNumberRef cfNan = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &nanVal);
+    CFNumberRef cfNegInf = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &negInfVal);
+    CFNumberRef cfPosInf = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &posInfVal);
+    CFNumberRef cfHuge = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &hugeVal);
+    CFDictionarySetValue(numDict, CFSTR("nan"), cfNan);
+    CFDictionarySetValue(numDict, CFSTR("neginf"), cfNegInf);
+    CFDictionarySetValue(numDict, CFSTR("posinf"), cfPosInf);
+    CFDictionarySetValue(numDict, CFSTR("huge"), cfHuge);
+    assert(DiskExtractCFNumberU64(numDict, CFSTR("nan")) == 0);
+    assert(DiskExtractCFNumberU64(numDict, CFSTR("neginf")) == 0);
+    assert(DiskExtractCFNumberU64(numDict, CFSTR("posinf")) == 0);
+    assert(DiskExtractCFNumberU64(numDict, CFSTR("huge")) == UINT64_MAX);
+    CFRelease(cfNan);
+    CFRelease(cfNegInf);
+    CFRelease(cfPosInf);
+    CFRelease(cfHuge);
+    CFRelease(numDict);
+    printf("  APFS container prefix, extent FD offset preservation, and CFNumber NaN/Inf clamping verified\n");
+
+    printf("\n=== All 27 Bridge Tests Passed Successfully! ===\n");
     return 0;
 }

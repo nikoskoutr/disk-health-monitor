@@ -21,10 +21,8 @@ final class SingleInstanceLock: @unchecked Sendable {
         "\(ConfigManager.shared.configDir)/menubar.lock"
     }
 
-    var isHoldingLock: Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return lockFd >= 0
+    deinit {
+        release()
     }
 
     @discardableResult

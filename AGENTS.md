@@ -26,9 +26,9 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 - **`src/bridge/DiskHealthBridge.h` & `src/bridge/DiskHealthBridge.c`**:
   - **Role**: Low-level IOKit registry traversal (`IOBlockStorageDevice`, `IOBlockStorageDriver`, `IOMedia`), NVMe SMART Log Page `02h` (`IONVMeSMARTUserClient` COM vtable), SAT ATA / USB pass-through (`BRIDGE-07`), USB/Thunderbolt PHY error & bus reset telemetry (`BRIDGE-08`), physical bad extent LBA resolution (`SCAN-02`), APFS container volume role & capacity inspection (`APFS-03`, strict container `'s'`/`'\0'` prefix boundary + `Encrypted`/`CapacityConsumed`/`getattrlist`), and VFS mount resolution (`getfsstat`).
 - **`src/bridge/DiskProcessBridge.c`**:
-  - **Role**: Darwin `<libproc.h>` process I/O sampler (`DiskSampleProcessIoMetrics`), firmlink-aware open-file blocker inspection (`DiskListOpenFileBlockers`, `DiskListProcessOpenFilesOnMount`), PID-reuse-safe termination & signal verifiers capturing `startTimeSec` (`DiskVerifyBlockerForTermination`, `DiskVerifyProcessForSignal`, `DiskIsSafeUserSpaceProcess`), and background I/O throttling (`DiskSetProcessBackgroundIoPriority` via `PRIO_DARWIN_BG`).
+  - **Role**: Darwin `<libproc.h>` process I/O sampler (`DiskSampleProcessIoMetrics` via shared `listAllSystemPids` with exact `proc_listallpids` PID-count sizing), firmlink-aware open-file blocker inspection (`DiskListOpenFileBlockers`, `DiskListProcessOpenFilesOnMount`), PID-reuse-safe termination & signal verifiers capturing `startTimeSec` via shared `verifyProcessBsdInfo` (`DiskVerifyBlockerForTermination`, `DiskVerifyProcessForSignal`, `DiskIsSafeUserSpaceProcess`), and background I/O throttling (`DiskSetProcessBackgroundIoPriority` via `PRIO_DARWIN_BG`).
 - **`src/bridge/DiskPowerHidBridge.c`**:
-  - **Role**: CoreGraphics console session check (`DiskIsDarkWakeActive` with `pthread_once_t` symbol lookup) and Apple Silicon NAND die thermal sensor fallback (`DiskReadAppleSiliconStorageDieTemperature` via `IOHIDEventSystemClient` with 5s valid / 60s unavailable `CLOCK_UPTIME_RAW` TTL).
+  - **Role**: CoreGraphics console session check (`DiskIsDarkWakeActive` with `pthread_once_t` symbol lookup) and Apple Silicon NAND die thermal sensor fallback (`DiskReadAppleSiliconStorageDieTemperature` via `IOHIDEventSystemClient` with exact ABI function typedefs, serialized refresh + negative-caching under `sHidCacheMutex`, and 5s valid / 60s unavailable `CLOCK_UPTIME_RAW` TTL).
   - **Key Functions**:
     - `DiskReadHardwareMetrics(targetIdentifier, outMetrics)` (populates `smartSourceType`, `busErrorCount`, `busResetCount`, and HID die temperature fallback when SMART temp unavailable)
     - `DiskListAllDevices(outArray, maxCount)`
@@ -50,16 +50,16 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
     - `DiskReadAppleSiliconStorageDieTemperature(void)` (unprivileged `IOHIDEventSystemClient` query for Apple Silicon `NAND CH0 temp` thermal die sensor fallback)
   - **Bridge Invariants**:
     - **APFS Subtree Pruning (`C11-01`)**: `inspectChildrenForDriverStatsRecursive` (max depth 12) prunes `AppleAPFSContainerScheme`, `AppleAPFSContainer`, `AppleAPFSMedia`, and `AppleAPFSVolume` before checking `Whole == true` on `IOMedia`. Prevents virtual APFS containers from clobbering physical whole-disk `bsdName`.
-    - **Static Cache & Live BSD Name (`OPT-01`, `UAT2-03`, `BRIDGE-04`, `BRIDGE-09`)**: 64-entry ring buffer `sStaticCache` protected by `sStaticCacheMutex` (`pthread_mutex_t`), keyed by `IORegistryEntryGetRegistryEntryID`. Caches invariant strings (`productName`, `vendorName`, `serialNumber`, `interconnectType`, `linkSpeedBps`, `usbCurrentAvailableMa`, `usbCurrentRequiredMa`, `linkWidthLanes`) and last-known-good NVMe SMART telemetry (`hasValidSmartCache`), skips virtual disk images (`isVirtualDiskDevice`), refreshes dynamic parent PHY error/reset counters (`refreshDynamicBusErrorCounters`) on cache hits, and **deliberately omits restoring `bsdName` on cache hit or SMART cache fallback** so `inspectChildrenForDriverStats` always queries live `IOMedia` child (preventing stale BSD names after USB hot-replug).
-    - **NVMe SMART UserClient Serialization & 2.0s Rate Throttle (`BRIDGE-09`)**: `sSmartClientMutex` (`pthread_mutex_t`) serializes `IOCreatePlugInInterfaceForService(..., kIONVMeSMARTUserClientTypeID, ...)` and `SMARTReadData` across concurrent threads. Implements 2.0s TTL cache bypass (`kSmartCacheTtlNs = 2000000000ULL` via `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)`), 6-attempt bounded retry with 25ms backoff while holding mutex across both client creation and data reads, and fallback to `sStaticCache` on failure so rapid menu bar clicks never drop `smartValid` to `false` or toggle between `"OK"` and disk temperature. In `AppDelegate.swift`, `refreshHealth` coalesces concurrent invocations using `pendingForceCanary` and `pendingRefreshDiskCache` flags in a serialized execution loop. In `DiskHealthMonitor.swift`, `evaluateSingleTargetLocked` preserves recent valid SMART telemetry (<15s) from `latestMultiSnapshotInternal` on transient hardware contention.
-    - **Bus Precedence, USB Power & Lane Width (`SYS-06`, `BRIDGE-02`, `v2.8.0`)**: `inspectParentsForBusProperties` (max depth 16) evaluates parent class (`USB`, `Thunderbolt`, `DiskImage`/`HDIX`, `AHCI`/`SATA`, `PCI`/`NVMe`) before normalizing link speed. Extracts USB bus power budgets (`kUSBHostPortPropertyCurrentAllocation`, `bMaxPower`, `Current Available`, `Sleep Current`) and PCIe/Thunderbolt link width (`LINK-WIDTH`, `Current Link Width`). USB enum codes `1..5` are only mapped via `DiskNormalizeLinkSpeedToBps` when in a confirmed USB context (`UsbLinkSpeed`, `Device Speed`, or `IOUSB*` parent), preventing PCIe link gen numbers (`1..5`) from misclassifying as USB speeds.
+    - **Static Cache & Live BSD Name (`OPT-01`, `UAT2-03`, `BRIDGE-04`, `BRIDGE-09`)**: 64-entry ring buffer `sStaticCache` protected by `sStaticCacheMutex` (`pthread_mutex_t`), keyed by `IORegistryEntryGetRegistryEntryID`. Caches invariant strings (`productName`, `vendorName`, `serialNumber`, `interconnectType`, `linkSpeedBps`, `usbCurrentAvailableMa`, `usbCurrentRequiredMa`, `linkWidthLanes`) and last-known-good NVMe SMART telemetry (`CachedSmartTelemetry`, `hasValidSmartCache`), skips virtual disk images (`isVirtualDiskDevice`), refreshes dynamic parent PHY error/reset counters (`refreshDynamicBusErrorCounters` at depth 16 with single `IORegistryEntryCreateCFProperties` IPC + saturating addition) on cache hits, and **never caches or restores `bsdName`** so `inspectChildrenForDriverStats` always queries live `IOMedia` child (preventing stale BSD names after USB hot-replug).
+    - **NVMe SMART UserClient Serialization & 2.0s Rate Throttle (`BRIDGE-09`)**: `sSmartClientMutex` (`pthread_mutex_t`) serializes `IOCreatePlugInInterfaceForService(..., kIONVMeSMARTUserClientTypeID, ...)` and `SMARTReadData` across concurrent threads. Re-checks 2.0s TTL under `sSmartClientMutex` (`kSmartCacheTtlNs = 2000000000ULL` via `CLOCK_UPTIME_RAW`), commits fresh SMART payload to `sStaticCache` before unlocking `sSmartClientMutex`, uses 6-attempt bounded retry with 25ms backoff (`attempt < 5`), and falls back to `sStaticCache` (bounded to 60s max age) on transient contention while preserving live HID die temp. In `AppDelegate.swift`, `refreshHealth` coalesces concurrent invocations via `pendingRefresh`, `pendingForceCanary`, and `pendingRefreshDiskCache`. In `DiskHealthMonitor.swift`, `applyTransientSmartRecovery` preserves recent valid SMART telemetry (<15s) per matching drive without cross-drive contamination.
+    - **Bus Precedence, USB Power, APFS Prefix & CFNumber Safety (`SYS-06`, `BRIDGE-02`, `APFS-03`, `v3.2.0`)**: `inspectParentsForBusProperties` (max depth 16) evaluates parent class (`USB`, `Thunderbolt`, `DiskImage`/`HDIX`, `AHCI`/`SATA`, `PCI`/`NVMe`) before normalizing link speed. Extracts USB bus power budgets with per-key mA scaling (`kUSBHostPortPropertyCurrentAllocation` in mA, `BusPowerAvailable` 2mA units, `bMaxPower` 8mA USB 3.x / 2mA USB 2.0) and PCIe/Thunderbolt link width (`LINK-WIDTH`, `Current Link Width`). `extractDiskContainerPrefix` skips `"disk"` before searching slice `'s'`, `DiskResolvePhysicalExtent` validates non-negative offsets and preserves caller `lseek` offset, and `getCFNumberU64` checks `CFNumberIsFloatType` first to safely handle `NaN`/`±Inf` and saturating doubles.
     - **Mount Resolution Fast-Path (`OPT2-02`, `MISSED-04`)**: `DiskFindMountForBlockDevice` uses stack-allocated `struct statfs stackFs[64]` (falling back to `calloc` only if mounts $> 64$) and candidate score pruning (`10` = exact slice match, `6` = `/`, `5` = writable `/Volumes/*`, `4` = RO `/Volumes/*`, `3` = `/System/Volumes/Data`, `1` = EFI/Recovery/Preboot, `0` = `/System/Volumes/*`) to skip redundant IOKit parent walks.
 
 ### Layer 2: Domain Models, Config & Security (`src/models/`, `src/config/`, `src/security/`)
 - **`src/models/HealthModels.swift` & `src/models/AutomationModels.swift`**:
   - Defines `kAppVersion = "3.2.0"`, `kAppBuildNumber = "15"`, `HealthSeverity` (`.healthy` rank 0, `.warning` rank 1, `.critical` rank 2), `HealthIssue` (`id` = `"\(code):\(detail)"`), `DriveBaselineState` (`baselineBusErrors: UInt32?`, `baselineBusResets: UInt32?`), `DiskPersistentState`, `DiskHealthSnapshot` (`hasTemperature` decoupling HID die thermal monitoring from full `smartValid`), and `MultiDiskHealthSnapshot`.
   - **SMART Source, Signal & Bad Extent Models (`v3.0.0`)**: Tracks `smartSourceType` (0 = Unavailable/None, 1 = Native NVMe, 2 = SAT ATA, 3 = USB Vendor Pass-Through), `busErrorCount`, `busResetCount`, `damagedExtents: [DamagedPhysicalExtent]`, and `apfsContainer: ApfsContainerFleetMetrics?`.
-  - **Declarative Rule Engine Models (`AutomationModels.swift`)**: Defines `ActionTriggerMetric` (14 metrics including event-driven `.systemWillSleep` with `usesNumericThreshold == false`), `ActionConditionOperator` (`>=`, `<=`, `>`, `<`, `==`), `ActionDriveScope` (6 scopes), `ActionExecutionType` (14 actions including `.throttleTopIoProcess` and `.preSleepShield`), `ActionRule` (with 5 built-in presets `ActionRule.builtInPresets`), `ActionExecutionStatus`, and `ActionExecutionRecord`.
+  - **Declarative Rule Engine Models (`AutomationModels.swift`)**: Defines `ActionTriggerMetric` (14 metrics including event-driven `.systemWillSleep` with `usesNumericThreshold == false`), `ActionConditionOperator` (`>=`, `<=`, `>`, `<`, `==`), `ActionDriveScope` (6 scopes), `ActionExecutionType` (14 actions including `.throttleTopIoProcess` and `.preSleepShield`), `ActionRule` (with resilient `decodeIfPresent` decoder and 5 starter presets `ActionRule.defaultStarterRules`), `ActionExecutionStatus`, and `ActionExecutionRecord`.
   - **Composite `driveKey` (`STATE-03`, `RULE-05`)**: `DiskHealthSnapshot.isPlaceholderSerial(_:)` rejects empty/dummy serials (`00000000`, `0123456789abcdef`, `none`, `n/a`, `unknown`, `generic`, `default`, repeating chars). If serial is placeholder or duplicated across connected drives, `driveKey` falls back to `"\(serialNumber)#\(bsdName)"` or `bsdName`.
   - **Endurance & 90-Day Rolling Forecasting (`HIST-01`)**: `dailyTerabytesWritten` ($\text{TBW} / \max(1, \text{POH}/24)$), `rolling7dTerabytesWrittenPerDay`, `rolling30dTerabytesWrittenPerDay` (OLS linear regression slope over 30 days), and `estimatedRemainingLifeFormatted` (`Calibrating (< 24h POH)`, `> 10 Years (0% Wear)`, `~X.Y Years`, `Depleted (< 1% left)`).
   - **Zero-Copy C-String Bridging (`OPT2-05`)**: `cStringToSwift<T>(_ tuple: T)` slices raw bytes up to first `0` byte and trims ASCII whitespace in-place before constructing `String`.
@@ -67,10 +67,10 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 - **`src/models/DiskHealthError.swift`**:
   - `DiskHealthError: LocalizedError, Sendable, Equatable` covering all hardware, mount, canary, surface scan, verification, config, Keychain (`keychainAccessDenied`, `keychainOperationFailed`), file write, and alert script failure modes.
 - **`src/security/SubprocessRunner.swift` (`PROC-02`, `PROC-04`)**:
-  - Native `posix_spawn` process runner configuring `POSIX_SPAWN_SETPGROUP` to spawn grandchildren into isolated process groups, explicitly checking `posix_spawn_file_actions_init` and `posix_spawnattr_init` return codes with pipe descriptor cleanup on failure. Drains stdout/stderr pipes asynchronously before `waitpid()`. Enforces a 1 MiB memory cap per stream (`maxOutputBytes = 1_048_576`) while continuing to drain pipes to EOF to avoid buffer deadlocks. Monitors child exit via `DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit)`; on timeout, holds the leader process unreaped as a zombie to strictly prevent macOS PID/PGID recycling, dispatches `kill(-pid, SIGTERM)` with a 200ms grace window, executes an unconditional `kill(-pid, SIGKILL)` across the entire process group, and then reaps `pid` via `waitpid()`. Unified across `ActionRuleEngine`, `ApfsSnapshotService`, `VolumeVerifierService`, `OpenFileBlockerInspector`, and `SettingsViewModel` (`launchctl`).
+  - Native `posix_spawn` process runner configuring `POSIX_SPAWN_SETPGROUP`, `FD_CLOEXEC` pipes, `/dev/null` on `STDIN_FILENO`, and checked `posix_spawn_file_actions_*` / `posix_spawnattr_*` return codes. Drains stdout/stderr pipes asynchronously with a 1 MiB cap per stream (`maxOutputBytes = 1_048_576`), non-blocking `poll()`, a 0.25s post-exit drain cutoff checked at loop head, and lossy UTF-8 decoding. On timeout, holds the leader unreaped as a zombie to prevent PGID recycling, sends `kill(-pid, SIGTERM)` with a 200ms `procSource`-monitored grace window, unconditionally executes `kill(-pid, SIGKILL)` across the entire process group before reaping `pid` via `waitpid()`. Unified across `ActionRuleEngine`, `ApfsSnapshotService`, `VolumeVerifierService`, `OpenFileBlockerInspector`, and `SettingsViewModel` (`launchctl`).
 - **`src/security/SecretStore.swift`**:
-  - **`AtomicFileWriter.writeRestricted(data:toPath:permissions:)`**: Writes sibling temp file with `open(..., O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)`, `fchmod(0600)`, `fsync`, `close`, and atomic `rename()`. Zero `umask` TOCTOU window.
-  - **`SecretStore` & `KeychainIntegrationState`**: Zero-prompt default (`useKeychainOptIn = false`, `.localOnlyDefault`). Never calls `SecItem*` unless `allowInteractiveKeychain == true` (explicit user click on "Onboard to macOS Keychain" in Settings). If user clicks "Deny" (`errSecAuthFailed = -25293`, `errSecUserCanceled = -128`, `errSecInteractionNotAllowed = -25308`), transitions to `.accessDenied`, auto-disables `useKeychainOptIn`, and retains secrets in `~/.config/disk-health-monitor/.secrets.json` (`0600`).
+  - **`AtomicFileWriter.writeRestricted(data:toPath:permissions:)`**: Creates parent directory with `0700`, writes sibling temp file with `open(..., O_CREAT | O_EXCL | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)`, `fchmod(0600)`, short-write guarded write loop, `fsync`, `close`, and atomic `rename()`. Zero `umask`/symlink TOCTOU window.
+  - **`SecretStore` & `KeychainIntegrationState`**: Zero-prompt default (`useKeychainOptIn = false`, `.localOnlyDefault`). Caches fallback `.secrets.json` (read via `O_NOFOLLOW` + `fstat`, failing closed on corrupt/unreadable files before mutation, updating `sessionKeychainCache` only after `saveFallbackSecrets` succeeds), releases `lock` during interactive `SecItem*` calls, and handles denial gracefully (`errSecAuthFailed`, `errSecUserCanceled`, `errSecInteractionNotAllowed`).
 - **`src/security/SingleInstanceLock.swift`**:
   - Non-blocking exclusive lock (`flock(fd, LOCK_EX | LOCK_NB)`) on `~/.config/disk-health-monitor/menubar.lock` opened with `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC` (`0600`). Writes current PID. Headless CLI commands bypass this lock.
 - **`src/config/ConfigManager.swift`**:
@@ -83,24 +83,23 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ### Layer 3: Telemetry & Domain Engine (`src/engine/`, `src/diagnostics/`, `src/notifications/`, `src/network/`)
 - **`src/engine/ParallelDriveProber.swift` (`CONC-03`)**:
-  - Decoupled parallel drive prober replacing monolithic serialized polling under `engineLock`.
-  - Runs a bounded `OperationQueue` (max concurrency 4) with a hard 3.0s circuit breaker (`probeTimeoutSeconds: 3.0`), `inFlightMounts` de-duplication, `LockedFlag` `didTimeOut` guard, internal/`/` quarantine exemption, and a 120s auto-recovery quarantine TTL (`quarantinedUntilByMount`).
+  - Decoupled parallel drive prober with dedicated `protectedProbeQueue` for internal/`/` mounts plus bounded external `OperationQueue` (max concurrency 4), a 3.0s circuit breaker (`probeTimeoutSeconds: 3.0`), `inFlightMounts` de-duplication, `resultLock` synchronization, internal/`/` non-quarantine guarantee, and 120s auto-recovery quarantine TTL (`quarantinedUntilByMount`).
   - Performs slow VFS operations (filesystem inspection, subpath existence checks, APFS container enumeration, canary probes, Dark Wake deferral) outside `engineLock`.
 - **`src/engine/PersistentStateStore.swift`**:
-  - Encapsulates `state.json` load/migration, `flock(LOCK_EX)` dirty-gated `0600` persistence on `state.lock`, `latest_status.json` snapshot writes, baseline synchronization, and `resetBaselines()`.
+  - Encapsulates `flock(LOCK_EX)` synchronized `state.json` load/migration (with `.corrupt` backup) and dirty-gated `0600` persistence on `state.lock`, `latest_status.json` snapshot writes, baseline synchronization (with reboot/replug decrease re-baselining including `baselineUnsafeShutdowns`), and `MISSED-02`-safe `resetBaselines()`.
 - **`src/engine/PowerManagementService.swift` (`PWR-01`, `PWR-02`, `DA-02`)**:
-  - Bridges IOKit Power Management and CoreGraphics session states under synchronized `lock` (`rootPowerPort`), detecting Dark Wake (`DiskIsDarkWakeActive`) and safely enumerating live + cached external mounts in `shieldExternalDrivesBeforeSleep()` (skipping quarantined mounts, clamping per-drive unmount to `6.0s` within an `18.0s` monotonic cumulative deadline).
-  - Traps `kIOMessageSystemWillSleep` (`0xe0000280`) via `IORegisterForSystemPower` and supports clean teardown (`IODeregisterForSystemPower` / `IONotificationPortDestroy`).
-  - Implements `withPreventIdleSleepAssertion(name:work:)` utilizing `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep)` during deep surface scans and volume verification.
+  - Bridges IOKit Power Management and CoreGraphics session states on a dedicated serial `powerQueue` under synchronized `lock` (`rootPowerPort`), detecting Dark Wake (`DiskIsDarkWakeActive`) and sharing a 20s pre-sleep deadline across `noteSystemWillSleep` rules and external unmount shielding (clamped `6.0s`/drive within `18.0s`).
+  - Traps `kIOMessageSystemWillSleep` (`0xe0000280`) and `kIOMessageSystemHasPoweredOn` via `IORegisterForSystemPower` with barrier-drained teardown (`stopPreSleepShield()`).
+  - Implements `withPreventIdleSleepAssertion(name:work:)` utilizing `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep)` with verified `Bool` acquisition before release.
 - **`src/engine/ApfsSnapshotService.swift` (`APFS-02`)**:
-  - Manages APFS local snapshots (`tmutil listlocalsnapshots` and `tmutil thinlocalsnapshots`).
-  - Implements `validatedApfsMountPoint` to normalize paths, reject traversal (`..`) and NUL bytes, verify `statfs` `fstype == "apfs"`, clamp `targetPurgeBytes` (100MB to 500GB) and urgency (1 to 4).
+  - Manages APFS local snapshots (`tmutil listlocalsnapshots` and `tmutil thinlocalsnapshots` with configurable `timeoutSeconds`).
+  - Implements `validatedApfsMountPoint` to normalize paths, reject `".."` path components and NUL bytes, verify `statfs` `fstype == "apfs"`, and clamp `targetPurgeBytes` (100MB to 500GB) and urgency (1 to 4).
 - **`src/diagnostics/OpenFileBlockerInspector.swift` (`DA-01`)**:
-  - Bridges `DiskListOpenFileBlockers` with `startTimeSec` and fail-closed `isTerminatable` (`default: false`) to locate active processes keeping an external volume locked.
-  - Exposes `inspectBlockers(mountPath:)`, `unmountVolume(mountPath:force:timeoutSeconds:)`, and fail-closed PID-reuse-safe termination (`DiskVerifyBlockerForTermination` strictly requiring `startTimeSec > 0`) with `SIGTERM` / `SIGKILL` escalation.
+  - Bridges `DiskListOpenFileBlockers` with `startTimeSec` and fail-closed `isTerminatable` (`default: false`), memoizing `DiskVerifyBlockerForTermination` per unique PID.
+  - Restricts `unmountVolume(mountPath:force:timeoutSeconds:)` strictly to external `/Volumes/<name>` mounts and validates PID-reuse-safe `SIGTERM`/`SIGKILL` termination (`startTimeSec > 0`).
 - **`src/network/OpenMetricsServer.swift` (`METRICS-01`)**:
-  - Native Swift loopback HTTP server utilizing `Network.framework` (`NWListener`) binding `127.0.0.1:<port>` (configurable, default 9102), guarded with a 5s receive timeout on slow client sockets.
-  - Exposes standard Prometheus / OpenMetrics `/metrics`, `/status.json`, `/healthz`, and `/` routes with exact path matching, HEAD support, and 404/405 guards.
+  - Native Swift loopback HTTP server utilizing `Network.framework` (`NWListener`) binding `127.0.0.1:<port>` (configurable, default 9102), synchronizing async `.ready`/`.failed` bind outcome with a 2s semaphore and guarding fragmented client requests with a 4096B cap + 5s end-to-end connection watchdog.
+  - Exposes `/metrics` (with `drive_key` labels and gated SMART/thermal/mount gauges), `/status.json` (`503` when snapshot unavailable), `/healthz`, and `/` with exact path matching, RFC 9110 `HEAD` support, and 400/404/405 guards.
 - **`src/engine/TelemetryProvider.swift`**:
   - `DiskTelemetryProvider` protocol (`inspectFilesystem`, `checkSubpaths`, `runCanaryProbe`, `isDarkWakeActive`, `inspectApfsContainer`) + live `IOKitTelemetryProvider` + testable `MockTelemetryProvider`.
 - **`src/engine/HealthRules.swift`**:
@@ -116,10 +115,10 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 - **`src/diagnostics/ProcessIoInspector.swift` (`PROC-03`)**:
   - Samples Darwin `DiskSampleProcessIoMetrics` across a configurable interval; `throttleRunawayProcess(forMount:)` samples active I/O culprits first then queries `DiskListProcessOpenFilesOnMount`, protecting system mounts and critical PIDs $\le 100$.
 - **`src/engine/DiskHealthMonitor.swift`**:
-  - Orchestrates lock-split multi-disk evaluations (`collectPhaseATelemetry` unlocked + `evaluatePreparedTargetLocked` under `engineLock`), `ActionRuleEngine`, and asynchronous post-scan refresh after read errors in `runSurfaceReadScan`.
-  - Computes interval latency (`RULE-01`), session-aware baselines (`RULE-02`), and final consolidated `DiskHealthSnapshot` before delegating notification hysteresis/cooldowns (`BUS_PHY_ERRORS` included) and dispatch to **`src/notifications/AlertCoordinator.swift`**.
+  - Orchestrates 3-phase lock-split multi-disk evaluations: unlocked Phase A (`collectPhaseATelemetry`), `engineLock` Phase B (`evaluatePreparedTargetLocked` + batched `TelemetryHistoryStore.flushBatch`), immediate UI publication preserving concurrent `selectDashboardDrive`, and unlocked Phase C (`ActionRuleEngine.executePlannedActions` + gated `recordActionExecutions` + async scheduled verify).
+  - Computes independent interval read/write latency (`RULE-01`), session-aware baselines (`RULE-02`), and final consolidated `DiskHealthSnapshot` before delegating notification hysteresis/cooldowns (preserving `DAILY_DIGEST` across recovery purges) and dispatch to **`src/notifications/AlertCoordinator.swift`**.
 - **`src/diagnostics/DiagnosticExporter.swift`**:
-  - Generates JSON diagnostic bundles and 15-check dark-mode HTML RMA reports (reusing passed `snapshot` cleanly without re-entrant monitor evaluation, supporting HID `hasTemperature` display), plus UTF-8 boundary-safe reverse-seek log tailing (`readLastLogLines`).
+  - Generates JSON diagnostic bundles (masking `telegramChatId` and sanitizing non-finite floats) and 15-check dark-mode HTML RMA reports using full 5-entity `DiagnosticExporter.escapeHTML`, plus UTF-8 boundary-safe reverse-seek log tailing (`readLastLogLines`).
 - **`src/notifications/`**:
   - `AlertCoordinator.swift`, `MacOSNotifier.swift` (`UNUserNotificationCenter`), `TelegramNotifier.swift`, and `WebhookNotifier.swift`.
 
@@ -140,26 +139,24 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 ### Acyclic Lock Order (Never Violate)
 ```text
 Main Thread (@MainActor: reads publishedSnapshot / publishedMultiSnapshot / publishedActionLog lock-free)
-  ├─> DiskHealthMonitor.snapshotLock (NSLock, leaf lock for currentSnapshot/currentMultiSnapshot/actionExecutionLog)
+  ├─> DiskHealthMonitor.snapshotLock (NSLock, leaf lock for currentSnapshot/currentMultiSnapshot/selectedDashboardDriveKey/isSystemSleeping)
   ├─> AppDelegate.cacheLock (NSLock, leaf lock for icon/menu title refresh coalescing)
   ├─> SettingsViewModel.debounceLock (NSLock, leaf lock, released before SecretStore/ConfigManager)
-  ├─> OpenMetricsServer.lock (NSLock, leaf lock for server lifecycle; local timeoutLock per connection)
+  ├─> OpenMetricsServer.lock (NSLock, leaf lock for server lifecycle; local bindStateLock/stateLock per listener/connection)
   ├─> SingleInstanceLock.stateLock (NSLock, leaf lock for menubar.lock lifecycle)
-  ├─> OpenFileBlockerInspector.lock (NSLock, leaf lock)
-  ├─> PowerManagementService.lock (NSLock, leaf lock for rootPowerPort / IOPMAssertion state)
+  ├─> PowerManagementService.lock (NSLock, leaf lock for rootPowerPort / IOPMAssertion state; serial powerQueue)
   ├─> SurfaceScannerService.lock (NSLock, leaf lock for scan cancellation & per-mount damaged extents)
   ├─> Phase A Unlocked Pre-Probe (DiskHealthMonitor.collectPhaseATelemetry — runs OUTSIDE engineLock):
-  │     ├─> ParallelDriveProber.lock (NSLock, worker pool / inFlightMounts / quarantine TTL; local resultLock)
-  │     ├─> TelemetryProvider / DiskHealthBridge.sSmartClientMutex (pthread_mutex_t, leaf)
-  │     ├─> DiskHealthBridge.sStaticCacheMutex (pthread_mutex_t, leaf)
+  │     ├─> ParallelDriveProber.lock (NSLock, protectedProbeQueue + external worker pool / inFlightMounts / quarantine TTL; local resultLock)
+  │     ├─> TelemetryProvider / DiskHealthBridge.sSmartClientMutex (pthread_mutex_t) -> DiskHealthBridge.sStaticCacheMutex (pthread_mutex_t, leaf)
   │     ├─> DiskPowerHidBridge.sHidCacheMutex (pthread_mutex_t, leaf)
   │     └─> CanaryProbeService.lock (NSLock) -> CanaryProbeService.mountExecutionLocks (NSLock per mount)
-  └─> Phase B DiskHealthMonitor.engineLock (NSRecursiveLock):
-        ├─> ConfigManager.configLock (NSRecursiveLock)
-        │     └─> SecretStore.lock (NSRecursiveLock)
-        ├─> ConfigManager.logLock (NSLock, leaf lock)
-        ├─> TelemetryHistoryStore.lock (NSLock, leaf lock)
-        └─> ProcessIoInspector.lock (NSLock, leaf lock)
+  ├─> Phase B DiskHealthMonitor.engineLock (NSRecursiveLock):
+  │     ├─> ConfigManager.configLock (NSRecursiveLock)
+  │     │     └─> SecretStore.lock (NSRecursiveLock; released during interactive SecItem* calls)
+  │     ├─> ConfigManager.logLock (NSLock, leaf lock)
+  │     └─> TelemetryHistoryStore.lock (NSLock, leaf lock; async prunes serialized on archivePruneQueue)
+  └─> Phase C Unlocked Action Execution (ActionRuleEngine.executePlannedActions — runs OUTSIDE engineLock after UI snapshot publish)
 ```
 1. **Never acquire `engineLock` on the main UI thread**: UI views and `AppDelegate` read `monitor.publishedMultiSnapshot` and `monitor.publishedSnapshot` lock-free or read snapshot copies via leaf `snapshotLock`. `selectDashboardDrive(key:)` updates `@Published` properties immediately on the main thread and syncs internal keys via leaf `snapshotLock`.
 2. **Never call `DiskHealthMonitor` while holding `ConfigManager.configLock`**: `ConfigManager` always unlocks `configLock` *before* calling `notifyObjectWillChangeOnMain()`.
@@ -192,11 +189,11 @@ Main Thread (@MainActor: reads publishedSnapshot / publishedMultiSnapshot / publ
   3. `RULE-06`: Added transient driver contention fallback in `DiskHealthMonitor.evaluateSingleTargetLocked` preserving recent valid SMART telemetry (<15s) from `latestMultiSnapshotInternal`.
   4. `CLI-04`: Auto-detection in `DiskReadHardwareMetrics` strictly guards against dangling devices without BSD names (`metrics.bsdName[0] != '\0'`).
   5. Certified with **24 C tests + 66 Swift tests + 5 CLI integration stages passing**.
-- **v3.2.0 (Build 15 — Full-Repo Refactor, Lock-Split Probing & Security Hardening)**:
-  1. Modular decomposition across Layers 1–4: split `DiskProcessBridge.c` & `DiskPowerHidBridge.c`, extracted `AutomationModels.swift`, `PersistentStateStore.swift`, `AlertCoordinator.swift`, and shared `SmartAttributeRow`/`SmartAttributesTableView` UI components.
-  2. Lock-split `DiskHealthMonitor.evaluateAllMonitoredDisks` into unlocked Phase A pre-probe (`ParallelDriveProber`, `inFlightMounts`, 120s quarantine TTL, internal/`/` exemption, `LockedFlag`) + `engineLock` Phase B (`evaluatePreparedTargetLocked`); unified `SubprocessRunner` lifecycle and added 5s receive timeout in `OpenMetricsServer`.
-  3. Decoupled `DiskHealthSnapshot.hasTemperature` from `smartValid` for Apple Silicon HID die sensors; guarded `DiskSpaceRule`, `ControllerQuarantineRule`, and deferred `BusSignalIntegrityRule` nil baselines; isolated `TelemetryHistoryStore` archive paths + merged 90d hourly forecasts; fixed `OpenFileBlocker` fail-closed `startTimeSec > 0` TOCTOU verification and `PowerManagementService` 18s cumulative pre-sleep shield budget.
-  4. Certified with **26 C tests + 68 Swift tests + 5 CLI/Exporters/Bundle verification stages passing with 0 compiler warnings**.
+- **v3.2.0 (Build 15 — Full-Repo Refactor, Lock-Split Probing & End-to-End Hardening Audit)**:
+  1. Modular decomposition across Layers 1–4: split `DiskProcessBridge.c` & `DiskPowerHidBridge.c`, extracted `AutomationModels.swift`, `PersistentStateStore.swift`, `AlertCoordinator.swift`, and shared UI components (`SmartAttributeRow`, `SmartAttributesTableView`, `MetricStatPill`, `DriveSelectorPicker`, `HealthSeverity.statusColor`).
+  2. 3-phase lock-split `DiskHealthMonitor.evaluateAllMonitoredDisks`: unlocked Phase A (`ParallelDriveProber` with dedicated `protectedProbeQueue`, `inFlightMounts`, 120s quarantine TTL, internal/`/` non-quarantine guarantee), `engineLock` Phase B (`evaluatePreparedTargetLocked` + batched `TelemetryHistoryStore.flushBatch`), immediate UI publish, and unlocked Phase C (`ActionRuleEngine.executePlannedActions` + gated `recordActionExecutions`).
+  3. End-to-end bug & security hardening: fixed `proc_listallpids` PID count double-division (`listAllSystemPids`), `DiskListApfsContainerVolumes` `"disk"` prefix extraction (`extractDiskContainerPrefix`), `DiskResolvePhysicalExtent` FD offset preservation, `getCFNumberU64` float `NaN`/`±Inf` clamping, `IOHID` ABI typedefs, SMART cache commit before `sSmartClientMutex` unlock, `SubprocessRunner` `/dev/null` stdin + unconditional PGID `SIGKILL` + loop-head drain cutoff, `SecretStore` fail-closed mutation/cache ordering, `OpenMetricsServer` synchronous bind handshake + RFC 9110 `HEAD` + `503` + gated gauges, `OpenFileBlockerInspector` `/Volumes/*`-only unmount guard, `SettingsViewModel` zero-jank in-memory slider edits + serial `configCommitQueue` offloading, `AppDelegate` serial `powerStateQueue` + `dismissStatusMenu()`, unified `CLIFlagSpec`, and `build_and_install.sh` verified PID handoff.
+  4. Certified with **27 C tests + 69 Swift tests + 5 CLI/Exporters/Bundle verification stages passing with 0 compiler warnings**.
 
 ---
 
@@ -207,10 +204,10 @@ Main Thread (@MainActor: reads publishedSnapshot / publishedMultiSnapshot / publ
 # 1. Compile DiskHealthMonitor.app and ./disk-health CLI symlink
 ./build_and_install.sh
 
-# 2. Run full 5-stage verification suite (26 C tests + 68 Swift tests + CLI + Exporters + Bundle)
+# 2. Run full 5-stage verification suite (27 C tests + 69 Swift tests + CLI + Exporters + Bundle)
 ./build_and_install.sh --test
 
-# 3. Run C11 / IOKit Bridge unit tests standalone (26 tests)
+# 3. Run C11 / IOKit Bridge unit tests standalone (27 tests)
 mkdir -p .build-cache
 clang -O2 -Wall -Wextra -c src/bridge/DiskHealthBridge.c -o .build-cache/DiskHealthBridge_test.o
 clang -O2 -Wall -Wextra -c src/bridge/DiskProcessBridge.c -o .build-cache/DiskProcessBridge_test.o

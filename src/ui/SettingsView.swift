@@ -1,7 +1,7 @@
 // ============================================================================
 // File: SettingsView.swift
 // Module: Layer 4 (Presentation / Settings UI)
-// Purpose: Multi-tab macOS settings container hosting the 6 modular configuration
+// Purpose: Multi-tab macOS settings container hosting the 7 modular configuration
 //          and inspection views with custom native toolbar navigation.
 // Concurrency: Main thread (@MainActor / SwiftUI view graph).
 // ============================================================================
@@ -11,11 +11,12 @@ import AppKit
 
 // MARK: - Native macOS Settings Window Container (Cmd+,)
 
-/// Primary Settings window container hosting 6 modular preference tabs.
+/// Primary Settings window container hosting 7 modular preference tabs.
+/// Intentionally avoids observing `DiskHealthMonitor.shared` at root so background
+/// telemetry ticks only re-diff telemetry tabs rather than non-telemetry preference tabs.
 struct SettingsView: View {
     @ObservedObject var configMgr = ConfigManager.shared
     @ObservedObject var viewModel: SettingsViewModel
-    @ObservedObject var monitor = DiskHealthMonitor.shared
 
     private let tabs: [(tag: Int, title: String, icon: String)] = [
         (0, "General", "gearshape.fill"),
@@ -68,17 +69,17 @@ struct SettingsView: View {
                 case 0:
                     GeneralSettingsTab(configMgr: configMgr, viewModel: viewModel)
                 case 1:
-                    ThresholdsSettingsTab(configMgr: configMgr)
+                    ThresholdsSettingsTab(configMgr: configMgr, viewModel: viewModel)
                 case 2:
-                    NotificationsSettingsTab(configMgr: configMgr, viewModel: viewModel)
+                    NotificationsSettingsTab(configMgr: configMgr, viewModel: viewModel, monitor: DiskHealthMonitor.shared)
                 case 6:
-                    AutomationRulesTab(configMgr: configMgr, viewModel: viewModel, monitor: monitor)
+                    AutomationRulesTab(configMgr: configMgr, viewModel: viewModel, monitor: DiskHealthMonitor.shared)
                 case 3:
-                    SmartInspectorTab(monitor: monitor)
+                    SmartInspectorTab(monitor: DiskHealthMonitor.shared)
                 case 4:
-                    StatisticsAndInsightsTab(monitor: monitor, configMgr: configMgr, viewModel: viewModel)
+                    StatisticsAndInsightsTab(monitor: DiskHealthMonitor.shared, configMgr: configMgr, viewModel: viewModel)
                 default:
-                    DiagnosticsAndExportTab(configMgr: configMgr, viewModel: viewModel, monitor: monitor)
+                    DiagnosticsAndExportTab(configMgr: configMgr, viewModel: viewModel, monitor: DiskHealthMonitor.shared)
                 }
             }
             .padding(.horizontal, 12)

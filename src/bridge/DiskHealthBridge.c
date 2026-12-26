@@ -16,6 +16,8 @@
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
+#include <math.h>
+#include <limits.h>
 #include <sys/time.h>
 #include <pthread.h>
 #include <sys/param.h>
@@ -41,22 +43,7 @@
  * saves expensive CoreFoundation string allocations on every 30-second poll cycle.
  */
 typedef struct {
-    uint64_t entryId;               ///< Unique 64-bit kernel registry identifier (IORegistryEntryGetRegistryEntryID).
-    char productName[128];          ///< Model name (e.g. "Samsung PSSD T7").
-    char vendorName[128];           ///< Vendor name (e.g. "Samsung").
-    char productRevision[64];       ///< Firmware version string.
-    char bsdName[64];               ///< BSD name at initial capture (e.g. "disk6").
-    char serialNumber[128];         ///< Hardware serial number.
-    char interconnectType[64];      ///< Bus type (e.g. "USB", "PCI-Express").
-    bool isInternal;                ///< Internal storage indicator.
-    bool isRemovable;               ///< Removable media indicator.
-    uint64_t linkSpeedBps;          ///< Normalized interconnect bandwidth in bits per second.
-    uint32_t usbCurrentAvailableMa; ///< USB bus current available in mA.
-    uint32_t usbCurrentRequiredMa;  ///< USB bus current allocated/requested in mA.
-    uint32_t linkWidthLanes;        ///< Active PCIe / Thunderbolt lane count.
-    bool hasValidSmartCache;        ///< True if NVMe SMART has succeeded for this entryId.
-    uint64_t lastSmartReadTimeNs;   ///< Monotonic timestamp (CLOCK_UPTIME_RAW) of last valid SMART read.
-    uint8_t smartSourceType;        ///< Cached SMART telemetry source (0 = Native NVMe).
+    uint8_t smartSourceType;        ///< Cached SMART telemetry source (1 = Native NVMe).
     uint8_t criticalWarning;        ///< Cached NVMe Critical Warning bitmask.
     int32_t temperatureCelsius;     ///< Cached composite temperature in Celsius.
     int32_t temperatureKelvin;      ///< Cached composite temperature in Kelvin.
@@ -73,7 +60,67 @@ typedef struct {
     uint64_t unsafeShutdowns;       ///< Cached Unsafe Shutdowns.
     uint64_t mediaErrors;           ///< Cached Media and Data Integrity Errors.
     uint64_t errorInfoLogEntries;   ///< Cached Error Information Log Entries.
+} CachedSmartTelemetry;
+
+typedef struct {
+    uint64_t entryId;               ///< Unique 64-bit kernel registry identifier (IORegistryEntryGetRegistryEntryID).
+    char productName[128];          ///< Model name (e.g. "Samsung PSSD T7").
+    char vendorName[128];           ///< Vendor name (e.g. "Samsung").
+    char productRevision[64];       ///< Firmware version string.
+    char serialNumber[128];         ///< Hardware serial number.
+    char interconnectType[64];      ///< Bus type (e.g. "USB", "PCI-Express").
+    bool isInternal;                ///< Internal storage indicator.
+    bool isRemovable;               ///< Removable media indicator.
+    uint64_t linkSpeedBps;          ///< Normalized interconnect bandwidth in bits per second.
+    uint32_t usbCurrentAvailableMa; ///< USB bus current available in mA.
+    uint32_t usbCurrentRequiredMa;  ///< USB bus current allocated/requested in mA.
+    uint32_t linkWidthLanes;        ///< Active PCIe / Thunderbolt lane count.
+    bool hasValidSmartCache;        ///< True if NVMe SMART has succeeded for this entryId.
+    uint64_t lastSmartReadTimeNs;   ///< Monotonic timestamp (CLOCK_UPTIME_RAW) of last valid SMART read.
+    CachedSmartTelemetry smart;     ///< Last known good SMART register payload.
 } StaticDeviceCacheEntry;
+
+static void applyCachedSmartToMetrics(const CachedSmartTelemetry *src, DiskHardwareMetrics *dst) {
+    dst->smartValid = true;
+    dst->smartSourceType = src->smartSourceType;
+    dst->criticalWarning = src->criticalWarning;
+    dst->temperatureCelsius = src->temperatureCelsius;
+    dst->temperatureKelvin = src->temperatureKelvin;
+    dst->availableSpare = src->availableSpare;
+    dst->availableSpareThreshold = src->availableSpareThreshold;
+    dst->percentageUsed = src->percentageUsed;
+    dst->dataUnitsRead = src->dataUnitsRead;
+    dst->dataUnitsWritten = src->dataUnitsWritten;
+    dst->hostReadCommands = src->hostReadCommands;
+    dst->hostWriteCommands = src->hostWriteCommands;
+    dst->controllerBusyTime = src->controllerBusyTime;
+    dst->powerCycles = src->powerCycles;
+    dst->powerOnHours = src->powerOnHours;
+    dst->unsafeShutdowns = src->unsafeShutdowns;
+    dst->mediaErrors = src->mediaErrors;
+    dst->errorInfoLogEntries = src->errorInfoLogEntries;
+    strlcpy(dst->protocolType, "NVMe", sizeof(dst->protocolType));
+}
+
+static void saveMetricsSmartToCache(const DiskHardwareMetrics *src, CachedSmartTelemetry *dst) {
+    dst->smartSourceType = src->smartSourceType;
+    dst->criticalWarning = src->criticalWarning;
+    dst->temperatureCelsius = src->temperatureCelsius;
+    dst->temperatureKelvin = src->temperatureKelvin;
+    dst->availableSpare = src->availableSpare;
+    dst->availableSpareThreshold = src->availableSpareThreshold;
+    dst->percentageUsed = src->percentageUsed;
+    dst->dataUnitsRead = src->dataUnitsRead;
+    dst->dataUnitsWritten = src->dataUnitsWritten;
+    dst->hostReadCommands = src->hostReadCommands;
+    dst->hostWriteCommands = src->hostWriteCommands;
+    dst->controllerBusyTime = src->controllerBusyTime;
+    dst->powerCycles = src->powerCycles;
+    dst->powerOnHours = src->powerOnHours;
+    dst->unsafeShutdowns = src->unsafeShutdowns;
+    dst->mediaErrors = src->mediaErrors;
+    dst->errorInfoLogEntries = src->errorInfoLogEntries;
+}
 
 #define MAX_STATIC_CACHE_ENTRIES 64
 
@@ -159,12 +206,32 @@ static uint64_t getCFNumberU64(CFDictionaryRef dict, CFStringRef key) {
     if (!dict || !key) return 0;
     CFTypeRef val = CFDictionaryGetValue(dict, key);
     if (val && CFGetTypeID(val) == CFNumberGetTypeID()) {
+        CFNumberRef numRef = (CFNumberRef)val;
+        if (CFNumberIsFloatType(numRef)) {
+            double dblNum = 0;
+            if (CFNumberGetValue(numRef, kCFNumberDoubleType, &dblNum)) {
+                if (!isfinite(dblNum) || dblNum < 0.0) {
+                    return 0;
+                }
+                if (dblNum >= 18446744073709551616.0) {
+                    return UINT64_MAX;
+                }
+                return (uint64_t)dblNum;
+            }
+            return 0;
+        }
         int64_t signedNum = 0;
-        if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &signedNum)) {
+        if (CFNumberGetValue(numRef, kCFNumberSInt64Type, &signedNum)) {
             return signedNum < 0 ? 0 : (uint64_t)signedNum;
         }
         double dblNum = 0;
-        if (CFNumberGetValue((CFNumberRef)val, kCFNumberDoubleType, &dblNum) && dblNum >= 0.0) {
+        if (CFNumberGetValue(numRef, kCFNumberDoubleType, &dblNum)) {
+            if (!isfinite(dblNum) || dblNum < 0.0) {
+                return 0;
+            }
+            if (dblNum >= 18446744073709551616.0) {
+                return UINT64_MAX;
+            }
             return (uint64_t)dblNum;
         }
     }
@@ -227,53 +294,62 @@ uint64_t DiskNormalizeLinkSpeedToBps(uint64_t rawSpeed) {
 // MARK: - Registry Inspection: Parent & Child Traversal
 // ============================================================================
 
+static void addU32Saturating(uint32_t *dst, uint64_t delta) {
+    if (!dst || delta == 0) return;
+    uint64_t sum = (uint64_t)(*dst) + delta;
+    *dst = (sum > UINT32_MAX) ? UINT32_MAX : (uint32_t)sum;
+}
+
+static uint64_t lookupFirstU64Key(CFDictionaryRef dict, CFStringRef const *keys, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        CFTypeRef ref = CFDictionaryGetValue(dict, keys[i]);
+        if (ref && CFGetTypeID(ref) == CFNumberGetTypeID()) {
+            return getCFNumberU64(dict, keys[i]);
+        }
+    }
+    return 0;
+}
+
 static void accumulateBusErrorCountersFromParent(io_registry_entry_t parent, DiskHardwareMetrics *outMetrics) {
     // PHY Link Errors and Bus Resets (USB / Thunderbolt - BRIDGE-08)
-    CFTypeRef portStatsRef = IORegistryEntryCreateCFProperty(parent, CFSTR("port-statistics"), kCFAllocatorDefault, 0);
-    if (portStatsRef) {
-        if (CFGetTypeID(portStatsRef) == CFDictionaryGetTypeID()) {
-            CFDictionaryRef dict = (CFDictionaryRef)portStatsRef;
-            outMetrics->busErrorCount += (uint32_t)DiskExtractCFNumberU64(dict, CFSTR("kPortStatEnumerationFailureCount"));
-            outMetrics->busErrorCount += (uint32_t)DiskExtractCFNumberU64(dict, CFSTR("kPortStatOverCurrentCount"));
-            outMetrics->busErrorCount += (uint32_t)DiskExtractCFNumberU64(dict, CFSTR("kPortStatAddressFailureCount"));
-            outMetrics->busErrorCount += (uint32_t)DiskExtractCFNumberU64(dict, CFSTR("kPortStatEOF2ViolationCount"));
-            outMetrics->busResetCount += (uint32_t)DiskExtractCFNumberU64(dict, CFSTR("kPortStatEOF2ViolationDuringResetCount"));
-        }
-        CFRelease(portStatsRef);
+    // Fetch parent properties in one Mach IPC call instead of up to 14 separate queries.
+    CFMutableDictionaryRef props = NULL;
+    if (IORegistryEntryCreateCFProperties(parent, &props, kCFAllocatorDefault, 0) != KERN_SUCCESS || !props) {
+        return;
     }
 
-    CFTypeRef errCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("PortErrorCount"), kCFAllocatorDefault, 0);
-    if (!errCountRef) errCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("USB Port Error Count"), kCFAllocatorDefault, 0);
-    if (!errCountRef) errCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("LinkErrorCount"), kCFAllocatorDefault, 0);
-    if (!errCountRef) errCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("Link Error Count"), kCFAllocatorDefault, 0);
-    if (!errCountRef) errCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("PHY Error Count"), kCFAllocatorDefault, 0);
-    if (!errCountRef) errCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("CRC Error Count"), kCFAllocatorDefault, 0);
-    if (!errCountRef) errCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("RxErrorCount"), kCFAllocatorDefault, 0);
-    if (errCountRef) {
-        if (CFGetTypeID(errCountRef) == CFNumberGetTypeID()) {
-            int64_t val = 0;
-            if (CFNumberGetValue((CFNumberRef)errCountRef, kCFNumberSInt64Type, &val) && val > 0) {
-                outMetrics->busErrorCount += (uint32_t)val;
-            }
-        }
-        CFRelease(errCountRef);
+    CFTypeRef portStatsRef = CFDictionaryGetValue(props, CFSTR("port-statistics"));
+    if (portStatsRef && CFGetTypeID(portStatsRef) == CFDictionaryGetTypeID()) {
+        CFDictionaryRef dict = (CFDictionaryRef)portStatsRef;
+        addU32Saturating(&outMetrics->busErrorCount, getCFNumberU64(dict, CFSTR("kPortStatEnumerationFailureCount")));
+        addU32Saturating(&outMetrics->busErrorCount, getCFNumberU64(dict, CFSTR("kPortStatOverCurrentCount")));
+        addU32Saturating(&outMetrics->busErrorCount, getCFNumberU64(dict, CFSTR("kPortStatAddressFailureCount")));
+        addU32Saturating(&outMetrics->busErrorCount, getCFNumberU64(dict, CFSTR("kPortStatEOF2ViolationCount")));
+        addU32Saturating(&outMetrics->busResetCount, getCFNumberU64(dict, CFSTR("kPortStatEOF2ViolationDuringResetCount")));
     }
 
-    CFTypeRef resetCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("USBPortResetCount"), kCFAllocatorDefault, 0);
-    if (!resetCountRef) resetCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("USB Bus Reset Count"), kCFAllocatorDefault, 0);
-    if (!resetCountRef) resetCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("Bus Reset Count"), kCFAllocatorDefault, 0);
-    if (!resetCountRef) resetCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("Device Reset Count"), kCFAllocatorDefault, 0);
-    if (!resetCountRef) resetCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("Link Reset Count"), kCFAllocatorDefault, 0);
-    if (!resetCountRef) resetCountRef = IORegistryEntryCreateCFProperty(parent, CFSTR("ResetCount"), kCFAllocatorDefault, 0);
-    if (resetCountRef) {
-        if (CFGetTypeID(resetCountRef) == CFNumberGetTypeID()) {
-            int64_t val = 0;
-            if (CFNumberGetValue((CFNumberRef)resetCountRef, kCFNumberSInt64Type, &val) && val > 0) {
-                outMetrics->busResetCount += (uint32_t)val;
-            }
-        }
-        CFRelease(resetCountRef);
-    }
+    static const CFStringRef kErrorKeys[] = {
+        CFSTR("PortErrorCount"),
+        CFSTR("USB Port Error Count"),
+        CFSTR("LinkErrorCount"),
+        CFSTR("Link Error Count"),
+        CFSTR("PHY Error Count"),
+        CFSTR("CRC Error Count"),
+        CFSTR("RxErrorCount")
+    };
+    addU32Saturating(&outMetrics->busErrorCount, lookupFirstU64Key(props, kErrorKeys, sizeof(kErrorKeys) / sizeof(kErrorKeys[0])));
+
+    static const CFStringRef kResetKeys[] = {
+        CFSTR("USBPortResetCount"),
+        CFSTR("USB Bus Reset Count"),
+        CFSTR("Bus Reset Count"),
+        CFSTR("Device Reset Count"),
+        CFSTR("Link Reset Count"),
+        CFSTR("ResetCount")
+    };
+    addU32Saturating(&outMetrics->busResetCount, lookupFirstU64Key(props, kResetKeys, sizeof(kResetKeys) / sizeof(kResetKeys[0])));
+
+    CFRelease(props);
 }
 
 static void refreshDynamicBusErrorCounters(io_registry_entry_t entry, DiskHardwareMetrics *outMetrics) {
@@ -282,7 +358,8 @@ static void refreshDynamicBusErrorCounters(io_registry_entry_t entry, DiskHardwa
     outMetrics->busErrorCount = 0;
     outMetrics->busResetCount = 0;
 
-    for (int depth = 0; depth < 8; depth++) {
+    // Match depth 16 used by inspectParentsForBusProperties so deep TB/USB hubs stay consistent.
+    for (int depth = 0; depth < 16; depth++) {
         io_registry_entry_t parent = 0;
         kern_return_t kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
         if (kr != KERN_SUCCESS || parent == 0) {
@@ -396,20 +473,21 @@ static void inspectParentsForBusProperties(io_registry_entry_t entry, DiskHardwa
             }
         }
 
-        // USB Current Allocation & Power Budget (mA)
+        // USB Current Allocation & Power Budget (mA) — track unit explicitly by property key
         if (outMetrics->usbCurrentAvailableMa == 0) {
-            CFTypeRef availRef = IORegistryEntryCreateCFProperty(parent, CFSTR("BusPowerAvailable"), kCFAllocatorDefault, 0);
+            bool isLegacy2MaUnit = false;
+            CFTypeRef availRef = IORegistryEntryCreateCFProperty(parent, CFSTR("kUSBHostPropertyBusCurrentPoolAllocation"), kCFAllocatorDefault, 0);
             if (!availRef) {
-                availRef = IORegistryEntryCreateCFProperty(parent, CFSTR("kUSBHostPropertyBusCurrentPoolAllocation"), kCFAllocatorDefault, 0);
+                availRef = IORegistryEntryCreateCFProperty(parent, CFSTR("BusPowerAvailable"), kCFAllocatorDefault, 0);
+                isLegacy2MaUnit = (availRef != NULL);
             }
             if (availRef) {
                 if (CFGetTypeID(availRef) == CFNumberGetTypeID()) {
                     int64_t val = 0;
                     if (CFNumberGetValue((CFNumberRef)availRef, kCFNumberSInt64Type, &val) && val > 0) {
-                        // BusPowerAvailable in legacy IOUSB is sometimes in 2mA units if <= 250; modern USBHost is in mA
-                        uint32_t ma = (val <= 250 && (val % 50 != 0 || val == 250)) ? (uint32_t)(val * 2) : (uint32_t)val;
+                        uint64_t ma = isLegacy2MaUnit ? ((val <= 250) ? (uint64_t)val * 2ULL : (uint64_t)val) : (uint64_t)val;
                         if (ma <= 5000) {
-                            outMetrics->usbCurrentAvailableMa = ma;
+                            outMetrics->usbCurrentAvailableMa = (uint32_t)ma;
                         }
                     }
                 }
@@ -417,20 +495,30 @@ static void inspectParentsForBusProperties(io_registry_entry_t entry, DiskHardwa
             }
         }
         if (outMetrics->usbCurrentRequiredMa == 0) {
+            bool isBMaxPower = false;
             CFTypeRef reqRef = IORegistryEntryCreateCFProperty(parent, CFSTR("kUSBHostPropertyCurrentAllocation"), kCFAllocatorDefault, 0);
             if (!reqRef) {
-                reqRef = IORegistryEntryCreateCFProperty(parent, CFSTR("bMaxPower"), kCFAllocatorDefault, 0);
+                reqRef = IORegistryEntryCreateCFProperty(parent, CFSTR("Requested Power"), kCFAllocatorDefault, 0);
             }
             if (!reqRef) {
-                reqRef = IORegistryEntryCreateCFProperty(parent, CFSTR("Requested Power"), kCFAllocatorDefault, 0);
+                reqRef = IORegistryEntryCreateCFProperty(parent, CFSTR("bMaxPower"), kCFAllocatorDefault, 0);
+                isBMaxPower = (reqRef != NULL);
             }
             if (reqRef) {
                 if (CFGetTypeID(reqRef) == CFNumberGetTypeID()) {
                     int64_t val = 0;
                     if (CFNumberGetValue((CFNumberRef)reqRef, kCFNumberSInt64Type, &val) && val > 0) {
-                        uint32_t ma = (val <= 250 && (val == 250 || val == 45 || val == 50)) ? (uint32_t)(val * 2) : (uint32_t)val;
+                        uint64_t ma = (uint64_t)val;
+                        if (isBMaxPower) {
+                            // USB 3.x SuperSpeed descriptors encode bMaxPower in 8mA units; USB 2.0 uses 2mA units.
+                            if (outMetrics->linkSpeedBps >= 5000000000ULL && val <= 150) {
+                                ma = (uint64_t)val * 8ULL;
+                            } else if (val <= 250) {
+                                ma = (uint64_t)val * 2ULL;
+                            }
+                        }
                         if (ma <= 5000) {
-                            outMetrics->usbCurrentRequiredMa = ma;
+                            outMetrics->usbCurrentRequiredMa = (uint32_t)ma;
                         }
                     }
                 }
@@ -573,7 +661,28 @@ static void inspectChildrenForDriverStats(io_registry_entry_t service, DiskHardw
  * @param service io_service_t pointing to an IOBlockStorageDevice.
  * @param outMetrics Pointer to DiskHardwareMetrics to populate.
  */
-static void populateMetricsFromBlockStorageDevice(io_service_t service, DiskHardwareMetrics *outMetrics) {
+static bool tryRestoreFreshSmartFromCache(uint64_t entryId, uint64_t maxAgeNs, DiskHardwareMetrics *outMetrics) {
+    if (entryId == 0 || !outMetrics) return false;
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    bool restored = false;
+
+    pthread_mutex_lock(&sStaticCacheMutex);
+    for (int i = 0; i < sStaticCacheCount; i++) {
+        if (sStaticCache[i].entryId == entryId &&
+            sStaticCache[i].hasValidSmartCache &&
+            sStaticCache[i].lastSmartReadTimeNs > 0 &&
+            nowNs >= sStaticCache[i].lastSmartReadTimeNs &&
+            (nowNs - sStaticCache[i].lastSmartReadTimeNs) < maxAgeNs) {
+            applyCachedSmartToMetrics(&sStaticCache[i].smart, outMetrics);
+            restored = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&sStaticCacheMutex);
+    return restored;
+}
+
+static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHardwareMetrics *outMetrics, bool includeSmart) {
     if (!service || !outMetrics) return;
     memset(outMetrics, 0, sizeof(DiskHardwareMetrics));
     outMetrics->found = true;
@@ -583,7 +692,8 @@ static void populateMetricsFromBlockStorageDevice(io_service_t service, DiskHard
     bool cacheHit = false;
     bool freshSmartHit = false;
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const uint64_t kSmartCacheTtlNs = 2000000000ULL; // 2.0s TTL prevents back-to-back user client contention
+    const uint64_t kSmartCacheTtlNs = 2000000000ULL;       // 2.0s TTL prevents back-to-back user client contention
+    const uint64_t kSmartFallbackMaxAgeNs = 60000000000ULL; // 60s max fallback age so dead controllers don't freeze forever
 
     if (hasEntryId) {
         pthread_mutex_lock(&sStaticCacheMutex);
@@ -602,29 +712,12 @@ static void populateMetricsFromBlockStorageDevice(io_service_t service, DiskHard
                 outMetrics->usbCurrentAvailableMa = sStaticCache[i].usbCurrentAvailableMa;
                 outMetrics->usbCurrentRequiredMa = sStaticCache[i].usbCurrentRequiredMa;
                 outMetrics->linkWidthLanes = sStaticCache[i].linkWidthLanes;
-                if (sStaticCache[i].hasValidSmartCache &&
+                if (includeSmart &&
+                    sStaticCache[i].hasValidSmartCache &&
                     sStaticCache[i].lastSmartReadTimeNs > 0 &&
                     nowNs >= sStaticCache[i].lastSmartReadTimeNs &&
                     (nowNs - sStaticCache[i].lastSmartReadTimeNs) < kSmartCacheTtlNs) {
-                    outMetrics->smartValid = true;
-                    outMetrics->smartSourceType = sStaticCache[i].smartSourceType;
-                    outMetrics->criticalWarning = sStaticCache[i].criticalWarning;
-                    outMetrics->temperatureCelsius = sStaticCache[i].temperatureCelsius;
-                    outMetrics->temperatureKelvin = sStaticCache[i].temperatureKelvin;
-                    outMetrics->availableSpare = sStaticCache[i].availableSpare;
-                    outMetrics->availableSpareThreshold = sStaticCache[i].availableSpareThreshold;
-                    outMetrics->percentageUsed = sStaticCache[i].percentageUsed;
-                    outMetrics->dataUnitsRead = sStaticCache[i].dataUnitsRead;
-                    outMetrics->dataUnitsWritten = sStaticCache[i].dataUnitsWritten;
-                    outMetrics->hostReadCommands = sStaticCache[i].hostReadCommands;
-                    outMetrics->hostWriteCommands = sStaticCache[i].hostWriteCommands;
-                    outMetrics->controllerBusyTime = sStaticCache[i].controllerBusyTime;
-                    outMetrics->powerCycles = sStaticCache[i].powerCycles;
-                    outMetrics->powerOnHours = sStaticCache[i].powerOnHours;
-                    outMetrics->unsafeShutdowns = sStaticCache[i].unsafeShutdowns;
-                    outMetrics->mediaErrors = sStaticCache[i].mediaErrors;
-                    outMetrics->errorInfoLogEntries = sStaticCache[i].errorInfoLogEntries;
-                    strlcpy(outMetrics->protocolType, "NVMe", sizeof(outMetrics->protocolType));
+                    applyCachedSmartToMetrics(&sStaticCache[i].smart, outMetrics);
                     freshSmartHit = true;
                 }
                 cacheHit = true;
@@ -709,14 +802,15 @@ static void populateMetricsFromBlockStorageDevice(io_service_t service, DiskHard
             }
         }
 
-        // Default isInternal if still unset
+        // Default isInternal if still unset (keep Virtual Interface strictly external so DMGs never receive internal die temp)
         if (!outMetrics->isInternal) {
             if (strcasecmp(outMetrics->interconnectType, "USB") == 0 ||
                 strcasecmp(outMetrics->interconnectType, "Thunderbolt") == 0 ||
-                outMetrics->isRemovable) {
+                strcasecmp(outMetrics->interconnectType, "Virtual Interface") == 0 ||
+                outMetrics->isRemovable ||
+                isVirtualDiskDevice(outMetrics)) {
                 outMetrics->isInternal = false;
-            } else if (strcasecmp(outMetrics->interconnectType, "Virtual Interface") == 0 ||
-                       strcmp(outMetrics->bsdName, "disk0") == 0) {
+            } else if (strcmp(outMetrics->bsdName, "disk0") == 0) {
                 outMetrics->isInternal = true;
             }
         }
@@ -740,7 +834,6 @@ static void populateMetricsFromBlockStorageDevice(io_service_t service, DiskHard
             strlcpy(slot->productName, outMetrics->productName, sizeof(slot->productName));
             strlcpy(slot->vendorName, outMetrics->vendorName, sizeof(slot->vendorName));
             strlcpy(slot->productRevision, outMetrics->productRevision, sizeof(slot->productRevision));
-            strlcpy(slot->bsdName, outMetrics->bsdName, sizeof(slot->bsdName));
             strlcpy(slot->serialNumber, outMetrics->serialNumber, sizeof(slot->serialNumber));
             strlcpy(slot->interconnectType, outMetrics->interconnectType, sizeof(slot->interconnectType));
             slot->isInternal = outMetrics->isInternal;
@@ -753,173 +846,144 @@ static void populateMetricsFromBlockStorageDevice(io_service_t service, DiskHard
         }
     }
 
-    // 5. Read NVMe SMART data via NVMeSMARTLib.plugin (serialized via sSmartClientMutex, BRIDGE-09)
-    if (!freshSmartHit) {
-        pthread_mutex_lock(&sSmartClientMutex);
-        IOCFPlugInInterface **plugin = NULL;
-        IONVMeSMARTInterface **smart = NULL;
-        SInt32 score = 0;
-        IOReturn kr = kIOReturnError;
-        NVMeSMARTData data;
-        bool readSuccess = false;
+    if (!includeSmart) {
+        return;
+    }
 
-        for (int attempt = 0; attempt < 6; attempt++) {
-            plugin = NULL;
-            smart = NULL;
-            score = 0;
-            kr = IOCreatePlugInInterfaceForService(
-                service,
-                kIONVMeSMARTUserClientTypeID,
-                kIOCFPlugInInterfaceID,
-                &plugin,
-                &score
-            );
-            if (kr == kIOReturnSuccess && plugin) {
-                HRESULT hr = (*plugin)->QueryInterface(
-                    plugin,
-                    CFUUIDGetUUIDBytes(kIONVMeSMARTInterfaceID),
-                    (LPVOID *)&smart
-                );
-                if (hr == S_OK && smart) {
-                    memset(&data, 0, sizeof(data));
-                    IOReturn readKr = (*smart)->SMARTReadData(smart, &data);
-                    if (readKr == kIOReturnSuccess) {
-                        readSuccess = true;
-                        break;
-                    }
-                    (*smart)->Release(smart);
-                    smart = NULL;
-                }
-                IODestroyPlugInInterface(plugin);
-                plugin = NULL;
-            } else if (kr == kIOReturnUnsupported) {
-                break;
-            }
-            usleep(25000); // 25ms backoff while holding mutex to maintain serialized exclusion window
+    // 5. Read NVMe SMART data via NVMeSMARTLib.plugin (serialized via sSmartClientMutex, BRIDGE-09)
+    if (!freshSmartHit && !isVirtualDiskDevice(outMetrics)) {
+        pthread_mutex_lock(&sSmartClientMutex);
+
+        // Re-check 2.0s TTL inside sSmartClientMutex to coalesce concurrent cold/expired callers
+        if (hasEntryId && tryRestoreFreshSmartFromCache(entryId, kSmartCacheTtlNs, outMetrics)) {
+            freshSmartHit = true;
         }
 
-        if (readSuccess && smart) {
-            strlcpy(outMetrics->protocolType, "NVMe", sizeof(outMetrics->protocolType));
-            outMetrics->smartValid = true;
-            outMetrics->smartSourceType = 1; // Native NVMe
-            outMetrics->criticalWarning = data.CRITICAL_WARNING;
+        if (!freshSmartHit) {
+            IOCFPlugInInterface **plugin = NULL;
+            IONVMeSMARTInterface **smart = NULL;
+            SInt32 score = 0;
+            IOReturn kr = kIOReturnError;
+            NVMeSMARTData data;
+            bool readSuccess = false;
 
-            uint16_t tempRaw = CFSwapInt16LittleToHost(data.TEMPERATURE);
-            outMetrics->temperatureKelvin = (int32_t)tempRaw;
-            outMetrics->temperatureCelsius = DiskConvertNVMeTemperature(tempRaw);
+            for (int attempt = 0; attempt < 6; attempt++) {
+                plugin = NULL;
+                smart = NULL;
+                score = 0;
+                kr = IOCreatePlugInInterfaceForService(
+                    service,
+                    kIONVMeSMARTUserClientTypeID,
+                    kIOCFPlugInInterfaceID,
+                    &plugin,
+                    &score
+                );
+                if (kr == kIOReturnSuccess && plugin) {
+                    HRESULT hr = (*plugin)->QueryInterface(
+                        plugin,
+                        CFUUIDGetUUIDBytes(kIONVMeSMARTInterfaceID),
+                        (LPVOID *)&smart
+                    );
+                    if (hr == S_OK && smart) {
+                        memset(&data, 0, sizeof(data));
+                        IOReturn readKr = (*smart)->SMARTReadData(smart, &data);
+                        if (readKr == kIOReturnSuccess) {
+                            readSuccess = true;
+                            break;
+                        }
+                        (*smart)->Release(smart);
+                        smart = NULL;
+                    }
+                    IODestroyPlugInInterface(plugin);
+                    plugin = NULL;
+                } else if (kr == kIOReturnUnsupported) {
+                    break;
+                }
+                if (attempt < 5) {
+                    usleep(25000); // 25ms backoff while holding mutex to maintain serialized exclusion window
+                }
+            }
 
-            outMetrics->availableSpare = data.AVAILABLE_SPARE;
-            outMetrics->availableSpareThreshold = data.AVAILABLE_SPARE_THRESHOLD;
-            outMetrics->percentageUsed = data.PERCENTAGE_USED;
+            if (readSuccess && smart) {
+                strlcpy(outMetrics->protocolType, "NVMe", sizeof(outMetrics->protocolType));
+                outMetrics->smartValid = true;
+                outMetrics->smartSourceType = 1; // Native NVMe
+                outMetrics->criticalWarning = data.CRITICAL_WARNING;
 
-            // Safely convert full 128-bit little-endian fields to 64-bit integers with saturation
-            outMetrics->dataUnitsRead = nvmeLe128ToU64(&data.DATA_UNITS_READ);
-            outMetrics->dataUnitsWritten = nvmeLe128ToU64(&data.DATA_UNITS_WRITTEN);
-            outMetrics->hostReadCommands = nvmeLe128ToU64(&data.HOST_READ_COMMANDS);
-            outMetrics->hostWriteCommands = nvmeLe128ToU64(&data.HOST_WRITE_COMMANDS);
-            outMetrics->controllerBusyTime = nvmeLe128ToU64(&data.CONTROLLER_BUSY_TIME);
-            outMetrics->powerCycles = nvmeLe128ToU64(&data.POWER_CYCLES);
-            outMetrics->powerOnHours = nvmeLe128ToU64(&data.POWER_ON_HOURS);
-            outMetrics->unsafeShutdowns = nvmeLe128ToU64(&data.UNSAFE_SHUTDOWNS);
-            outMetrics->mediaErrors = nvmeLe128ToU64(&data.MEDIA_ERRORS);
-            outMetrics->errorInfoLogEntries = nvmeLe128ToU64(&data.NUM_ERROR_INFO_LOG_ENTRIES);
+                uint16_t tempRaw = CFSwapInt16LittleToHost(data.TEMPERATURE);
+                outMetrics->temperatureKelvin = (int32_t)tempRaw;
+                outMetrics->temperatureCelsius = DiskConvertNVMeTemperature(tempRaw);
 
-            (*smart)->Release(smart);
-            IODestroyPlugInInterface(plugin);
-        } else {
-            if (plugin) {
+                outMetrics->availableSpare = data.AVAILABLE_SPARE;
+                outMetrics->availableSpareThreshold = data.AVAILABLE_SPARE_THRESHOLD;
+                outMetrics->percentageUsed = data.PERCENTAGE_USED;
+
+                // Safely convert full 128-bit little-endian fields to 64-bit integers with saturation
+                outMetrics->dataUnitsRead = nvmeLe128ToU64(&data.DATA_UNITS_READ);
+                outMetrics->dataUnitsWritten = nvmeLe128ToU64(&data.DATA_UNITS_WRITTEN);
+                outMetrics->hostReadCommands = nvmeLe128ToU64(&data.HOST_READ_COMMANDS);
+                outMetrics->hostWriteCommands = nvmeLe128ToU64(&data.HOST_WRITE_COMMANDS);
+                outMetrics->controllerBusyTime = nvmeLe128ToU64(&data.CONTROLLER_BUSY_TIME);
+                outMetrics->powerCycles = nvmeLe128ToU64(&data.POWER_CYCLES);
+                outMetrics->powerOnHours = nvmeLe128ToU64(&data.POWER_ON_HOURS);
+                outMetrics->unsafeShutdowns = nvmeLe128ToU64(&data.UNSAFE_SHUTDOWNS);
+                outMetrics->mediaErrors = nvmeLe128ToU64(&data.MEDIA_ERRORS);
+                outMetrics->errorInfoLogEntries = nvmeLe128ToU64(&data.NUM_ERROR_INFO_LOG_ENTRIES);
+
+                (*smart)->Release(smart);
+                IODestroyPlugInInterface(plugin);
+            } else if (plugin) {
                 if (smart) (*smart)->Release(smart);
                 IODestroyPlugInInterface(plugin);
             }
         }
+        // Commit fresh SMART payload into sStaticCache BEFORE unlocking sSmartClientMutex so
+        // coalesced waiters immediately hit tryRestoreFreshSmartFromCache without repeating IPC.
+        if (!freshSmartHit && outMetrics->smartValid && hasEntryId && !isVirtualDiskDevice(outMetrics)) {
+            pthread_mutex_lock(&sStaticCacheMutex);
+            for (int i = 0; i < sStaticCacheCount; i++) {
+                if (sStaticCache[i].entryId == entryId) {
+                    sStaticCache[i].hasValidSmartCache = true;
+                    sStaticCache[i].lastSmartReadTimeNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    saveMetricsSmartToCache(outMetrics, &sStaticCache[i].smart);
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&sStaticCacheMutex);
+        }
         pthread_mutex_unlock(&sSmartClientMutex);
 
-        // Apple Silicon Die Thermal Fallback: populate before caching so 0°C SMART readings don't flap
-        if (outMetrics->isInternal && outMetrics->temperatureCelsius <= 0) {
-            int32_t dieTemp = DiskReadAppleSiliconStorageDieTemperature();
-            if (dieTemp > 0) {
-                outMetrics->temperatureCelsius = dieTemp;
-                outMetrics->temperatureKelvin = dieTemp + 273;
-                // Do NOT set outMetrics->smartValid = true here; thermal die fallback does not validate SMART wear/spare registers.
-            }
-        }
-
-        if (outMetrics->smartValid) {
-            if (hasEntryId && !isVirtualDiskDevice(outMetrics)) {
-                pthread_mutex_lock(&sStaticCacheMutex);
-                for (int i = 0; i < sStaticCacheCount; i++) {
-                    if (sStaticCache[i].entryId == entryId) {
-                        sStaticCache[i].hasValidSmartCache = true;
-                        sStaticCache[i].lastSmartReadTimeNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                        sStaticCache[i].smartSourceType = outMetrics->smartSourceType;
-                        sStaticCache[i].criticalWarning = outMetrics->criticalWarning;
-                        sStaticCache[i].temperatureCelsius = outMetrics->temperatureCelsius;
-                        sStaticCache[i].temperatureKelvin = outMetrics->temperatureKelvin;
-                        sStaticCache[i].availableSpare = outMetrics->availableSpare;
-                        sStaticCache[i].availableSpareThreshold = outMetrics->availableSpareThreshold;
-                        sStaticCache[i].percentageUsed = outMetrics->percentageUsed;
-                        sStaticCache[i].dataUnitsRead = outMetrics->dataUnitsRead;
-                        sStaticCache[i].dataUnitsWritten = outMetrics->dataUnitsWritten;
-                        sStaticCache[i].hostReadCommands = outMetrics->hostReadCommands;
-                        sStaticCache[i].hostWriteCommands = outMetrics->hostWriteCommands;
-                        sStaticCache[i].controllerBusyTime = outMetrics->controllerBusyTime;
-                        sStaticCache[i].powerCycles = outMetrics->powerCycles;
-                        sStaticCache[i].powerOnHours = outMetrics->powerOnHours;
-                        sStaticCache[i].unsafeShutdowns = outMetrics->unsafeShutdowns;
-                        sStaticCache[i].mediaErrors = outMetrics->mediaErrors;
-                        sStaticCache[i].errorInfoLogEntries = outMetrics->errorInfoLogEntries;
-                        break;
-                    }
-                }
-                pthread_mutex_unlock(&sStaticCacheMutex);
-            }
-        } else {
-            bool restoredFromCache = false;
-            if (hasEntryId) {
-                pthread_mutex_lock(&sStaticCacheMutex);
-                for (int i = 0; i < sStaticCacheCount; i++) {
-                    if (sStaticCache[i].entryId == entryId && sStaticCache[i].hasValidSmartCache) {
-                        outMetrics->smartValid = true;
-                        outMetrics->smartSourceType = sStaticCache[i].smartSourceType;
-                        outMetrics->criticalWarning = sStaticCache[i].criticalWarning;
-                        outMetrics->temperatureCelsius = sStaticCache[i].temperatureCelsius;
-                        outMetrics->temperatureKelvin = sStaticCache[i].temperatureKelvin;
-                        outMetrics->availableSpare = sStaticCache[i].availableSpare;
-                        outMetrics->availableSpareThreshold = sStaticCache[i].availableSpareThreshold;
-                        outMetrics->percentageUsed = sStaticCache[i].percentageUsed;
-                        outMetrics->dataUnitsRead = sStaticCache[i].dataUnitsRead;
-                        outMetrics->dataUnitsWritten = sStaticCache[i].dataUnitsWritten;
-                        outMetrics->hostReadCommands = sStaticCache[i].hostReadCommands;
-                        outMetrics->hostWriteCommands = sStaticCache[i].hostWriteCommands;
-                        outMetrics->controllerBusyTime = sStaticCache[i].controllerBusyTime;
-                        outMetrics->powerCycles = sStaticCache[i].powerCycles;
-                        outMetrics->powerOnHours = sStaticCache[i].powerOnHours;
-                        outMetrics->unsafeShutdowns = sStaticCache[i].unsafeShutdowns;
-                        outMetrics->mediaErrors = sStaticCache[i].mediaErrors;
-                        outMetrics->errorInfoLogEntries = sStaticCache[i].errorInfoLogEntries;
-                        strlcpy(outMetrics->protocolType, "NVMe", sizeof(outMetrics->protocolType));
-                        restoredFromCache = true;
-                        break;
-                    }
-                }
-                pthread_mutex_unlock(&sStaticCacheMutex);
+        if (!freshSmartHit) {
+            // Bounded fallback restore (<= 60s) on transient driver contention before HID fallback
+            if (!outMetrics->smartValid && hasEntryId) {
+                (void)tryRestoreFreshSmartFromCache(entryId, kSmartFallbackMaxAgeNs, outMetrics);
             }
 
-            if (!restoredFromCache) {
+            // Apple Silicon Die Thermal Fallback: populate when NVMe temperature is absent (preserve live die temp)
+            if (outMetrics->isInternal && !isVirtualDiskDevice(outMetrics) && outMetrics->temperatureCelsius <= 0) {
+                int32_t dieTemp = DiskReadAppleSiliconStorageDieTemperature();
+                if (dieTemp > 0) {
+                    outMetrics->temperatureCelsius = dieTemp;
+                    outMetrics->temperatureKelvin = dieTemp + 273;
+                    // Do NOT set outMetrics->smartValid = true here; thermal die fallback does not validate SMART wear/spare registers.
+                }
+            }
+
+            if (!outMetrics->smartValid) {
                 if (outMetrics->protocolType[0] == '\0') {
                     strlcpy(outMetrics->protocolType, "SCSI/Block", sizeof(outMetrics->protocolType));
                 }
-                // Fallback: If external USB or SATA drive without native NVMeSMARTUserClient, tag SAT / USB source
-                if (!outMetrics->isInternal) {
-                    if (strcasecmp(outMetrics->interconnectType, "SATA") == 0) {
-                        outMetrics->smartSourceType = 2; // SAT ATA (0x85)
-                    } else if (strcasecmp(outMetrics->interconnectType, "USB") == 0) {
-                        outMetrics->smartSourceType = 3; // USB Vendor NVMe / UASP
-                    }
-                }
+                // Keep smartSourceType = 0 (Unavailable) when no SMART log was actually retrieved.
+                outMetrics->smartSourceType = 0;
             }
         }
+    } else if (!freshSmartHit && outMetrics->protocolType[0] == '\0') {
+        strlcpy(outMetrics->protocolType, "Virtual/Block", sizeof(outMetrics->protocolType));
     }
+}
+
+static void populateMetricsFromBlockStorageDevice(io_service_t service, DiskHardwareMetrics *outMetrics) {
+    populateMetricsFromBlockStorageDeviceEx(service, outMetrics, true);
 }
 
 // ============================================================================
@@ -1020,19 +1084,22 @@ int DiskListAllDevices(DiskHardwareMetrics *outArray, int maxCount) {
     int count = 0;
     int virtualCount = 0;
     int maxVirtual = (maxCount < 64 ? maxCount : 64);
-    DiskHardwareMetrics *virtualDevs = calloc((size_t)maxVirtual, sizeof(DiskHardwareMetrics));
+    DiskHardwareMetrics *virtualDevs = NULL;
 
     io_service_t service;
-    while ((service = IOIteratorNext(iter)) != 0) {
+    while (count < maxCount && (service = IOIteratorNext(iter)) != 0) {
         DiskHardwareMetrics metrics;
         populateMetricsFromBlockStorageDevice(service, &metrics);
         if (metrics.found) {
             if (!isVirtualDiskDevice(&metrics)) {
-                if (count < maxCount) {
-                    outArray[count++] = metrics;
+                outArray[count++] = metrics;
+            } else if (virtualCount < maxVirtual) {
+                if (!virtualDevs) {
+                    virtualDevs = calloc((size_t)maxVirtual, sizeof(DiskHardwareMetrics));
                 }
-            } else if (virtualDevs && virtualCount < maxVirtual) {
-                virtualDevs[virtualCount++] = metrics;
+                if (virtualDevs) {
+                    virtualDevs[virtualCount++] = metrics;
+                }
             }
         }
         IOObjectRelease(service);
@@ -1065,6 +1132,8 @@ void DiskReadHardwareMetrics(const char *targetIdentifier, DiskHardwareMetrics *
                 return;
             }
         }
+        // Unmounted/non-block filesystem path: fail cleanly rather than substring-matching all disks
+        return;
     }
 
     // 2. If target is a BSD name (e.g. "disk6", "disk7s1", "/dev/disk4")
@@ -1089,13 +1158,9 @@ void DiskReadHardwareMetrics(const char *targetIdentifier, DiskHardwareMetrics *
     }
 
     io_service_t service;
-    DiskHardwareMetrics firstDevice;
-    memset(&firstDevice, 0, sizeof(firstDevice));
-    bool foundFirst = false;
-
-    DiskHardwareMetrics substringMatch;
-    memset(&substringMatch, 0, sizeof(substringMatch));
-    bool foundSubstring = false;
+    io_service_t matchedService = 0;
+    io_service_t firstPhysicalService = 0;
+    io_service_t substringService = 0;
 
     const char *query = targetIdentifier;
     if (query && strncmp(query, "/dev/", 5) == 0) {
@@ -1103,39 +1168,42 @@ void DiskReadHardwareMetrics(const char *targetIdentifier, DiskHardwareMetrics *
     }
 
     while ((service = IOIteratorNext(iter)) != 0) {
-        DiskHardwareMetrics metrics;
-        populateMetricsFromBlockStorageDevice(service, &metrics);
+        // Lightweight identity check first (no NVMe SMART IPC on non-matching candidates)
+        DiskHardwareMetrics identity;
+        populateMetricsFromBlockStorageDeviceEx(service, &identity, false);
 
-        if (metrics.found) {
-            bool isVirtual = isVirtualDiskDevice(&metrics);
-            if (!foundFirst && !isVirtual && metrics.bsdName[0] != '\0') {
-                firstDevice = metrics;
-                foundFirst = true;
+        if (identity.found) {
+            bool isVirtual = isVirtualDiskDevice(&identity);
+            if (firstPhysicalService == 0 && !isVirtual && identity.bsdName[0] != '\0') {
+                IOObjectRetain(service);
+                firstPhysicalService = service;
             }
 
             if (isAuto) {
                 // In auto mode, prefer physical external device (skip virtual DMGs)
-                if (!metrics.isInternal && !isVirtual && metrics.bsdName[0] != '\0') {
-                    *outMetrics = metrics;
+                if (!identity.isInternal && !isVirtual && identity.bsdName[0] != '\0') {
+                    IOObjectRetain(service);
+                    matchedService = service;
                     IOObjectRelease(service);
                     break;
                 }
             } else {
                 // 1. Exact match on BSD Name or Serial Number takes immediate priority
-                if ((metrics.bsdName[0] != '\0' && (strcasecmp(metrics.bsdName, targetIdentifier) == 0 || strcasecmp(metrics.bsdName, query) == 0)) ||
-                    (metrics.serialNumber[0] != '\0' && strcasecmp(metrics.serialNumber, targetIdentifier) == 0)) {
-                    *outMetrics = metrics;
+                if ((identity.bsdName[0] != '\0' && (strcasecmp(identity.bsdName, targetIdentifier) == 0 || strcasecmp(identity.bsdName, query) == 0)) ||
+                    (identity.serialNumber[0] != '\0' && strcasecmp(identity.serialNumber, targetIdentifier) == 0)) {
+                    IOObjectRetain(service);
+                    matchedService = service;
                     IOObjectRelease(service);
                     break;
                 }
                 // 2. Otherwise record first substring match on Product, Vendor, Serial, or non-disk BSD query
-                if (!foundSubstring &&
-                    ((metrics.productName[0] != '\0' && strcasestr(metrics.productName, targetIdentifier) != NULL) ||
-                     (metrics.vendorName[0] != '\0' && strcasestr(metrics.vendorName, targetIdentifier) != NULL) ||
-                     (metrics.serialNumber[0] != '\0' && strcasestr(metrics.serialNumber, targetIdentifier) != NULL) ||
-                     (strncmp(query, "disk", 4) != 0 && metrics.bsdName[0] != '\0' && strcasestr(metrics.bsdName, query) != NULL))) {
-                    substringMatch = metrics;
-                    foundSubstring = true;
+                if (substringService == 0 &&
+                    ((identity.productName[0] != '\0' && strcasestr(identity.productName, targetIdentifier) != NULL) ||
+                     (identity.vendorName[0] != '\0' && strcasestr(identity.vendorName, targetIdentifier) != NULL) ||
+                     (identity.serialNumber[0] != '\0' && strcasestr(identity.serialNumber, targetIdentifier) != NULL) ||
+                     (strncmp(query, "disk", 4) != 0 && identity.bsdName[0] != '\0' && strcasestr(identity.bsdName, query) != NULL))) {
+                    IOObjectRetain(service);
+                    substringService = service;
                 }
             }
         }
@@ -1143,14 +1211,21 @@ void DiskReadHardwareMetrics(const char *targetIdentifier, DiskHardwareMetrics *
     }
     IOObjectRelease(iter);
 
-    if (!isAuto && !outMetrics->found && foundSubstring) {
-        *outMetrics = substringMatch;
+    io_service_t chosenService = matchedService;
+    if (!chosenService) {
+        if (!isAuto && substringService) {
+            chosenService = substringService;
+        } else if (isAuto && firstPhysicalService) {
+            chosenService = firstPhysicalService;
+        }
     }
 
-    // If auto mode and no external drive was found, fallback to the first device (e.g. internal drive)
-    if (isAuto && !outMetrics->found && foundFirst) {
-        *outMetrics = firstDevice;
+    if (chosenService) {
+        populateMetricsFromBlockStorageDevice(chosenService, outMetrics);
     }
+    if (matchedService) IOObjectRelease(matchedService);
+    if (substringService) IOObjectRelease(substringService);
+    if (firstPhysicalService) IOObjectRelease(firstPhysicalService);
 }
 
 bool DiskFindMountForBlockDevice(const char *deviceBsdName, char *outMountPoint, size_t maxLen) {
@@ -1199,14 +1274,16 @@ bool DiskFindMountForBlockDevice(const char *deviceBsdName, char *outMountPoint,
     for (int i = 0; i < count; i++) {
         const char *fromName = fsList[i].f_mntfromname;
         if (!fromName || fromName[0] == '\0') continue;
-        if (strncmp(fromName, "/dev/", 5) != 0) continue; // Skip non-device filesystems (devfs, autofs, nfs)
 
-        const char *cleanFrom = fromName + 5;
-        const char *atSign = strchr(cleanFrom, '@');
+        // Strip APFS snapshot prefix (e.g. "com.apple.os.update-...@/dev/disk3s1s1") BEFORE checking "/dev/"
+        const char *deviceRef = fromName;
+        const char *atSign = strchr(deviceRef, '@');
         if (atSign != NULL) {
-            cleanFrom = atSign + 1;
-            if (strncmp(cleanFrom, "/dev/", 5) == 0) cleanFrom += 5;
+            deviceRef = atSign + 1;
         }
+        if (strncmp(deviceRef, "/dev/", 5) != 0) continue; // Skip non-device filesystems (devfs, autofs, nfs)
+
+        const char *cleanFrom = deviceRef + 5;
 
         // 1. Exact partition slice or snapshot name match takes absolute priority (score 10)
         bool isExactSliceMatch = (strcmp(cleanFrom, cleanTargetBsd) == 0);
@@ -1280,8 +1357,30 @@ bool DiskFindMountForBlockDevice(const char *deviceBsdName, char *outMountPoint,
 // MARK: - Physical Extent LBA Pinpointer (SCAN-02) & APFS Container Pool (APFS-03)
 // ============================================================================
 
+/** Extracts whole-container BSD prefix ("disk3s5" -> "disk3", "com.apple...@/dev/disk3s1s1" -> "disk3"). */
+static void extractDiskContainerPrefix(const char *rawBsd, char *outPrefix, size_t cap) {
+    if (!outPrefix || cap == 0) return;
+    outPrefix[0] = '\0';
+    if (!rawBsd || rawBsd[0] == '\0') return;
+
+    const char *p = rawBsd;
+    const char *atSign = strchr(p, '@');
+    if (atSign != NULL) {
+        p = atSign + 1;
+    }
+    if (strncmp(p, "/dev/", 5) == 0) {
+        p += 5;
+    }
+    strlcpy(outPrefix, p, cap);
+    // Skip leading "disk" (which itself contains 's') before locating slice delimiter 's'
+    if (strncmp(outPrefix, "disk", 4) == 0) {
+        char *slice = strchr(outPrefix + 4, 's');
+        if (slice) *slice = '\0';
+    }
+}
+
 int DiskResolvePhysicalExtent(int fd, off_t logicalOffset, off_t length, uint64_t *outPhysOffset, uint64_t *outContigBytes) {
-    if (fd < 0 || !outPhysOffset || !outContigBytes) {
+    if (fd < 0 || logicalOffset < 0 || length < 0 || !outPhysOffset || !outContigBytes) {
         return -EINVAL;
     }
 
@@ -1297,20 +1396,22 @@ int DiskResolvePhysicalExtent(int fd, off_t logicalOffset, off_t length, uint64_
         return 0;
     }
 
-    // Fallback to F_LOG2PHYS using lseek offset
-    off_t prev = lseek(fd, logicalOffset, SEEK_SET);
-    if (prev >= 0) {
+    // Fallback to F_LOG2PHYS preserving the caller's original file offset
+    off_t origOffset = lseek(fd, 0, SEEK_CUR);
+    if (origOffset >= 0 && lseek(fd, logicalOffset, SEEK_SET) >= 0) {
         memset(&l2p, 0, sizeof(l2p));
         if (fcntl(fd, F_LOG2PHYS, &l2p) == 0) {
             *outPhysOffset = (uint64_t)l2p.l2p_devoffset;
             *outContigBytes = (l2p.l2p_contigbytes > 0) ? (uint64_t)l2p.l2p_contigbytes : (uint64_t)length;
-            lseek(fd, prev, SEEK_SET);
+            (void)lseek(fd, origOffset, SEEK_SET);
             return 0;
         }
-        lseek(fd, prev, SEEK_SET);
+        int savedErrno = errno;
+        (void)lseek(fd, origOffset, SEEK_SET);
+        return -(savedErrno > 0 ? savedErrno : EIO);
     }
 
-    return -errno;
+    return -(errno > 0 ? errno : EIO);
 }
 
 int DiskListApfsContainerVolumes(const char *targetBsdOrMount, DiskApfsContainerMetrics *outContainer, DiskApfsVolumeMetrics *outVolumes, int maxVolumes) {
@@ -1319,25 +1420,21 @@ int DiskListApfsContainerVolumes(const char *targetBsdOrMount, DiskApfsContainer
     memset(outVolumes, 0, sizeof(DiskApfsVolumeMetrics) * (size_t)maxVolumes);
 
     char targetContainer[64] = {0};
-    char targetBsd[64] = {0};
 
     // 1. Resolve target container BSD prefix from mount or device
     if (targetBsdOrMount && targetBsdOrMount[0] != '\0') {
-        if (targetBsdOrMount[0] == '/') {
+        if (targetBsdOrMount[0] == '/' && strncmp(targetBsdOrMount, "/dev/", 5) != 0) {
             struct statfs st;
-            if (statfs(targetBsdOrMount, &st) == 0) {
-                const char *p = strstr(st.f_mntfromname, "/dev/");
-                strlcpy(targetBsd, p ? (p + 5) : st.f_mntfromname, sizeof(targetBsd));
+            if (statfs(targetBsdOrMount, &st) != 0 || st.f_mntfromname[0] == '\0') {
+                return 0;
             }
+            extractDiskContainerPrefix(st.f_mntfromname, targetContainer, sizeof(targetContainer));
         } else {
-            const char *p = strstr(targetBsdOrMount, "/dev/");
-            strlcpy(targetBsd, p ? (p + 5) : targetBsdOrMount, sizeof(targetBsd));
+            extractDiskContainerPrefix(targetBsdOrMount, targetContainer, sizeof(targetContainer));
         }
-
-        // Extract container prefix: e.g. "disk3s5" -> "disk3"
-        strlcpy(targetContainer, targetBsd, sizeof(targetContainer));
-        char *s = strchr(targetContainer, 's');
-        if (s) *s = '\0';
+        if (targetContainer[0] == '\0') {
+            return 0;
+        }
     }
 
     CFMutableDictionaryRef matching = IOServiceMatching("AppleAPFSVolume");
@@ -1347,28 +1444,51 @@ int DiskListApfsContainerVolumes(const char *targetBsdOrMount, DiskApfsContainer
     kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter);
     if (kr != KERN_SUCCESS || !iter) return 0;
 
+    // Hoist one getfsstat() snapshot outside the volume loop to avoid repeated kernel mount walks
+    struct statfs stackFs[64];
+    struct statfs *fsList = stackFs;
+    int fsAlloc = 64;
+    int fsCount = getfsstat(fsList, (int)sizeof(stackFs), MNT_NOWAIT);
+    if (fsCount >= fsAlloc) {
+        int totalMounts = getfsstat(NULL, 0, MNT_NOWAIT);
+        if (totalMounts > fsAlloc) {
+            fsAlloc = totalMounts + 4;
+            struct statfs *heapFs = calloc((size_t)fsAlloc, sizeof(struct statfs));
+            if (heapFs) {
+                fsList = heapFs;
+                fsCount = getfsstat(fsList, (int)(sizeof(struct statfs) * (size_t)fsAlloc), MNT_NOWAIT);
+            }
+        }
+    }
+    if (fsCount < 0) fsCount = 0;
+    if (fsCount > fsAlloc) fsCount = fsAlloc;
+
     int populated = 0;
     io_service_t service = 0;
 
-    while ((service = IOIteratorNext(iter)) != 0 && populated < maxVolumes) {
-        DiskApfsVolumeMetrics *vol = &outVolumes[populated];
-
-        // BSD Name
+    while (populated < maxVolumes && (service = IOIteratorNext(iter)) != 0) {
+        // Read BSD Name into local buffer first so filtered entries never pollute outVolumes
+        char bsdBuf[64] = {0};
         CFTypeRef bsdRef = IORegistryEntryCreateCFProperty(service, CFSTR("BSD Name"), kCFAllocatorDefault, 0);
         if (bsdRef) {
-            copyCFStringRefToBuffer(bsdRef, vol->bsdName, sizeof(vol->bsdName));
+            copyCFStringRefToBuffer(bsdRef, bsdBuf, sizeof(bsdBuf));
             CFRelease(bsdRef);
         }
 
         // Filter by container with slice boundary check ("disk1" must not match "disk10s1")
-        if (targetContainer[0] != '\0' && vol->bsdName[0] != '\0') {
+        if (targetContainer[0] != '\0') {
             size_t prefixLen = strlen(targetContainer);
-            if (strncmp(vol->bsdName, targetContainer, prefixLen) != 0 ||
-                (vol->bsdName[prefixLen] != 's' && vol->bsdName[prefixLen] != '\0')) {
+            if (bsdBuf[0] == '\0' ||
+                strncmp(bsdBuf, targetContainer, prefixLen) != 0 ||
+                (bsdBuf[prefixLen] != 's' && bsdBuf[prefixLen] != '\0')) {
                 IOObjectRelease(service);
                 continue;
             }
         }
+
+        DiskApfsVolumeMetrics *vol = &outVolumes[populated];
+        memset(vol, 0, sizeof(*vol));
+        strlcpy(vol->bsdName, bsdBuf, sizeof(vol->bsdName));
 
         // FullName / Volume Name
         CFTypeRef nameRef = IORegistryEntryCreateCFProperty(service, CFSTR("FullName"), kCFAllocatorDefault, 0);
@@ -1434,19 +1554,36 @@ int DiskListApfsContainerVolumes(const char *targetBsdOrMount, DiskApfsContainer
             CFRelease(consumedRef);
         }
 
-        // If volume is mounted, query statfs for container pool and getattrlist(ATTR_VOL_SPACEUSED) for true per-volume used bytes
-        char mountPath[MAXPATHLEN] = {0};
-        if (vol->bsdName[0] != '\0' && DiskFindMountForBlockDevice(vol->bsdName, mountPath, sizeof(mountPath))) {
-            struct statfs st;
-            if (statfs(mountPath, &st) == 0) {
-                uint64_t poolTotal = (uint64_t)st.f_blocks * (uint64_t)st.f_bsize;
-                uint64_t poolFree = (uint64_t)st.f_bfree * (uint64_t)st.f_bsize;
-                uint64_t poolAvail = (uint64_t)st.f_bavail * (uint64_t)st.f_bsize;
-                vol->freeBytes = (poolAvail > 0) ? poolAvail : poolFree;
-                if (outContainer->totalCapacityBytes == 0) {
-                    outContainer->totalCapacityBytes = poolTotal;
-                    outContainer->freeSpaceBytes = vol->freeBytes;
+        // Match against hoisted mount table (exact slice or APFS snapshot child e.g. disk3s1s1 for disk3s1)
+        const struct statfs *matchedMount = NULL;
+        if (vol->bsdName[0] != '\0') {
+            size_t volBsdLen = strlen(vol->bsdName);
+            for (int m = 0; m < fsCount; m++) {
+                const char *dev = fsList[m].f_mntfromname;
+                const char *at = strchr(dev, '@');
+                if (at) dev = at + 1;
+                if (strncmp(dev, "/dev/", 5) != 0) continue;
+                const char *mntBsd = dev + 5;
+                if (strcmp(mntBsd, vol->bsdName) == 0) {
+                    matchedMount = &fsList[m];
+                    break;
                 }
+                if (!matchedMount &&
+                    strncmp(mntBsd, vol->bsdName, volBsdLen) == 0 &&
+                    mntBsd[volBsdLen] == 's') {
+                    matchedMount = &fsList[m];
+                }
+            }
+        }
+
+        if (matchedMount) {
+            uint64_t poolTotal = (uint64_t)matchedMount->f_blocks * (uint64_t)matchedMount->f_bsize;
+            uint64_t poolFree = (uint64_t)matchedMount->f_bfree * (uint64_t)matchedMount->f_bsize;
+            uint64_t poolAvail = (uint64_t)matchedMount->f_bavail * (uint64_t)matchedMount->f_bsize;
+            vol->freeBytes = (poolAvail > 0) ? poolAvail : poolFree;
+            if (outContainer->totalCapacityBytes == 0) {
+                outContainer->totalCapacityBytes = poolTotal;
+                outContainer->freeSpaceBytes = vol->freeBytes;
             }
 
             struct {
@@ -1457,7 +1594,7 @@ int DiskListApfsContainerVolumes(const char *targetBsdOrMount, DiskApfsContainer
             memset(&alist, 0, sizeof(alist));
             alist.bitmapcount = ATTR_BIT_MAP_COUNT;
             alist.volattr = ATTR_VOL_INFO | ATTR_VOL_SPACEUSED;
-            if (getattrlist(mountPath, &alist, &volAttrBuf, sizeof(volAttrBuf), 0) == 0 &&
+            if (getattrlist(matchedMount->f_mntonname, &alist, &volAttrBuf, sizeof(volAttrBuf), 0) == 0 &&
                 volAttrBuf.length >= sizeof(volAttrBuf)) {
                 vol->usedBytes = volAttrBuf.spaceUsed;
             }
@@ -1466,14 +1603,13 @@ int DiskListApfsContainerVolumes(const char *targetBsdOrMount, DiskApfsContainer
         populated++;
         IOObjectRelease(service);
     }
+    if (fsList != stackFs) free(fsList);
     IOObjectRelease(iter);
 
     if (targetContainer[0] != '\0') {
         strlcpy(outContainer->containerBsd, targetContainer, sizeof(outContainer->containerBsd));
     } else if (populated > 0) {
-        strlcpy(outContainer->containerBsd, outVolumes[0].bsdName, sizeof(outContainer->containerBsd));
-        char *s = strchr(outContainer->containerBsd, 's');
-        if (s) *s = '\0';
+        extractDiskContainerPrefix(outVolumes[0].bsdName, outContainer->containerBsd, sizeof(outContainer->containerBsd));
     }
     outContainer->volumeCount = (uint32_t)populated;
 

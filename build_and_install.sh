@@ -13,14 +13,48 @@ BUILD_CACHE_DIR="${SCRIPT_DIR}/.build-cache"
 LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
 SERVICE_PLIST="${LAUNCH_AGENTS_DIR}/${BUNDLE_ID}.plist"
 
+# Parse all CLI flags cleanly (supports multi-flag combinations and rejects unknown options)
+OPT_TEST=false
+OPT_UNINSTALL_SERVICE=false
+OPT_UNIVERSAL=false
+OPT_PACKAGE=false
+OPT_REGENERATE_ICON=false
+OPT_SYNC_APPS=false
+OPT_INSTALL_APP=false
+OPT_INSTALL_CLI=false
+OPT_INSTALL_SERVICE=false
+
+for arg in "$@"; do
+    case "${arg}" in
+        --test)              OPT_TEST=true ;;
+        --uninstall-service) OPT_UNINSTALL_SERVICE=true ;;
+        --universal)         OPT_UNIVERSAL=true ;;
+        --package)           OPT_PACKAGE=true; OPT_UNIVERSAL=true ;;
+        --regenerate-icon)   OPT_REGENERATE_ICON=true ;;
+        --sync-apps)         OPT_SYNC_APPS=true ;;
+        --install-app)       OPT_INSTALL_APP=true; OPT_SYNC_APPS=true ;;
+        --install-cli)       OPT_INSTALL_CLI=true ;;
+        --install-service|--service) OPT_INSTALL_SERVICE=true; OPT_SYNC_APPS=true ;;
+        -h|--help)
+            echo "Usage: $0 [--test | --universal | --package | --regenerate-icon | --sync-apps | --install-app | --install-cli | --install-service | --uninstall-service]"
+            exit 0
+            ;;
+        *)
+            echo "❌ Unknown option: '${arg}'" >&2
+            echo "Usage: $0 [--test | --universal | --package | --regenerate-icon | --sync-apps | --install-app | --install-cli | --install-service | --uninstall-service]" >&2
+            exit 64
+            ;;
+    esac
+done
+
 # Handle test suite command
-if [[ "${1:-}" == "--test" ]]; then
+if [[ "${OPT_TEST}" == "true" ]]; then
     "${SCRIPT_DIR}/tests/run_tests.sh"
     exit 0
 fi
 
 # Handle uninstall service command
-if [[ "${1:-}" == "--uninstall-service" ]]; then
+if [[ "${OPT_UNINSTALL_SERVICE}" == "true" ]]; then
     echo "🛑 Unloading and removing LaunchAgent service..."
     launchctl bootout "gui/$(id -u)/${BUNDLE_ID}" 2>/dev/null || true
     rm -f "${SERVICE_PLIST}"
@@ -45,7 +79,7 @@ export TMPDIR="${BUILD_CACHE_DIR}"
 
 # 1. Compile C IOKit/NVMe SMART Bridge
 ARCH_FLAGS=(-mmacosx-version-min=13.0)
-if [[ "${1:-}" == "--package" ]] || [[ "${1:-}" == "--universal" ]]; then
+if [[ "${OPT_UNIVERSAL}" == "true" ]]; then
     echo "🌐 Building Universal Binary (arm64 + x86_64)..."
     ARCH_FLAGS+=(-arch arm64 -arch x86_64)
 fi
@@ -57,7 +91,7 @@ while IFS= read -r -d '' c_file; do
 done < <(find "${SCRIPT_DIR}/src/bridge" -maxdepth 1 -name "*.c" -print0 | sort -z)
 
 # 2. Compile App Icon if needed
-if [[ ! -f "${SCRIPT_DIR}/assets/AppIcon.icns" ]] || [[ "${1:-}" == "--regenerate-icon" ]]; then
+if [[ ! -f "${SCRIPT_DIR}/assets/AppIcon.icns" ]] || [[ "${OPT_REGENERATE_ICON}" == "true" ]]; then
     echo "🎨 Generating App Icon assets..."
     mkdir -p "${SCRIPT_DIR}/assets"
     swiftc -O \
@@ -94,7 +128,7 @@ while IFS= read -r -d '' file; do
 done < <(find "${SCRIPT_DIR}/src" -name "*.swift" -print0 | sort -z)
 
 # 4. Compile Swift App + Link with C Bridge and macOS Frameworks
-if [[ "${1:-}" == "--package" ]] || [[ "${1:-}" == "--universal" ]]; then
+if [[ "${OPT_UNIVERSAL}" == "true" ]]; then
     swiftc -O -whole-module-optimization -Xlinker -dead_strip -target arm64-apple-macos13.0 \
         -module-cache-path "${BUILD_CACHE_DIR}/ModuleCache-arm64" \
         -import-objc-header "${SCRIPT_DIR}/src/bridge/DiskHealthBridge.h" \
@@ -112,7 +146,7 @@ if [[ "${1:-}" == "--package" ]] || [[ "${1:-}" == "--universal" ]]; then
         -o "${BUILD_CACHE_DIR}/${APP_NAME}-x86_64"
 
     lipo -create -output "${BINARY_PATH}" "${BUILD_CACHE_DIR}/${APP_NAME}-arm64" "${BUILD_CACHE_DIR}/${APP_NAME}-x86_64"
-    if [[ "${1:-}" != "--package" ]]; then
+    if [[ "${OPT_PACKAGE}" != "true" ]]; then
         rm -f "${BUILD_CACHE_DIR}/${APP_NAME}-arm64" "${BUILD_CACHE_DIR}/${APP_NAME}-x86_64"
     fi
 else
@@ -175,14 +209,12 @@ printf "APPL????" > "${CONTENTS_DIR}/PkgInfo"
 
 # Strip any quarantine attributes and ad-hoc code sign the bundle so macOS LaunchServices trusts it cleanly
 xattr -cr "${APP_BUNDLE}" 2>/dev/null || true
-codesign --force --deep --sign - "${APP_BUNDLE}" 2>/dev/null || true
+codesign --force --deep --sign - "${APP_BUNDLE}"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${APP_BUNDLE}" 2>/dev/null || true
 
-# Optional /Applications or ~/Applications sync
-DO_APP_SYNC=false
-if [[ "${1:-}" == "--sync-apps" ]] || [[ "${1:-}" == "--install-app" ]] || [[ "${1:-}" == "--install-service" ]] || [[ "${1:-}" == "--service" ]]; then
-    DO_APP_SYNC=true
-fi
+# Optional /Applications or ~/Applications sync / fresh install
+DO_APP_SYNC="${OPT_SYNC_APPS}"
+APP_SYNCED_ANY=false
 
 for DEST_APP_DIR in "/Applications" "${HOME}/Applications"; do
     if [[ -d "${DEST_APP_DIR}/${APP_NAME}.app" ]] && [[ -w "${DEST_APP_DIR}" ]]; then
@@ -208,21 +240,40 @@ for DEST_APP_DIR in "/Applications" "${HOME}/Applications"; do
             rm -rf "${STAGE_APP}"
             ditto "${APP_BUNDLE}" "${STAGE_APP}"
             xattr -cr "${STAGE_APP}" 2>/dev/null || true
-            codesign --force --deep --sign - "${STAGE_APP}" 2>/dev/null || true
+            codesign --force --deep --sign - "${STAGE_APP}"
 
             rm -rf "${DEST_APP_DIR}/${APP_NAME}.app"
             mv -f "${STAGE_APP}" "${DEST_APP_DIR}/${APP_NAME}.app"
             /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${DEST_APP_DIR}/${APP_NAME}.app" 2>/dev/null || true
             echo "🔄 Synced updated ${APP_NAME}.app to ${DEST_APP_DIR}/${APP_NAME}.app"
+            APP_SYNCED_ANY=true
         fi
     fi
 done
+
+if [[ "${OPT_INSTALL_APP}" == "true" ]] && [[ "${APP_SYNCED_ANY}" == "false" ]] && [[ -z "${CI:-}" ]]; then
+    FRESH_DEST=""
+    if [[ -d "/Applications" ]] && [[ -w "/Applications" ]]; then
+        FRESH_DEST="/Applications"
+    else
+        mkdir -p "${HOME}/Applications"
+        FRESH_DEST="${HOME}/Applications"
+    fi
+    STAGE_APP="${FRESH_DEST}/.${APP_NAME}.app.tmp.$$"
+    rm -rf "${STAGE_APP}"
+    ditto "${APP_BUNDLE}" "${STAGE_APP}"
+    xattr -cr "${STAGE_APP}" 2>/dev/null || true
+    codesign --force --deep --sign - "${STAGE_APP}"
+    mv -f "${STAGE_APP}" "${FRESH_DEST}/${APP_NAME}.app"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${FRESH_DEST}/${APP_NAME}.app" 2>/dev/null || true
+    echo "✅ Installed ${APP_NAME}.app to ${FRESH_DEST}/${APP_NAME}.app"
+fi
 
 # 5. Create local CLI wrapper symlink (build output, ignored by git)
 ln -sf "${APP_NAME}.app/Contents/MacOS/${APP_NAME}" "${SCRIPT_DIR}/disk-health"
 
 # Optional: Install CLI globally if requested
-if [[ "${1:-}" == "--install-cli" ]]; then
+if [[ "${OPT_INSTALL_CLI}" == "true" ]]; then
     INSTALL_DIR=""
     if [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ]; then
         INSTALL_DIR="/usr/local/bin"
@@ -242,7 +293,7 @@ echo "✅ Built ${APP_BUNDLE}"
 echo "   CLI symlink: ${SCRIPT_DIR}/disk-health"
 
 # 6. Service Installation
-if [[ "${1:-}" == "--install-service" ]] || [[ "${1:-}" == "--service" ]]; then
+if [[ "${OPT_INSTALL_SERVICE}" == "true" ]]; then
     echo "📦 Installing LaunchAgent into ${LAUNCH_AGENTS_DIR}..."
     CONFIG_LOG_DIR="${HOME}/.config/disk-health-monitor/logs"
     mkdir -p "${LAUNCH_AGENTS_DIR}"
@@ -283,17 +334,26 @@ chmod 600 "${SERVICE_PLIST}"
 
     # Reload service and ensure any standalone GUI instance hands off cleanly to launchd
     launchctl bootout "gui/$(id -u)/${BUNDLE_ID}" 2>/dev/null || true
-    pkill -f "^${BINARY_PATH}( --menubar)?$" 2>/dev/null || true
-    for _ in {1..20}; do
-        pgrep -f "^${BINARY_PATH}( --menubar)?$" >/dev/null 2>&1 || break
-        sleep 0.1
-    done
+    LOCK_FILE="${HOME}/.config/disk-health-monitor/menubar.lock"
+    if [[ -f "${LOCK_FILE}" ]]; then
+        RUNNING_PID="$(tr -cd '0-9' < "${LOCK_FILE}")"
+        if [[ -n "${RUNNING_PID}" ]] && kill -0 "${RUNNING_PID}" 2>/dev/null; then
+            PROC_COMM="$(ps -p "${RUNNING_PID}" -o comm= 2>/dev/null || true)"
+            if [[ "${PROC_COMM}" == *DiskHealthMonitor* ]]; then
+                kill "${RUNNING_PID}" 2>/dev/null || true
+                for _ in {1..20}; do
+                    kill -0 "${RUNNING_PID}" 2>/dev/null || break
+                    sleep 0.1
+                done
+            fi
+        fi
+    fi
     launchctl bootstrap "gui/$(id -u)" "${SERVICE_PLIST}"
     echo "🚀 LaunchAgent registered: ${SERVICE_PLIST}"
 fi
 
 # 7. Release Packaging (--package)
-if [[ "${1:-}" == "--package" ]]; then
+if [[ "${OPT_PACKAGE}" == "true" ]]; then
     DIST_DIR="${SCRIPT_DIR}/dist"
     rm -rf "${DIST_DIR}"
     mkdir -p "${DIST_DIR}"
@@ -305,8 +365,10 @@ if [[ "${1:-}" == "--package" ]]; then
         local OUTPUT_DMG="$2"
         local VOL_LABEL="$3"
         local STAGE_DIR="${BUILD_CACHE_DIR}/dmg-stage-$$"
+        local TMP_RAW="${BUILD_CACHE_DIR}/raw-$$.dmg"
+        trap 'rm -rf "${STAGE_DIR}" "${TMP_RAW}"' RETURN
 
-        rm -rf "${STAGE_DIR}"
+        rm -rf "${STAGE_DIR}" "${TMP_RAW}"
         mkdir -p "${STAGE_DIR}"
         cp -R "${SOURCE_APP}" "${STAGE_DIR}/${APP_NAME}.app"
         ln -s /Applications "${STAGE_DIR}/Applications"
@@ -315,14 +377,10 @@ if [[ "${1:-}" == "--package" ]]; then
         if ! hdiutil create -volname "${VOL_LABEL}" \
                 -srcfolder "${STAGE_DIR}" \
                 -ov -format UDZO \
-                "${OUTPUT_DMG}" > /dev/null 2>&1; then
-            local TMP_RAW="${BUILD_CACHE_DIR}/raw-$$.dmg"
-            rm -f "${TMP_RAW}"
-            hdiutil makehybrid -hfs -hfs-volume-name "${VOL_LABEL}" -o "${TMP_RAW}" "${STAGE_DIR}" > /dev/null 2>&1
-            hdiutil convert "${TMP_RAW}" -format UDZO -o "${OUTPUT_DMG}" -ov > /dev/null 2>&1
-            rm -f "${TMP_RAW}"
+                "${OUTPUT_DMG}" > /dev/null; then
+            hdiutil makehybrid -hfs -hfs-volume-name "${VOL_LABEL}" -o "${TMP_RAW}" "${STAGE_DIR}" > /dev/null
+            hdiutil convert "${TMP_RAW}" -format UDZO -o "${OUTPUT_DMG}" -ov > /dev/null
         fi
-        rm -rf "${STAGE_DIR}"
 
         if [[ ! -s "${OUTPUT_DMG}" ]]; then
             echo "❌ Error: Failed to produce valid DMG at ${OUTPUT_DMG}" >&2
@@ -349,8 +407,8 @@ if [[ "${1:-}" == "--package" ]]; then
     cp -R "${APP_BUNDLE}" "${X86_APP}"
     cp "${BUILD_CACHE_DIR}/${APP_NAME}-arm64" "${ARM_APP}/Contents/MacOS/${APP_NAME}"
     cp "${BUILD_CACHE_DIR}/${APP_NAME}-x86_64" "${X86_APP}/Contents/MacOS/${APP_NAME}"
-    codesign --force --deep --sign - "${ARM_APP}" 2>/dev/null || true
-    codesign --force --deep --sign - "${X86_APP}" 2>/dev/null || true
+    codesign --force --deep --sign - "${ARM_APP}"
+    codesign --force --deep --sign - "${X86_APP}"
 
     # 3. Zip Archives
     echo "  -> Packaging arm64 (Apple Silicon) ZIP..."

@@ -57,8 +57,8 @@ typedef void* (*IOHIDCreateFunc)(CFAllocatorRef);
 typedef void (*IOHIDSetMatchingFunc)(void*, CFDictionaryRef);
 typedef CFArrayRef (*IOHIDCopyServicesFunc)(void*);
 typedef CFTypeRef (*IOHIDCopyPropertyFunc)(void*, CFStringRef);
-typedef void* (*IOHIDCopyEventFunc)(void*, int64_t, int32_t, int64_t);
-typedef double (*IOHIDGetFloatFunc)(void*, int64_t);
+typedef void* (*IOHIDCopyEventFunc)(void*, uint32_t, void*, uint32_t);
+typedef double (*IOHIDGetFloatFunc)(void*, uint32_t);
 
 static IOHIDCreateFunc sHidCreate = NULL;
 static IOHIDSetMatchingFunc sHidSetMatching = NULL;
@@ -106,60 +106,58 @@ int32_t DiskReadAppleSiliconStorageDieTemperature(void) {
             return 0;
         }
     }
-    pthread_mutex_unlock(&sHidCacheMutex);
 
-    void *client = sHidCreate(kCFAllocatorDefault);
-    if (!client) return 0;
-
-    int page = 0xFF00, usage = 0x0005;
-    CFNumberRef numPage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
-    CFNumberRef numUsage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
-    if (numPage && numUsage && sHidSetMatching) {
-        const void *keys[2] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
-        const void *vals[2] = { numPage, numUsage };
-        CFDictionaryRef matching = CFDictionaryCreate(
-            kCFAllocatorDefault, keys, vals, 2,
-            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
-        );
-        if (matching) {
-            sHidSetMatching(client, matching);
-            CFRelease(matching);
-        }
-    }
-    if (numPage) CFRelease(numPage);
-    if (numUsage) CFRelease(numUsage);
-
-    CFArrayRef services = sHidCopyServices(client);
     int32_t maxTemp = 0;
-    if (services) {
-        CFIndex count = CFArrayGetCount(services);
-        for (CFIndex i = 0; i < count; i++) {
-            void *service = (void *)CFArrayGetValueAtIndex(services, i);
-            CFTypeRef prop = sHidCopyProperty(service, CFSTR("Product"));
-            if (!prop) continue;
-            if (CFGetTypeID(prop) == CFStringGetTypeID()) {
-                char buf[128] = {0};
-                if (CFStringGetCString((CFStringRef)prop, buf, sizeof(buf), kCFStringEncodingUTF8)) {
-                    if (strstr(buf, "NAND") != NULL || strstr(buf, "Storage") != NULL || strstr(buf, "SSD") != NULL) {
-                        void *event = sHidCopyEvent(service, 15 /* kIOHIDEventTypeTemperature */, 0, 0);
-                        if (event) {
-                            double t = sHidGetFloat(event, 15 << 16);
-                            CFRelease(event);
-                            if (t > 0.0 && t < 150.0) {
-                                int32_t rounded = (int32_t)(t + 0.5);
-                                if (rounded > maxTemp) maxTemp = rounded;
+    void *client = sHidCreate(kCFAllocatorDefault);
+    if (client) {
+        int page = 0xFF00, usage = 0x0005;
+        CFNumberRef numPage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
+        CFNumberRef numUsage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
+        if (numPage && numUsage && sHidSetMatching) {
+            const void *keys[2] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
+            const void *vals[2] = { numPage, numUsage };
+            CFDictionaryRef matching = CFDictionaryCreate(
+                kCFAllocatorDefault, keys, vals, 2,
+                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+            );
+            if (matching) {
+                sHidSetMatching(client, matching);
+                CFRelease(matching);
+            }
+        }
+        if (numPage) CFRelease(numPage);
+        if (numUsage) CFRelease(numUsage);
+
+        CFArrayRef services = sHidCopyServices(client);
+        if (services) {
+            CFIndex count = CFArrayGetCount(services);
+            for (CFIndex i = 0; i < count; i++) {
+                void *service = (void *)CFArrayGetValueAtIndex(services, i);
+                CFTypeRef prop = sHidCopyProperty(service, CFSTR("Product"));
+                if (!prop) continue;
+                if (CFGetTypeID(prop) == CFStringGetTypeID()) {
+                    char buf[128] = {0};
+                    if (CFStringGetCString((CFStringRef)prop, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                        if (strstr(buf, "NAND") != NULL || strstr(buf, "Storage") != NULL || strstr(buf, "SSD") != NULL) {
+                            void *event = sHidCopyEvent(service, 15U /* kIOHIDEventTypeTemperature */, NULL, 0U);
+                            if (event) {
+                                double t = sHidGetFloat(event, 15U << 16);
+                                CFRelease(event);
+                                if (t > 0.0 && t < 150.0) {
+                                    int32_t rounded = (int32_t)(t + 0.5);
+                                    if (rounded > maxTemp) maxTemp = rounded;
+                                }
                             }
                         }
                     }
                 }
+                CFRelease(prop);
             }
-            CFRelease(prop);
+            CFRelease(services);
         }
-        CFRelease(services);
+        CFRelease(client);
     }
-    CFRelease(client);
 
-    pthread_mutex_lock(&sHidCacheMutex);
     sCachedHidDieTemp = (maxTemp > 0) ? maxTemp : -1;
     sLastHidSampleTimeNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_unlock(&sHidCacheMutex);

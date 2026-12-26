@@ -38,39 +38,46 @@ public struct OpenFileBlocker: Identifiable, Sendable {
 public final class OpenFileBlockerInspector {
     public static let shared = OpenFileBlockerInspector()
 
-    private let lock = NSLock()
-
     private init() {}
 
     /// Lists active processes holding open file descriptors on the targeted volume mount.
     public func inspectBlockers(mountPath: String, maxCount: Int = 64) -> [OpenFileBlocker] {
         guard !mountPath.isEmpty else { return [] }
+        let safeMax = max(1, min(maxCount, 512))
 
         let normMount = (mountPath as NSString).standardizingPath
         let isExternalVolume = normMount.hasPrefix("/Volumes/") && normMount.count > "/Volumes/".count
 
-        lock.lock()
-        defer { lock.unlock() }
-
-        var cList = [DiskFileBlocker](repeating: DiskFileBlocker(), count: maxCount)
-        let found = mountPath.withCString { cPath in
-            DiskListOpenFileBlockers(cPath, &cList, Int32(maxCount))
+        var cList = [DiskFileBlocker](repeating: DiskFileBlocker(), count: safeMax)
+        let found = normMount.withCString { cPath in
+            DiskListOpenFileBlockers(cPath, &cList, Int32(safeMax))
         }
 
         guard found > 0 else { return [] }
+        let safeFound = min(Int(found), safeMax)
 
         var results: [OpenFileBlocker] = []
-        results.reserveCapacity(Int(found))
-        for i in 0..<Int(found) {
+        results.reserveCapacity(safeFound)
+        // Memoize per-PID verification so a process holding 40 open FDs only scans its FD table once
+        var verifiedByPid: [Int32: Bool] = [:]
+
+        for i in 0..<safeFound {
             let item = cList[i]
             let pName = cStringToSwift(item.processName)
             let resolvedName = pName.isEmpty ? "pid-\(item.pid)" : pName
             let fPath = cStringToSwift(item.filePath)
-            var isZombie = false
-            let canTerm = isExternalVolume
-                && item.startTimeSec > 0
-                && !Self.protectedProcessNames.contains(resolvedName)
-                && DiskVerifyBlockerForTermination(item.pid, item.startTimeSec, resolvedName, normMount, &isZombie)
+
+            let canTerm: Bool
+            if !isExternalVolume || item.startTimeSec == 0 || Self.protectedProcessNames.contains(resolvedName) {
+                canTerm = false
+            } else if let cached = verifiedByPid[item.pid] {
+                canTerm = cached
+            } else {
+                var isZombie = false
+                let ok = DiskVerifyBlockerForTermination(item.pid, item.startTimeSec, resolvedName, normMount, &isZombie)
+                verifiedByPid[item.pid] = ok
+                canTerm = ok
+            }
 
             results.append(
                 OpenFileBlocker(
@@ -87,12 +94,22 @@ public final class OpenFileBlockerInspector {
     }
 
     /// Attempts a clean unmount, falling back to a forced unmount if requested.
+    /// Restricts targets strictly to mounted external volumes under `/Volumes/<name>`.
     public func unmountVolume(mountPath: String, force: Bool = false, timeoutSeconds: TimeInterval = 15.0) -> SubprocessResult {
+        let trimmed = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.hasPrefix("/"), !trimmed.hasPrefix("-") else {
+            return SubprocessResult(exitCode: 1, stdout: "", stderr: "Refused to unmount invalid mount path '\(mountPath)'.", timedOut: false)
+        }
+        let normMount = (trimmed as NSString).standardizingPath
+        guard normMount.hasPrefix("/Volumes/"), normMount.count > "/Volumes/".count else {
+            return SubprocessResult(exitCode: 1, stdout: "", stderr: "Refused by safety guard: unmount is restricted to external /Volumes/* mounts ('\(normMount)').", timedOut: false)
+        }
+
         var args = ["unmount"]
         if force {
             args.append("force")
         }
-        args.append(mountPath)
+        args.append(normMount)
 
         return SubprocessRunner.run(
             executable: "/usr/sbin/diskutil",
@@ -140,10 +157,12 @@ public final class OpenFileBlockerInspector {
         }
         // Re-verify identity (process name + start time + open FD) immediately before SIGKILL escalation to prevent PID-reuse sniping
         var isZombie = false
-        if Self.verifyBlockerLive(blocker, mountPath: normMount, isZombie: &isZombie) {
-            _ = kill(blocker.pid, SIGKILL)
-            usleep(25_000)
+        guard Self.verifyBlockerLive(blocker, mountPath: normMount, isZombie: &isZombie) else {
+            ConfigManager.shared.log("File blocker \(blocker.processName) (PID \(blocker.pid)) exited before SIGKILL escalation.")
+            return (true, "Terminated \(blocker.processName) (PID \(blocker.pid)).")
         }
+        _ = kill(blocker.pid, SIGKILL)
+        usleep(25_000)
         let stillAlive = Self.verifyBlockerLive(blocker, mountPath: normMount, isZombie: &isZombie)
         ConfigManager.shared.log("Escalated SIGKILL to file blocker \(blocker.processName) (PID \(blocker.pid)): dead=\(!stillAlive).")
         return (!stillAlive, !stillAlive ? "Force-killed \(blocker.processName) (PID \(blocker.pid))." : "Process \(blocker.pid) did not exit.")

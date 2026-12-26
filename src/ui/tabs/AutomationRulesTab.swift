@@ -201,7 +201,23 @@ struct AutomationRulesTab: View {
                     Text("When Trigger:")
                         .font(.system(size: 12, weight: .semibold))
                         .frame(width: 110, alignment: .leading)
-                    Picker("", selection: $viewModel.draftAutomationRule.triggerMetric) {
+                    Picker("", selection: Binding(
+                        get: { viewModel.draftAutomationRule.triggerMetric },
+                        set: { newMetric in
+                            viewModel.draftAutomationRule.triggerMetric = newMetric
+                            if newMetric == .severityTransition {
+                                let validTransitions = ["CRITICAL", "WARNING", "RECOVERED"]
+                                if !validTransitions.contains(viewModel.draftAutomationRule.targetIssueCode.uppercased()) {
+                                    viewModel.draftAutomationRule.targetIssueCode = "CRITICAL"
+                                }
+                            } else if newMetric == .issueCode {
+                                let validCodes = Set(ActionRuleEngine.knownIssueCodes.map(\.code))
+                                if !validCodes.contains(viewModel.draftAutomationRule.targetIssueCode) {
+                                    viewModel.draftAutomationRule.targetIssueCode = "TEMP_CRITICAL"
+                                }
+                            }
+                        }
+                    )) {
                         ForEach(ActionTriggerMetric.allCases, id: \.self) { metric in
                             Text(metric.displayName).tag(metric)
                         }
@@ -334,9 +350,14 @@ struct AutomationRulesTab: View {
                     }
                     Spacer()
                     Button("Test / Dry-Run Draft") {
-                        let rec = monitor.simulateActionRule(viewModel.draftAutomationRule, executeLive: false)
-                        viewModel.simulationBannerStatus = rec.status
-                        viewModel.simulationBannerText = rec.outputDetail
+                        let draft = viewModel.draftAutomationRule
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let rec = monitor.simulateActionRule(draft, executeLive: false)
+                            DispatchQueue.main.async {
+                                viewModel.simulationBannerStatus = rec.status
+                                viewModel.simulationBannerText = rec.outputDetail
+                            }
+                        }
                     }
                     Button(action: saveDraftRule) {
                         Text(viewModel.editingAutomationRuleId == nil ? "Add Rule" : "Save Changes")
@@ -412,9 +433,14 @@ struct AutomationRulesTab: View {
 
                                 HStack(spacing: 6) {
                                     Button(action: {
-                                        let rec = monitor.simulateActionRule(rule, executeLive: false)
-                                        viewModel.simulationBannerStatus = rec.status
-                                        viewModel.simulationBannerText = rec.outputDetail
+                                        let targetRule = rule
+                                        DispatchQueue.global(qos: .userInitiated).async {
+                                            let rec = monitor.simulateActionRule(targetRule, executeLive: false)
+                                            DispatchQueue.main.async {
+                                                viewModel.simulationBannerStatus = rec.status
+                                                viewModel.simulationBannerText = rec.outputDetail
+                                            }
+                                        }
                                     }) {
                                         Text("Simulate")
                                             .font(.system(size: 11, weight: .medium))
@@ -545,7 +571,9 @@ struct AutomationRulesTab: View {
                     Spacer()
                     if !monitor.publishedActionLog.isEmpty {
                         Button("Clear History") {
-                            monitor.clearActionAuditLog()
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                monitor.clearActionAuditLog()
+                            }
                         }
                         .controlSize(.small)
                     }
@@ -617,7 +645,7 @@ struct AutomationRulesTab: View {
 
     private func addPresetRule(_ preset: ActionRule) {
         var copy = preset
-        copy.id = "\(preset.id)-\(Int(Date().timeIntervalSince1970))"
+        copy.id = "\(preset.id)-\(UUID().uuidString.prefix(8))"
         copy.isEnabled = true
         configMgr.updateConfig { cfg in
             cfg.actionRules.append(copy)

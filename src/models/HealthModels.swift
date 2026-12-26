@@ -335,6 +335,260 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
     var p95WriteLatencyMs: Double = 0.0
     var p95TemperatureCelsius: Int = 0
 
+    init(
+        timestamp: TimeInterval,
+        formattedTime: String,
+        formattedShortTime: String,
+        overallSeverity: HealthSeverity,
+        healthScore: Int,
+        issues: [HealthIssue],
+        hardwareFound: Bool,
+        vendorName: String,
+        productName: String,
+        productRevision: String,
+        bsdName: String,
+        serialNumber: String,
+        usbSerialNumber: String,
+        interconnectType: String,
+        protocolType: String,
+        isInternal: Bool,
+        isRemovable: Bool,
+        linkSpeedBps: UInt64,
+        linkSpeedFormatted: String,
+        isMounted: Bool,
+        mountPoint: String,
+        filesystemType: String,
+        isReadOnly: Bool,
+        totalBytes: UInt64,
+        freeBytes: UInt64,
+        purgeableBytes: UInt64 = 0,
+        usedBytes: UInt64,
+        usedPercent: Double,
+        subpathsStatus: [String: Bool],
+        canaryOk: Bool,
+        canaryLatencyMs: Double,
+        canaryError: String,
+        smartValid: Bool,
+        criticalWarning: UInt8,
+        temperatureCelsius: Int,
+        temperatureKelvin: Int = 0,
+        peakTemperatureCelsius: Int,
+        availableSpare: UInt8,
+        availableSpareThreshold: UInt8,
+        percentageUsed: UInt8,
+        lifeRemainingPercent: Int,
+        dataUnitsRead: UInt64 = 0,
+        dataUnitsWritten: UInt64 = 0,
+        totalTerabytesRead: Double,
+        totalTerabytesWritten: Double,
+        hostReadCommands: UInt64 = 0,
+        hostWriteCommands: UInt64 = 0,
+        controllerBusyTime: UInt64 = 0,
+        powerCycles: UInt64,
+        powerOnHours: UInt64,
+        unsafeShutdowns: UInt64,
+        mediaErrors: UInt64,
+        errorInfoLogEntries: UInt64,
+        statsValid: Bool,
+        sessionBytesRead: UInt64,
+        sessionBytesWritten: UInt64,
+        operationsRead: UInt64,
+        operationsWritten: UInt64,
+        errorsRead: UInt64,
+        errorsWritten: UInt64,
+        retriesRead: UInt64,
+        retriesWritten: UInt64,
+        avgReadLatencyMs: Double,
+        avgWriteLatencyMs: Double,
+        readThroughputMBps: Double,
+        writeThroughputMBps: Double,
+        lastVerifyResult: String,
+        lastVerifyOk: Bool,
+        customDriveKey: String? = nil,
+        usbCurrentAvailableMa: UInt32 = 0,
+        usbCurrentRequiredMa: UInt32 = 0,
+        linkWidthLanes: UInt32 = 0,
+        smartSourceType: UInt8 = 0,
+        isControllerUnresponsive: Bool = false,
+        busErrorCount: UInt32 = 0,
+        busResetCount: UInt32 = 0,
+        damagedExtents: [DamagedPhysicalExtent] = [],
+        apfsContainer: ApfsContainerFleetMetrics? = nil,
+        rolling7dTerabytesWrittenPerDay: Double = 0.0,
+        rolling30dTerabytesWrittenPerDay: Double = 0.0,
+        p95WriteLatencyMs: Double = 0.0,
+        p95TemperatureCelsius: Int = 0
+    ) {
+        self.timestamp = timestamp
+        self.formattedTime = formattedTime
+        self.formattedShortTime = formattedShortTime
+        self.overallSeverity = overallSeverity
+        self.healthScore = healthScore
+        self.issues = issues
+        self.hardwareFound = hardwareFound
+        self.vendorName = vendorName
+        self.productName = productName
+        self.productRevision = productRevision
+        self.bsdName = bsdName
+        self.serialNumber = serialNumber
+        self.usbSerialNumber = usbSerialNumber
+        self.interconnectType = interconnectType
+        self.protocolType = protocolType
+        self.isInternal = isInternal
+        self.isRemovable = isRemovable
+        self.linkSpeedBps = linkSpeedBps
+        self.linkSpeedFormatted = linkSpeedFormatted
+        self.isMounted = isMounted
+        self.mountPoint = mountPoint
+        self.filesystemType = filesystemType
+        self.isReadOnly = isReadOnly
+        self.totalBytes = totalBytes
+        self.freeBytes = freeBytes
+        self.purgeableBytes = purgeableBytes
+        self.usedBytes = usedBytes
+        self.usedPercent = usedPercent
+        self.subpathsStatus = subpathsStatus
+        self.canaryOk = canaryOk
+        self.canaryLatencyMs = canaryLatencyMs
+        self.canaryError = canaryError
+        self.smartValid = smartValid
+        self.criticalWarning = criticalWarning
+        self.temperatureCelsius = temperatureCelsius
+        self.temperatureKelvin = temperatureKelvin
+        self.peakTemperatureCelsius = peakTemperatureCelsius
+        self.availableSpare = availableSpare
+        self.availableSpareThreshold = availableSpareThreshold
+        self.percentageUsed = percentageUsed
+        self.lifeRemainingPercent = lifeRemainingPercent
+        self.dataUnitsRead = dataUnitsRead
+        self.dataUnitsWritten = dataUnitsWritten
+        self.totalTerabytesRead = totalTerabytesRead
+        self.totalTerabytesWritten = totalTerabytesWritten
+        self.hostReadCommands = hostReadCommands
+        self.hostWriteCommands = hostWriteCommands
+        self.controllerBusyTime = controllerBusyTime
+        self.powerCycles = powerCycles
+        self.powerOnHours = powerOnHours
+        self.unsafeShutdowns = unsafeShutdowns
+        self.mediaErrors = mediaErrors
+        self.errorInfoLogEntries = errorInfoLogEntries
+        self.statsValid = statsValid
+        self.sessionBytesRead = sessionBytesRead
+        self.sessionBytesWritten = sessionBytesWritten
+        self.operationsRead = operationsRead
+        self.operationsWritten = operationsWritten
+        self.errorsRead = errorsRead
+        self.errorsWritten = errorsWritten
+        self.retriesRead = retriesRead
+        self.retriesWritten = retriesWritten
+        self.avgReadLatencyMs = avgReadLatencyMs
+        self.avgWriteLatencyMs = avgWriteLatencyMs
+        self.readThroughputMBps = readThroughputMBps
+        self.writeThroughputMBps = writeThroughputMBps
+        self.lastVerifyResult = lastVerifyResult
+        self.lastVerifyOk = lastVerifyOk
+        self.customDriveKey = customDriveKey
+        self.usbCurrentAvailableMa = usbCurrentAvailableMa
+        self.usbCurrentRequiredMa = usbCurrentRequiredMa
+        self.linkWidthLanes = linkWidthLanes
+        self.smartSourceType = smartSourceType
+        self.isControllerUnresponsive = isControllerUnresponsive
+        self.busErrorCount = busErrorCount
+        self.busResetCount = busResetCount
+        self.damagedExtents = damagedExtents
+        self.apfsContainer = apfsContainer
+        self.rolling7dTerabytesWrittenPerDay = rolling7dTerabytesWrittenPerDay
+        self.rolling30dTerabytesWrittenPerDay = rolling30dTerabytesWrittenPerDay
+        self.p95WriteLatencyMs = p95WriteLatencyMs
+        self.p95TemperatureCelsius = p95TemperatureCelsius
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        timestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .timestamp) ?? 0
+        formattedTime = try c.decodeIfPresent(String.self, forKey: .formattedTime) ?? ""
+        formattedShortTime = try c.decodeIfPresent(String.self, forKey: .formattedShortTime) ?? ""
+        overallSeverity = try c.decodeIfPresent(HealthSeverity.self, forKey: .overallSeverity) ?? .healthy
+        healthScore = try c.decodeIfPresent(Int.self, forKey: .healthScore) ?? 100
+        issues = try c.decodeIfPresent([HealthIssue].self, forKey: .issues) ?? []
+        hardwareFound = try c.decodeIfPresent(Bool.self, forKey: .hardwareFound) ?? false
+        vendorName = try c.decodeIfPresent(String.self, forKey: .vendorName) ?? ""
+        productName = try c.decodeIfPresent(String.self, forKey: .productName) ?? ""
+        productRevision = try c.decodeIfPresent(String.self, forKey: .productRevision) ?? ""
+        bsdName = try c.decodeIfPresent(String.self, forKey: .bsdName) ?? ""
+        serialNumber = try c.decodeIfPresent(String.self, forKey: .serialNumber) ?? ""
+        usbSerialNumber = try c.decodeIfPresent(String.self, forKey: .usbSerialNumber) ?? serialNumber
+        interconnectType = try c.decodeIfPresent(String.self, forKey: .interconnectType) ?? ""
+        protocolType = try c.decodeIfPresent(String.self, forKey: .protocolType) ?? ""
+        isInternal = try c.decodeIfPresent(Bool.self, forKey: .isInternal) ?? false
+        isRemovable = try c.decodeIfPresent(Bool.self, forKey: .isRemovable) ?? false
+        linkSpeedBps = try c.decodeIfPresent(UInt64.self, forKey: .linkSpeedBps) ?? 0
+        linkSpeedFormatted = try c.decodeIfPresent(String.self, forKey: .linkSpeedFormatted) ?? ""
+        isMounted = try c.decodeIfPresent(Bool.self, forKey: .isMounted) ?? false
+        mountPoint = try c.decodeIfPresent(String.self, forKey: .mountPoint) ?? ""
+        filesystemType = try c.decodeIfPresent(String.self, forKey: .filesystemType) ?? ""
+        isReadOnly = try c.decodeIfPresent(Bool.self, forKey: .isReadOnly) ?? false
+        totalBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalBytes) ?? 0
+        freeBytes = try c.decodeIfPresent(UInt64.self, forKey: .freeBytes) ?? 0
+        purgeableBytes = try c.decodeIfPresent(UInt64.self, forKey: .purgeableBytes) ?? 0
+        usedBytes = try c.decodeIfPresent(UInt64.self, forKey: .usedBytes) ?? 0
+        usedPercent = try c.decodeIfPresent(Double.self, forKey: .usedPercent) ?? 0.0
+        subpathsStatus = try c.decodeIfPresent([String: Bool].self, forKey: .subpathsStatus) ?? [:]
+        canaryOk = try c.decodeIfPresent(Bool.self, forKey: .canaryOk) ?? true
+        canaryLatencyMs = try c.decodeIfPresent(Double.self, forKey: .canaryLatencyMs) ?? 0.0
+        canaryError = try c.decodeIfPresent(String.self, forKey: .canaryError) ?? ""
+        smartValid = try c.decodeIfPresent(Bool.self, forKey: .smartValid) ?? false
+        criticalWarning = try c.decodeIfPresent(UInt8.self, forKey: .criticalWarning) ?? 0
+        temperatureCelsius = try c.decodeIfPresent(Int.self, forKey: .temperatureCelsius) ?? 0
+        temperatureKelvin = try c.decodeIfPresent(Int.self, forKey: .temperatureKelvin) ?? 0
+        peakTemperatureCelsius = try c.decodeIfPresent(Int.self, forKey: .peakTemperatureCelsius) ?? 0
+        availableSpare = try c.decodeIfPresent(UInt8.self, forKey: .availableSpare) ?? 0
+        availableSpareThreshold = try c.decodeIfPresent(UInt8.self, forKey: .availableSpareThreshold) ?? 0
+        percentageUsed = try c.decodeIfPresent(UInt8.self, forKey: .percentageUsed) ?? 0
+        lifeRemainingPercent = try c.decodeIfPresent(Int.self, forKey: .lifeRemainingPercent) ?? 100
+        dataUnitsRead = try c.decodeIfPresent(UInt64.self, forKey: .dataUnitsRead) ?? 0
+        dataUnitsWritten = try c.decodeIfPresent(UInt64.self, forKey: .dataUnitsWritten) ?? 0
+        totalTerabytesRead = try c.decodeIfPresent(Double.self, forKey: .totalTerabytesRead) ?? 0.0
+        totalTerabytesWritten = try c.decodeIfPresent(Double.self, forKey: .totalTerabytesWritten) ?? 0.0
+        hostReadCommands = try c.decodeIfPresent(UInt64.self, forKey: .hostReadCommands) ?? 0
+        hostWriteCommands = try c.decodeIfPresent(UInt64.self, forKey: .hostWriteCommands) ?? 0
+        controllerBusyTime = try c.decodeIfPresent(UInt64.self, forKey: .controllerBusyTime) ?? 0
+        powerCycles = try c.decodeIfPresent(UInt64.self, forKey: .powerCycles) ?? 0
+        powerOnHours = try c.decodeIfPresent(UInt64.self, forKey: .powerOnHours) ?? 0
+        unsafeShutdowns = try c.decodeIfPresent(UInt64.self, forKey: .unsafeShutdowns) ?? 0
+        mediaErrors = try c.decodeIfPresent(UInt64.self, forKey: .mediaErrors) ?? 0
+        errorInfoLogEntries = try c.decodeIfPresent(UInt64.self, forKey: .errorInfoLogEntries) ?? 0
+        statsValid = try c.decodeIfPresent(Bool.self, forKey: .statsValid) ?? false
+        sessionBytesRead = try c.decodeIfPresent(UInt64.self, forKey: .sessionBytesRead) ?? 0
+        sessionBytesWritten = try c.decodeIfPresent(UInt64.self, forKey: .sessionBytesWritten) ?? 0
+        operationsRead = try c.decodeIfPresent(UInt64.self, forKey: .operationsRead) ?? 0
+        operationsWritten = try c.decodeIfPresent(UInt64.self, forKey: .operationsWritten) ?? 0
+        errorsRead = try c.decodeIfPresent(UInt64.self, forKey: .errorsRead) ?? 0
+        errorsWritten = try c.decodeIfPresent(UInt64.self, forKey: .errorsWritten) ?? 0
+        retriesRead = try c.decodeIfPresent(UInt64.self, forKey: .retriesRead) ?? 0
+        retriesWritten = try c.decodeIfPresent(UInt64.self, forKey: .retriesWritten) ?? 0
+        avgReadLatencyMs = try c.decodeIfPresent(Double.self, forKey: .avgReadLatencyMs) ?? 0.0
+        avgWriteLatencyMs = try c.decodeIfPresent(Double.self, forKey: .avgWriteLatencyMs) ?? 0.0
+        readThroughputMBps = try c.decodeIfPresent(Double.self, forKey: .readThroughputMBps) ?? 0.0
+        writeThroughputMBps = try c.decodeIfPresent(Double.self, forKey: .writeThroughputMBps) ?? 0
+        lastVerifyResult = try c.decodeIfPresent(String.self, forKey: .lastVerifyResult) ?? ""
+        lastVerifyOk = try c.decodeIfPresent(Bool.self, forKey: .lastVerifyOk) ?? true
+        customDriveKey = try c.decodeIfPresent(String.self, forKey: .customDriveKey)
+        usbCurrentAvailableMa = try c.decodeIfPresent(UInt32.self, forKey: .usbCurrentAvailableMa) ?? 0
+        usbCurrentRequiredMa = try c.decodeIfPresent(UInt32.self, forKey: .usbCurrentRequiredMa) ?? 0
+        linkWidthLanes = try c.decodeIfPresent(UInt32.self, forKey: .linkWidthLanes) ?? 0
+        smartSourceType = try c.decodeIfPresent(UInt8.self, forKey: .smartSourceType) ?? 0
+        isControllerUnresponsive = try c.decodeIfPresent(Bool.self, forKey: .isControllerUnresponsive) ?? false
+        busErrorCount = try c.decodeIfPresent(UInt32.self, forKey: .busErrorCount) ?? 0
+        busResetCount = try c.decodeIfPresent(UInt32.self, forKey: .busResetCount) ?? 0
+        damagedExtents = try c.decodeIfPresent([DamagedPhysicalExtent].self, forKey: .damagedExtents) ?? []
+        apfsContainer = try c.decodeIfPresent(ApfsContainerFleetMetrics.self, forKey: .apfsContainer)
+        rolling7dTerabytesWrittenPerDay = try c.decodeIfPresent(Double.self, forKey: .rolling7dTerabytesWrittenPerDay) ?? 0.0
+        rolling30dTerabytesWrittenPerDay = try c.decodeIfPresent(Double.self, forKey: .rolling30dTerabytesWrittenPerDay) ?? 0.0
+        p95WriteLatencyMs = try c.decodeIfPresent(Double.self, forKey: .p95WriteLatencyMs) ?? 0.0
+        p95TemperatureCelsius = try c.decodeIfPresent(Int.self, forKey: .p95TemperatureCelsius) ?? 0
+    }
+
     var hasTemperature: Bool {
         temperatureCelsius > 0
     }
@@ -393,12 +647,22 @@ func formatBytes(_ bytes: UInt64) -> String {
         return String(format: "%.1f GB", gb)
     }
     let mb = Double(bytes) / 1_000_000.0
-    return String(format: "%.1f MB", mb)
+    if mb >= 1.0 {
+        return String(format: "%.1f MB", mb)
+    }
+    let kb = Double(bytes) / 1_000.0
+    if kb >= 1.0 {
+        return String(format: "%.1f KB", kb)
+    }
+    return "\(bytes) B"
 }
 
 func formatLinkSpeed(_ bps: UInt64, interconnect: String) -> String {
     if bps >= 40_000_000_000 {
-        return String(format: "%.0f Gbps (Thunderbolt 3/4)", Double(bps) / 1_000_000_000.0)
+        let label = interconnect.localizedCaseInsensitiveContains("USB")
+            ? "USB4 / Thunderbolt"
+            : (interconnect.localizedCaseInsensitiveContains("PCI") ? "PCI-Express" : "Thunderbolt 3/4")
+        return String(format: "%.0f Gbps (\(label))", Double(bps) / 1_000_000_000.0)
     } else if bps >= 20_000_000_000 {
         return String(format: "%.0f Gbps (USB4 / SuperSpeed+ 20G)", Double(bps) / 1_000_000_000.0)
     } else if bps >= 10_000_000_000 {
@@ -407,6 +671,8 @@ func formatLinkSpeed(_ bps: UInt64, interconnect: String) -> String {
         return String(format: "%.0f Gbps (SuperSpeed 5G)", Double(bps) / 1_000_000_000.0)
     } else if bps >= 480_000_000 {
         return String(format: "%.0f Mbps (High-Speed USB 2.0)", Double(bps) / 1_000_000.0)
+    } else if bps >= 1_000_000 {
+        return String(format: "%.0f Mbps (Full-Speed USB 1.1)", Double(bps) / 1_000_000.0)
     } else if bps > 0 {
         return "\(bps) bps"
     }
@@ -476,34 +742,39 @@ extension DiskHardwareMetrics: @unchecked Sendable {}
 // MARK: - Multi-Disk Fleet Models & Snapshot Extensions
 
 extension DiskHealthSnapshot: Identifiable {
+    private static let placeholderSerials: Set<String> = [
+        "00000000",
+        "000000000000",
+        "0000000000000000",
+        "0123456789abcdef",
+        "1234567890",
+        "none",
+        "n/a",
+        "na",
+        "unknown",
+        "generic",
+        "default",
+        "0"
+    ]
+
     static func isPlaceholderSerial(_ serial: String) -> Bool {
         let s = serial.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.isEmpty { return true }
         let lower = s.lowercased()
-        let placeholders: Set<String> = [
-            "00000000",
-            "000000000000",
-            "0000000000000000",
-            "0123456789abcdef",
-            "1234567890",
-            "none",
-            "n/a",
-            "na",
-            "unknown",
-            "generic",
-            "default",
-            "0"
-        ]
-        if placeholders.contains(lower) { return true }
-        if lower.count >= 4 && Set(lower).count == 1 { return true }
+        if placeholderSerials.contains(lower) { return true }
+        if lower.count >= 4, let firstChar = lower.first, lower.allSatisfy({ $0 == firstChar }) {
+            return true
+        }
         return false
     }
 
-    var driveKey: String {
-        if let custom = customDriveKey, !custom.isEmpty {
-            return custom
-        }
-        if !serialNumber.isEmpty && !DiskHealthSnapshot.isPlaceholderSerial(serialNumber) {
+    static func canonicalDriveKey(
+        serialNumber: String,
+        bsdName: String,
+        mountPoint: String,
+        fallback: String = "default"
+    ) -> String {
+        if !serialNumber.isEmpty && !isPlaceholderSerial(serialNumber) {
             return serialNumber
         }
         if !serialNumber.isEmpty && !bsdName.isEmpty {
@@ -511,7 +782,19 @@ extension DiskHealthSnapshot: Identifiable {
         }
         if !bsdName.isEmpty { return bsdName }
         if !mountPoint.isEmpty { return mountPoint }
-        return "\(vendorName)-\(productName)"
+        return fallback.isEmpty ? "default" : fallback
+    }
+
+    var driveKey: String {
+        if let custom = customDriveKey, !custom.isEmpty {
+            return custom
+        }
+        return DiskHealthSnapshot.canonicalDriveKey(
+            serialNumber: serialNumber,
+            bsdName: bsdName,
+            mountPoint: mountPoint,
+            fallback: "\(vendorName)-\(productName)"
+        )
     }
 
     var id: String { driveKey }
@@ -563,7 +846,7 @@ struct MultiDiskHealthSnapshot: Codable, Sendable, Equatable {
             if a.healthScore != b.healthScore {
                 return a.healthScore > b.healthScore // Lower score is considered more degraded/worse
             }
-            return a.driveKey < b.driveKey // Deterministic alphabetical tie-breaker
-        }) ?? disks.first
+            return a.driveKey > b.driveKey // Deterministic alphabetical tie-breaker (disk0 preferred over disk9)
+        })
     }
 }

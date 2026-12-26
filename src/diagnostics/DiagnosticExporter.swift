@@ -14,7 +14,49 @@ import Foundation
 final class DiagnosticExporter: @unchecked Sendable {
     static let shared = DiagnosticExporter()
 
-    private static func readLastLogLines(path: String, maxLines: Int = 100, maxTailBytes: Int = 65_536) -> [String] {
+    private static let reportStampFormatter: SynchronizedDateFormatter = {
+        let df = SynchronizedDateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        return df
+    }()
+
+    /// Dedicated full HTML escaper covering &, <, >, ", and ' for standalone HTML documents and attributes.
+    static func escapeHTML(_ raw: String) -> String {
+        return raw
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
+    }
+
+    private static func safeJSONDouble(_ val: Double) -> Double {
+        val.isFinite ? val : 0.0
+    }
+
+    private static func sanitizeJSONObject(_ value: Any) -> Any {
+        if let d = value as? Double {
+            return d.isFinite ? d : 0.0
+        }
+        if let f = value as? Float {
+            return f.isFinite ? f : 0.0
+        }
+        if let dict = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            out.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                out[k] = sanitizeJSONObject(v)
+            }
+            return out
+        }
+        if let arr = value as? [Any] {
+            return arr.map { sanitizeJSONObject($0) }
+        }
+        return value
+    }
+
+    static func readLastLogLines(path: String, maxLines: Int = 100, maxTailBytes: Int = 65_536) -> [String] {
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return [] }
         defer { close(fd) }
@@ -32,10 +74,12 @@ final class DiagnosticExporter: @unchecked Sendable {
         let startsMidLine = (offset > 0) && (buffer[0] != UInt8(ascii: "\n"))
         let payloadSlice = (offset > 0) ? buffer.dropFirst().prefix(bytesRead - 1) : buffer.prefix(bytesRead)
         let tailStr = String(decoding: payloadSlice, as: UTF8.self)
-        var lines = tailStr.components(separatedBy: .newlines).filter { !$0.isEmpty }
-        if startsMidLine && !lines.isEmpty {
-            lines.removeFirst() // Always drop truncated leading line fragment
+        var rawLines = tailStr.components(separatedBy: .newlines)
+        // Drop truncated leading fragment BEFORE filtering empty lines so a trailing '\n' at buffer[1] never shifts off the first complete line
+        if startsMidLine && !rawLines.isEmpty {
+            rawLines.removeFirst()
         }
+        let lines = rawLines.filter { !$0.isEmpty }
         let suffixLines = lines.suffix(maxLines).joined(separator: "\n")
         let token = ConfigManager.shared.resolvedTelegramBotToken
         let webhook = ConfigManager.shared.resolvedWebhookUrl
@@ -204,7 +248,7 @@ final class DiagnosticExporter: @unchecked Sendable {
                 "enableActiveCanary": cfg.enableActiveCanary,
                 "enableNativeNotifications": cfg.enableNativeNotifications,
                 "telegramBotToken": ConfigManager.shared.resolvedTelegramBotToken.isEmpty ? "None" : "•••••••• (Protected)",
-                "telegramChatId": ConfigManager.shared.resolvedTelegramChatId.isEmpty ? "None" : ConfigManager.shared.resolvedTelegramChatId,
+                "telegramChatId": ConfigManager.shared.resolvedTelegramChatId.isEmpty ? "None" : "•••••••• (Protected)",
                 "webhookUrl": ConfigManager.shared.resolvedWebhookUrl.isEmpty ? "None" : "•••••••• (Protected)",
                 "alertScriptPath": ConfigManager.shared.resolvedAlertScriptPath.isEmpty ? "None" : ConfigManager.shared.resolvedAlertScriptPath
             ],
@@ -250,7 +294,7 @@ final class DiagnosticExporter: @unchecked Sendable {
     }
 
     func exportDiagnosticReportJSON(snapshot: DiskHealthSnapshot? = nil) -> String {
-        let rep = generateDiagnosticReport(snapshot: snapshot)
+        let rep = Self.sanitizeJSONObject(generateDiagnosticReport(snapshot: snapshot))
         if JSONSerialization.isValidJSONObject(rep),
            let data = try? JSONSerialization.data(withJSONObject: rep, options: [.prettyPrinted, .sortedKeys]),
            let str = String(data: data, encoding: .utf8) {
@@ -259,28 +303,31 @@ final class DiagnosticExporter: @unchecked Sendable {
         return "{}"
     }
 
-    func saveDiagnosticReportToFile(at path: String? = nil, snapshot: DiskHealthSnapshot? = nil) -> String? {
-        let jsonStr = exportDiagnosticReportJSON(snapshot: snapshot)
+    private func writeTimestampedReport(content: String, explicitPath: String?, filePrefix: String, fileExtension: String, label: String) -> String? {
         let targetPath: String
-        if let p = path, !p.isEmpty {
+        if let p = explicitPath, !p.isEmpty {
             targetPath = (p as NSString).standardizingPath
         } else {
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.dateFormat = "yyyyMMdd-HHmmss"
-            let stamp = df.string(from: Date())
-            targetPath = "\(ConfigManager.shared.logsDir)/diagnostic_report_\(stamp).json"
+            let stamp = Self.reportStampFormatter.string(from: Date())
+            targetPath = "\(ConfigManager.shared.logsDir)/\(filePrefix)_\(stamp).\(fileExtension)"
         }
-
-        if let data = jsonStr.data(using: .utf8) {
-            if AtomicFileWriter.writeRestricted(data: data, toPath: targetPath, permissions: 0o600) {
-                return targetPath
-            } else {
-                ConfigManager.shared.log("Failed to write diagnostic report: could not write to \(targetPath)")
-                return nil
-            }
+        guard let data = content.data(using: .utf8) else { return nil }
+        if AtomicFileWriter.writeRestricted(data: data, toPath: targetPath, permissions: 0o600) {
+            return targetPath
         }
+        ConfigManager.shared.log("Failed to write \(label): could not write to \(targetPath)")
         return nil
+    }
+
+    func saveDiagnosticReportToFile(at path: String? = nil, snapshot: DiskHealthSnapshot? = nil) -> String? {
+        let jsonStr = exportDiagnosticReportJSON(snapshot: snapshot)
+        return writeTimestampedReport(
+            content: jsonStr,
+            explicitPath: path,
+            filePrefix: "diagnostic_report",
+            fileExtension: "json",
+            label: "diagnostic report"
+        )
     }
 
     func exportDiagnosticReportHTML(snapshot: DiskHealthSnapshot? = nil) -> String {
@@ -288,7 +335,7 @@ final class DiagnosticExporter: @unchecked Sendable {
         let multi: MultiDiskHealthSnapshot? = (snapshot != nil)
             ? DiskHealthMonitor.shared.currentMultiSnapshot
             : (DiskHealthMonitor.shared.currentMultiSnapshot ?? DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: false, persistState: false))
-        let esc = TelegramNotifier.shared.escapeHTML
+        let esc = DiagnosticExporter.escapeHTML
         let badgeColor: String = {
             switch snap.overallSeverity {
             case .healthy: return "#10b981"
@@ -445,24 +492,12 @@ final class DiagnosticExporter: @unchecked Sendable {
 
     func saveDiagnosticReportHTMLToFile(at path: String? = nil, snapshot: DiskHealthSnapshot? = nil) -> String? {
         let htmlStr = exportDiagnosticReportHTML(snapshot: snapshot)
-        let targetPath: String
-        if let p = path, !p.isEmpty {
-            targetPath = (p as NSString).standardizingPath
-        } else {
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.dateFormat = "yyyyMMdd-HHmmss"
-            let stamp = df.string(from: Date())
-            targetPath = "\(ConfigManager.shared.logsDir)/health_report_\(stamp).html"
-        }
-        if let data = htmlStr.data(using: .utf8) {
-            if AtomicFileWriter.writeRestricted(data: data, toPath: targetPath, permissions: 0o600) {
-                return targetPath
-            } else {
-                ConfigManager.shared.log("Failed to write HTML health report: could not write to \(targetPath)")
-                return nil
-            }
-        }
-        return nil
+        return writeTimestampedReport(
+            content: htmlStr,
+            explicitPath: path,
+            filePrefix: "health_report",
+            fileExtension: "html",
+            label: "HTML health report"
+        )
     }
 }

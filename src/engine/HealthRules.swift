@@ -31,48 +31,6 @@ struct HealthEvaluationContext: Sendable {
     var recentTemperatureSamples: [(timestamp: TimeInterval, tempC: Int)]
     var apfsContainer: ApfsContainerFleetMetrics? = nil
     var isControllerUnresponsive: Bool = false
-
-    init(
-        nowTs: TimeInterval,
-        config: DiskHealthConfig,
-        hardware: DiskHardwareMetrics,
-        linkSpeedFormatted: String,
-        interconnect: String,
-        mountToInspect: String,
-        filesystem: FilesystemMountMetrics,
-        subpathsStatus: [String: Bool],
-        canaryOk: Bool,
-        canaryLatencyMs: Double,
-        canaryError: String,
-        avgReadLatMs: Double,
-        avgWriteLatMs: Double,
-        inWakeGrace: Bool,
-        hostThermalState: ProcessInfo.ThermalState,
-        driveState: DriveBaselineState,
-        recentTemperatureSamples: [(timestamp: TimeInterval, tempC: Int)],
-        apfsContainer: ApfsContainerFleetMetrics? = nil,
-        isControllerUnresponsive: Bool = false
-    ) {
-        self.nowTs = nowTs
-        self.config = config
-        self.hardware = hardware
-        self.linkSpeedFormatted = linkSpeedFormatted
-        self.interconnect = interconnect
-        self.mountToInspect = mountToInspect
-        self.filesystem = filesystem
-        self.subpathsStatus = subpathsStatus
-        self.canaryOk = canaryOk
-        self.canaryLatencyMs = canaryLatencyMs
-        self.canaryError = canaryError
-        self.avgReadLatMs = avgReadLatMs
-        self.avgWriteLatMs = avgWriteLatMs
-        self.inWakeGrace = inWakeGrace
-        self.hostThermalState = hostThermalState
-        self.driveState = driveState
-        self.recentTemperatureSamples = recentTemperatureSamples
-        self.apfsContainer = apfsContainer
-        self.isControllerUnresponsive = isControllerUnresponsive
-    }
 }
 
 struct HealthRuleOutcome: Sendable {
@@ -204,9 +162,14 @@ struct CanaryProbeRule: HealthRule {
         guard context.filesystem.isMounted && context.config.enableActiveCanary else { return outcome }
 
         if context.inWakeGrace {
-            outcome.logMessages.append("Canary probe issue suppressed during wake grace period (8s).")
+            if !context.canaryOk || context.canaryLatencyMs > 300.0 {
+                outcome.logMessages.append("Canary probe issue suppressed during wake grace period (8s).")
+            }
         } else if !context.canaryOk {
-            if context.canaryError.contains("CIRCUIT_OPEN") || context.canaryError.contains("TIMEOUT") || context.isControllerUnresponsive {
+            if context.canaryError.contains("CIRCUIT_OPEN") ||
+               context.canaryError.contains("TIMEOUT") ||
+               context.canaryError.contains("CONTROLLER_") ||
+               context.isControllerUnresponsive {
                 // Handled specifically by ControllerQuarantineRule (CONC-03)
             } else {
                 outcome.issues.append(HealthIssue(
@@ -364,11 +327,14 @@ struct ThermalAndSpikeRule: HealthRule {
             ))
             outcome.scorePenalty += 35
         } else if tempC >= effectiveWarnTemp {
+            let thresholdNote = (effectiveWarnTemp < cfg.tempWarningCelsius && tempC < cfg.tempWarningCelsius)
+                ? "hysteresis recovery threshold \(effectiveWarnTemp)°C, warning \(cfg.tempWarningCelsius)°C"
+                : ">= \(cfg.tempWarningCelsius)°C warning threshold"
             outcome.issues.append(HealthIssue(
                 code: "TEMP_WARNING",
                 severity: .warning,
                 title: "Elevated Drive Temperature",
-                detail: "Temperature is \(tempC)°C (>= \(cfg.tempWarningCelsius)°C warning threshold)."
+                detail: "Temperature is \(tempC)°C (\(thresholdNote))."
             ))
             outcome.scorePenalty += 15
         }
@@ -664,7 +630,7 @@ struct ApfsSwapPressureRule: HealthRule {
 
     func evaluate(context: HealthEvaluationContext) -> HealthRuleOutcome {
         var outcome = HealthRuleOutcome()
-        guard context.filesystem.isMounted && context.filesystem.filesystemType == "apfs" else { return outcome }
+        guard context.filesystem.isMounted && context.filesystem.filesystemType.lowercased() == "apfs" else { return outcome }
 
         if let container = context.apfsContainer {
             for vol in container.volumes {

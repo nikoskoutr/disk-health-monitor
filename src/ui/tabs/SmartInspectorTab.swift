@@ -20,27 +20,8 @@ struct SmartInspectorTab: View {
             if let snap = targetSnap {
                 VStack(alignment: .leading, spacing: 14) {
                     if let multi = multi, multi.disks.count > 1 {
-                        HStack {
-                            Text("Inspect Drive:")
-                                .font(.system(size: 11, weight: .semibold))
-                            Picker("", selection: Binding(
-                                get: {
-                                    if monitor.selectedDashboardDriveKey.isEmpty {
-                                        return multi.disks.first?.driveKey ?? ""
-                                    }
-                                    return monitor.selectedDashboardDriveKey
-                                },
-                                set: { monitor.selectDashboardDrive(key: $0) }
-                            )) {
-                                ForEach(multi.disks) { d in
-                                    Text(d.displayLabel).tag(d.driveKey)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 280)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 4)
+                        DriveSelectorPicker(label: "Inspect Drive:", disks: multi.disks, monitor: monitor)
+                            .padding(.horizontal, 4)
                     }
 
                     SettingsCard(title: "Physical Controller & Endurance Summary", icon: "cpu.fill", iconColor: .blue) {
@@ -68,9 +49,9 @@ struct SmartInspectorTab: View {
                         Divider()
 
                         HStack(spacing: 12) {
-                            inspectorStatPill(title: "ESTIMATED SSD LIFE", value: snap.estimatedRemainingLifeFormatted, color: .blue)
-                            inspectorStatPill(title: "DAILY WRITE BURN", value: snap.smartValid ? String(format: "%.2f GB/day", snap.dailyTerabytesWritten * 1000.0) : "N/A", color: .purple)
-                            inspectorStatPill(title: "HEALTH SCORE", value: "\(snap.healthScore) / 100 (\(snap.overallSeverity.rawValue))", color: snap.overallSeverity == .healthy ? .green : (snap.overallSeverity == .warning ? .orange : .red))
+                            MetricStatPill(title: "ESTIMATED SSD LIFE", value: snap.estimatedRemainingLifeFormatted, color: .blue)
+                            MetricStatPill(title: "DAILY WRITE BURN", value: snap.smartValid ? String(format: "%.2f GB/day", snap.dailyTerabytesWritten * 1000.0) : "N/A", color: .purple)
+                            MetricStatPill(title: "HEALTH SCORE", value: "\(snap.healthScore) / 100 (\(snap.overallSeverity.rawValue))", color: snap.overallSeverity.statusColor)
                         }
                     }
 
@@ -142,19 +123,5 @@ struct SmartInspectorTab: View {
                     .padding()
             }
         }
-    }
-
-    private func inspectorStatPill(title: String, value: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.system(size: 9.5, weight: .bold))
-                .foregroundColor(.secondary)
-            Text(value)
-                .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                .foregroundColor(color)
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(0.10)))
     }
 }

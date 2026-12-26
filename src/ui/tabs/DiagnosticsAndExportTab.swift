@@ -247,19 +247,27 @@ struct DiagnosticsAndExportTab: View {
                 }
 
                 SettingsCard(title: "Open File Blockers & Safe Volume Unmount (DA-01)", icon: "eject.circle.fill", iconColor: .orange) {
-                    let activeTarget = viewModel.inspectingBlockerTarget ?? monitor.publishedSnapshot?.mountPoint ?? "/"
+                    let activeTarget: String = {
+                        if let explicit = viewModel.inspectingBlockerTarget, !explicit.isEmpty { return explicit }
+                        if let mnt = monitor.publishedSnapshot?.mountPoint, !mnt.isEmpty { return mnt }
+                        return ""
+                    }()
+                    let isExternalMounted = !activeTarget.isEmpty && activeTarget != "/" && !activeTarget.hasPrefix("/System")
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .center) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Inspect Active Vnode Locks & Eject")
                                     .font(.system(size: 13, weight: .semibold))
-                                Text("Identifies processes keeping '\(activeTarget)' busy using Darwin proc_pidinfo to safely resolve unmount failures.")
+                                Text(activeTarget.isEmpty
+                                     ? "Selected drive is not currently mounted."
+                                     : "Identifies processes keeping '\(activeTarget)' busy using Darwin proc_pidinfo to safely resolve unmount failures.")
                                     .font(.system(size: 11))
                                     .foregroundColor(.secondary)
                             }
                             Spacer()
                             HStack(spacing: 8) {
                                 Button(action: {
+                                    guard !activeTarget.isEmpty else { return }
                                     viewModel.inspectOpenFileBlockers(mountPath: activeTarget)
                                 }) {
                                     HStack(spacing: 4) {
@@ -271,9 +279,9 @@ struct DiagnosticsAndExportTab: View {
                                         Text("Scan Blockers")
                                     }
                                 }
-                                .disabled(viewModel.isLoadingBlockers)
+                                .disabled(activeTarget.isEmpty || viewModel.isLoadingBlockers)
 
-                                if activeTarget != "/" {
+                                if isExternalMounted {
                                     Button(action: {
                                         viewModel.unmountVolumeAction(mountPath: activeTarget, force: false)
                                     }) {
@@ -335,11 +343,14 @@ struct DiagnosticsAndExportTab: View {
                         subtitle: "Clear recorded peak temperatures, baseline error counters, and alert cooldown timers."
                     ) {
                         Button(action: {
+                            guard !viewModel.isResettingBaselines else { return }
+                            viewModel.isResettingBaselines = true
                             viewModel.diagnosticsStatusMsg = "Resetting baselines..."
                             DispatchQueue.global(qos: .userInitiated).async {
                                 DiskHealthMonitor.shared.resetBaselines()
                                 _ = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false)
                                 DispatchQueue.main.async {
+                                    viewModel.isResettingBaselines = false
                                     viewModel.diagnosticsStatusMsg = "Baselines and persistent state reset to clean defaults."
                                 }
                             }
@@ -347,6 +358,7 @@ struct DiagnosticsAndExportTab: View {
                             Text("Reset Baselines")
                                 .frame(width: 128)
                         }
+                        .disabled(viewModel.isResettingBaselines)
                     }
 
                     if let msg = viewModel.diagnosticsStatusMsg {
@@ -368,6 +380,7 @@ struct DiagnosticsAndExportTab: View {
         .onReceive(monitor.$selectedDashboardDriveKey.dropFirst()) { _ in
             viewModel.inspectingBlockerTarget = nil
             viewModel.openFileBlockers = []
+            viewModel.unmountStatusMessage = nil
         }
     }
 

@@ -36,20 +36,29 @@ final class AlertCoordinator: @unchecked Sendable {
         _ = notificationGroup.wait(timeout: .now() + timeout)
     }
 
-    /// Evaluates alert hysteresis, dispatches multi-channel notifications, runs declarative automation rules,
-    /// and schedules the daily digest for one monitored drive under the caller's state lock.
+    func dispatchTelegramAsync(htmlText: String, disableNotification: Bool) {
+        let group = self.notificationGroup
+        group.enter()
+        TelegramNotifier.shared.sendMessageAsync(htmlText: htmlText, disableNotification: disableNotification) { _ in
+            group.leave()
+        }
+    }
+
+    /// Evaluates alert hysteresis, dispatches multi-channel notifications, plans declarative automation rules
+    /// (returned to caller for execution outside `engineLock`), and schedules the daily digest for one drive.
+    @discardableResult
     func processAlertsAndDigestLocked(
         snapshot: DiskHealthSnapshot,
         rawMetrics hw: DiskHardwareMetrics,
         driveKey: String,
         state: inout DiskPersistentState,
-        config cfg: DiskHealthConfig,
-        onActionLogUpdated: ([ActionExecutionRecord]) -> Void
-    ) {
+        config cfg: DiskHealthConfig
+    ) -> [PlannedActionExecution] {
         let nowTs = snapshot.timestamp
         let cooldown = cfg.alertCooldownSeconds
         var shouldSendAlert = false
         var deferSeverityUpdateForHysteresis = false
+        let group = self.notificationGroup
 
         if snapshot.overallSeverity != .healthy && !snapshot.issues.isEmpty {
             var currentUnhealthyPolls = 1
@@ -140,13 +149,13 @@ final class AlertCoordinator: @unchecked Sendable {
             }
 
             let htmlMsg = TelegramNotifier.shared.formatReportHTML(snapshot: snapshot, title: alertTitle)
-            notificationGroup.enter()
-            TelegramNotifier.shared.sendMessageAsync(htmlText: htmlMsg, disableNotification: false) { [weak self] _ in
-                self?.notificationGroup.leave()
+            group.enter()
+            TelegramNotifier.shared.sendMessageAsync(htmlText: htmlMsg, disableNotification: false) { _ in
+                group.leave()
             }
-            notificationGroup.enter()
-            WebhookNotifier.shared.sendWebhookAsync(snapshot: snapshot, title: alertTitle, eventType: "health_alert") { [weak self] _ in
-                self?.notificationGroup.leave()
+            group.enter()
+            WebhookNotifier.shared.sendWebhookAsync(snapshot: snapshot, title: alertTitle, eventType: "health_alert") { _ in
+                group.leave()
             }
             executeAlertScriptAsync(snapshot: snapshot, title: alertTitle, eventType: "health_alert")
         } else if snapshot.overallSeverity == .healthy {
@@ -162,7 +171,9 @@ final class AlertCoordinator: @unchecked Sendable {
                 driveState.lastRecoveryTimestamp = nowTs
 
                 let prefix = "\(driveKey):"
-                for key in Array(state.lastAlertTimestampByCode.keys) where key.hasPrefix(prefix) || !key.contains(":") {
+                let digestScopedKey = "\(driveKey):DAILY_DIGEST"
+                for key in Array(state.lastAlertTimestampByCode.keys)
+                where key != digestScopedKey && (key.hasPrefix(prefix) || !key.contains(":")) {
                     let ts = state.lastAlertTimestampByCode[key] ?? 0
                     if (nowTs - ts) > 900.0 {
                         state.lastAlertTimestampByCode.removeValue(forKey: key)
@@ -179,13 +190,13 @@ final class AlertCoordinator: @unchecked Sendable {
                 }
 
                 let msg = TelegramNotifier.shared.formatReportHTML(snapshot: snapshot, title: recoveryTitle)
-                notificationGroup.enter()
-                TelegramNotifier.shared.sendMessageAsync(htmlText: msg, disableNotification: false) { [weak self] _ in
-                    self?.notificationGroup.leave()
+                group.enter()
+                TelegramNotifier.shared.sendMessageAsync(htmlText: msg, disableNotification: false) { _ in
+                    group.leave()
                 }
-                notificationGroup.enter()
-                WebhookNotifier.shared.sendWebhookAsync(snapshot: snapshot, title: recoveryTitle, eventType: "health_recovered") { [weak self] _ in
-                    self?.notificationGroup.leave()
+                group.enter()
+                WebhookNotifier.shared.sendWebhookAsync(snapshot: snapshot, title: recoveryTitle, eventType: "health_recovered") { _ in
+                    group.leave()
                 }
                 executeAlertScriptAsync(snapshot: snapshot, title: recoveryTitle, eventType: "health_recovered")
             }
@@ -200,7 +211,7 @@ final class AlertCoordinator: @unchecked Sendable {
         }
 
         let historyRates = TelemetryHistoryStore.shared.computeRateMetrics(for: snapshot)
-        let executedRecords = ActionRuleEngine.shared.evaluateAndExecuteRules(
+        let plannedRules = ActionRuleEngine.shared.planMatchingRulesLocked(
             for: snapshot,
             previousSeverity: prevOverallSeverity,
             state: &state,
@@ -209,9 +220,6 @@ final class AlertCoordinator: @unchecked Sendable {
             nowTs: nowTs,
             forceDryRun: false
         )
-        if !executedRecords.isEmpty {
-            onActionLogUpdated(state.recentActionExecutions)
-        }
 
         if state.dailySummaryEnabled {
             let digestScopedKey = "\(driveKey):DAILY_DIGEST"
@@ -227,13 +235,15 @@ final class AlertCoordinator: @unchecked Sendable {
                     state.lastDailySummaryDate = dailyDigestDateFormatter.string(from: nowDate)
                     state.lastAlertTimestampByCode[digestScopedKey] = nowTs
                     let msg = TelegramNotifier.shared.formatReportHTML(snapshot: snapshot, title: "\(snapshot.productName) Daily Health Digest")
-                    notificationGroup.enter()
-                    TelegramNotifier.shared.sendMessageAsync(htmlText: msg, disableNotification: true) { [weak self] _ in
-                        self?.notificationGroup.leave()
+                    group.enter()
+                    TelegramNotifier.shared.sendMessageAsync(htmlText: msg, disableNotification: true) { _ in
+                        group.leave()
                     }
                 }
             }
         }
+
+        return plannedRules
     }
 
     static func makeCleanAlertScriptEnvironment(snapshot: DiskHealthSnapshot, title: String, eventType: String) -> [String: String] {
@@ -271,17 +281,31 @@ final class AlertCoordinator: @unchecked Sendable {
         return env
     }
 
-    func testAlertScriptResult(snapshot: DiskHealthSnapshot, timeoutSec: TimeInterval = 15.0) -> Result<String, DiskHealthError> {
-        let rawScriptPath = ConfigManager.shared.resolvedAlertScriptPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawScriptPath.isEmpty else {
-            return .failure(.configurationInvalid(reason: "No alert script configured. Set alertScriptPath in Settings or via ALERT_SCRIPT_PATH environment variable."))
+    /// Expands tilde and validates that a user-configured script exists, is executable, and is securely user/root-owned.
+    static func validateExecutableScript(rawPath: String, missingReason: String) -> Result<String, DiskHealthError> {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(.configurationInvalid(reason: missingReason))
         }
-        let expandedPath = (rawScriptPath as NSString).expandingTildeInPath
+        let expandedPath = (trimmed as NSString).expandingTildeInPath
         guard FileManager.default.isExecutableFile(atPath: expandedPath) else {
             return .failure(.scriptNotExecutable(path: expandedPath))
         }
         guard ConfigManager.isSecureUserOwnedFile(atPath: expandedPath) else {
-            return .failure(.configurationInvalid(reason: "Alert script '\(expandedPath)' must be owned by current user (or root) and not group/world-writable."))
+            return .failure(.configurationInvalid(reason: "Script '\(expandedPath)' must be owned by current user (or root) and not group/world-writable."))
+        }
+        return .success(expandedPath)
+    }
+
+    func testAlertScriptResult(snapshot: DiskHealthSnapshot, timeoutSec: TimeInterval = 15.0) -> Result<String, DiskHealthError> {
+        let validated = Self.validateExecutableScript(
+            rawPath: ConfigManager.shared.resolvedAlertScriptPath,
+            missingReason: "No alert script configured. Set alertScriptPath in Settings or via ALERT_SCRIPT_PATH environment variable."
+        )
+        let expandedPath: String
+        switch validated {
+        case .success(let p): expandedPath = p
+        case .failure(let err): return .failure(err)
         }
 
         let cleanEnv = Self.makeCleanAlertScriptEnvironment(snapshot: snapshot, title: "\(snapshot.productName) Alert Script Test", eventType: "test_alert")
@@ -307,19 +331,19 @@ final class AlertCoordinator: @unchecked Sendable {
     func executeAlertScriptAsync(snapshot: DiskHealthSnapshot, title: String, eventType: String) {
         let rawScriptPath = ConfigManager.shared.resolvedAlertScriptPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawScriptPath.isEmpty else { return }
-        let expandedPath = (rawScriptPath as NSString).expandingTildeInPath
-        guard FileManager.default.isExecutableFile(atPath: expandedPath) else {
-            ConfigManager.shared.log("Alert script skipped (not executable): \(expandedPath)")
-            return
-        }
-        guard ConfigManager.isSecureUserOwnedFile(atPath: expandedPath) else {
-            ConfigManager.shared.log("Alert script skipped (insecure permissions/ownership): \(expandedPath)")
+        let expandedPath: String
+        switch Self.validateExecutableScript(rawPath: rawScriptPath, missingReason: "") {
+        case .success(let p):
+            expandedPath = p
+        case .failure(let err):
+            ConfigManager.shared.log("Alert script skipped: \(err.localizedDescription)")
             return
         }
 
-        notificationGroup.enter()
+        let group = self.notificationGroup
+        group.enter()
         DispatchQueue.global(qos: .utility).async {
-            defer { self.notificationGroup.leave() }
+            defer { group.leave() }
             let cleanEnv = Self.makeCleanAlertScriptEnvironment(snapshot: snapshot, title: title, eventType: eventType)
             let runResult = SubprocessRunner.run(
                 executable: expandedPath,

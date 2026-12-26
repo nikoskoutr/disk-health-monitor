@@ -9,6 +9,74 @@
 import SwiftUI
 import AppKit
 
+// MARK: - Shared HealthSeverity Visual Helpers
+
+extension HealthSeverity {
+    var statusColor: Color {
+        switch self {
+        case .healthy: return .green
+        case .warning: return .orange
+        case .critical: return .red
+        }
+    }
+}
+
+/// Shared metric summary pill reused across SmartInspectorTab and StatisticsAndInsightsTab.
+struct MetricStatPill: View {
+    let title: String
+    let value: String
+    let color: Color
+    var compact: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: compact ? 9 : 9.5, weight: .bold))
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.system(size: compact ? 12 : 12.5, weight: .bold, design: compact ? .default : .rounded))
+                .foregroundColor(color)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, compact ? 10 : 8)
+        .padding(.vertical, compact ? 6 : 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: compact ? 6 : 8).fill(color.opacity(compact ? 0.12 : 0.10)))
+    }
+}
+
+/// Shared multi-disk selector bar reused across SmartInspectorTab and StatisticsAndInsightsTab.
+struct DriveSelectorPicker: View {
+    let label: String
+    let disks: [DiskHealthSnapshot]
+    @ObservedObject var monitor: DiskHealthMonitor
+
+    var body: some View {
+        if disks.count > 1 {
+            HStack {
+                Text(label)
+                    .font(.system(size: 11, weight: .semibold))
+                Picker("", selection: Binding(
+                    get: {
+                        if monitor.selectedDashboardDriveKey.isEmpty {
+                            return disks.first?.driveKey ?? ""
+                        }
+                        return monitor.selectedDashboardDriveKey
+                    },
+                    set: { monitor.selectDashboardDrive(key: $0) }
+                )) {
+                    ForEach(disks) { d in
+                        Text(d.displayLabel).tag(d.driveKey)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 280)
+                Spacer()
+            }
+        }
+    }
+}
+
 // MARK: - Reusable Settings UI Components
 
 /// Standardized card container grouping related preference controls.
@@ -96,6 +164,7 @@ struct SettingsSliderRow: View {
     let step: Double
     let formattedValue: String
     let badgeColor: Color
+    var onEditingChanged: ((Bool) -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
@@ -121,7 +190,10 @@ struct SettingsSliderRow: View {
                         }
                     }
                 ),
-                in: range
+                in: range,
+                onEditingChanged: { editing in
+                    onEditingChanged?(editing)
+                }
             )
             .frame(maxWidth: .infinity)
 

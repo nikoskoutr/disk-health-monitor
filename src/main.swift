@@ -62,22 +62,39 @@ func printUsage() {
     """)
 }
 
-func parseCommandLine() {
-    let args = CommandLine.arguments
-
-    // Validate known CLI options (CLI-01) while ignoring macOS LaunchServices parameters (MISSED-05)
-    let recognizedFlags: Set<String> = [
-        "--all", "--volume", "--device", "--version", "-v", "--help", "-h",
-        "--export-config", "--unmasked", "--include-secrets", "--import-config",
-        "--export-diagnostics", "--export-html", "--surface-scan",
-        "--list-rules", "--simulate-rule", "--top-io",
-        "--who-blocks", "--snapshots", "--thin-snapshots", "--metrics-server", "--metrics-port",
-        "--container-info", "--pre-sleep-shield",
-        "--test-alert-script", "--list-disks", "--json", "--cli", "--status",
-        "--check", "--watch-mounts", "--deep", "--notify", "--notify-if-unhealthy",
-        "--verify", "--verify-volume", "--verify-apfs", "--send-report", "--menubar"
+private enum CLIFlagSpec {
+    static let valueTakingFlags: Set<String> = [
+        "--volume", "--device", "--import-config", "--export-diagnostics", "--export-html",
+        "--surface-scan", "--simulate-rule", "--who-blocks", "--snapshots", "--thin-snapshots",
+        "--metrics-port", "--container-info", "--pre-sleep-shield"
     ]
 
+    static let equalsValuePrefixes: [String] = [
+        "--surface-scan=", "--simulate-rule=", "--who-blocks=", "--snapshots=",
+        "--thin-snapshots=", "--metrics-port=", "--container-info=", "--pre-sleep-shield="
+    ]
+
+    static let headlessFlags: Set<String> = [
+        "--version", "-v", "--help", "-h",
+        "--export-config", "--import-config",
+        "--export-diagnostics", "--export-html",
+        "--surface-scan", "--test-alert-script", "--list-disks", "--json",
+        "--cli", "--status", "--check", "--watch-mounts", "--deep", "--all",
+        "--send-report", "--verify", "--verify-volume", "--verify-apfs",
+        "--list-rules", "--simulate-rule", "--top-io",
+        "--who-blocks", "--snapshots", "--thin-snapshots",
+        "--metrics-server", "--metrics-port",
+        "--container-info", "--pre-sleep-shield"
+    ]
+
+    static let recognizedFlags: Set<String> = headlessFlags.union([
+        "--volume", "--device", "--unmasked", "--include-secrets",
+        "--notify", "--notify-if-unhealthy", "--menubar"
+    ])
+}
+
+/// Validates CLI flags before bundle re-exec/detachment so unknown options always fail fast with exit(64).
+func validateCommandLineFlags(args: [String]) {
     var skipNext = false
     for i in 1..<args.count {
         if skipNext {
@@ -85,25 +102,34 @@ func parseCommandLine() {
             continue
         }
         let arg = args[i]
-        if arg == "--volume" || arg == "--device" || arg == "--import-config" || arg == "--export-diagnostics" || arg == "--export-html" || arg == "--surface-scan" || arg == "--simulate-rule" || arg == "--who-blocks" || arg == "--snapshots" || arg == "--thin-snapshots" || arg == "--metrics-port" || arg == "--container-info" || arg == "--pre-sleep-shield" {
+        if CLIFlagSpec.valueTakingFlags.contains(arg) {
             if i + 1 < args.count && !args[i + 1].hasPrefix("-") {
                 skipNext = true
+                // --thin-snapshots <path> [GB] accepts a second optional positional integer
+                if arg == "--thin-snapshots" && i + 2 < args.count && !args[i + 2].hasPrefix("-") {
+                    // Handled cleanly since numeric arg does not start with '-'
+                }
             }
             continue
         }
-        if arg.hasPrefix("--surface-scan=") || arg.hasPrefix("--simulate-rule=") || arg.hasPrefix("--container-info=") || arg.hasPrefix("--pre-sleep-shield=") {
+        if CLIFlagSpec.equalsValuePrefixes.contains(where: { arg.hasPrefix($0) }) {
             continue
         }
         if arg.hasPrefix("-") {
             if arg.hasPrefix("-psn_") || arg.hasPrefix("-NS") || arg.hasPrefix("-Apple") {
                 continue
             }
-            if !recognizedFlags.contains(arg) {
+            if !CLIFlagSpec.recognizedFlags.contains(arg) {
                 fputs("Error: Unrecognized option '\(arg)'. Use --help for usage information.\n", stderr)
                 exit(64)
             }
         }
     }
+}
+
+func parseCommandLine() {
+    let args = CommandLine.arguments
+    validateCommandLineFlags(args: args)
 
     // Process override flags first (in-memory overrides for this invocation)
     if args.contains("--all") {
@@ -389,14 +415,18 @@ func parseCommandLine() {
         let arg = args[idx]
         if arg.hasPrefix("--thin-snapshots=") {
             targetMount = String(arg.dropFirst("--thin-snapshots=".count))
+            if idx + 1 < args.count, let gb = UInt64(args[idx + 1]) {
+                targetGB = gb
+            }
         } else if idx + 1 < args.count && !args[idx + 1].hasPrefix("-") {
             targetMount = args[idx + 1]
             if idx + 2 < args.count, let gb = UInt64(args[idx + 2]) {
                 targetGB = gb
             }
         }
-        print("Thinning APFS local snapshots on '\(targetMount)' for up to \(targetGB) GB...")
-        let res = ApfsSnapshotService.shared.thinSnapshots(mountPath: targetMount, targetPurgeBytes: targetGB * 1_000_000_000, urgency: 4)
+        let clampedGB = max(1, min(targetGB, 500))
+        print("Thinning APFS local snapshots on '\(targetMount)' for up to \(clampedGB) GB...")
+        let res = ApfsSnapshotService.shared.thinSnapshots(mountPath: targetMount, targetPurgeBytes: clampedGB * 1_000_000_000, urgency: 4)
         if res.isSuccess {
             print("Successfully thinned APFS local snapshots:")
             if !res.stdout.isEmpty { print(res.stdout) }
@@ -407,13 +437,36 @@ func parseCommandLine() {
         exit(res.isSuccess ? 0 : 1)
     }
 
+    let hasMetricsPortFlag = args.contains(where: { $0 == "--metrics-port" || $0.hasPrefix("--metrics-port=") })
+    if hasMetricsPortFlag && !args.contains("--metrics-server") {
+        fputs("Error: --metrics-port must be combined with --metrics-server.\n", stderr)
+        exit(1)
+    }
+
     if args.contains("--metrics-server") {
         var port = ConfigManager.shared.currentConfig.metricsServerPort
-        if let pIdx = args.firstIndex(of: "--metrics-port"), pIdx + 1 < args.count, let p = Int(args[pIdx + 1]) {
-            port = max(1024, min(p, 65535))
+        if let pIdx = args.firstIndex(where: { $0 == "--metrics-port" || $0.hasPrefix("--metrics-port=") }) {
+            let rawPort: String
+            if args[pIdx].hasPrefix("--metrics-port=") {
+                rawPort = String(args[pIdx].dropFirst("--metrics-port=".count))
+            } else if pIdx + 1 < args.count && !args[pIdx + 1].hasPrefix("-") {
+                rawPort = args[pIdx + 1]
+            } else {
+                fputs("Error: --metrics-port requires a port number between 1024 and 65535.\n", stderr)
+                exit(1)
+            }
+            guard let parsed = Int(rawPort), parsed >= 1024 && parsed <= 65535 else {
+                fputs("Error: Invalid --metrics-port '\(rawPort)'. Must be an integer between 1024 and 65535.\n", stderr)
+                exit(1)
+            }
+            port = parsed
         }
         _ = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: true, persistState: true)
         OpenMetricsServer.shared.start(port: port)
+        guard OpenMetricsServer.shared.running else {
+            fputs("Error: Failed to bind OpenMetrics HTTP exporter on 127.0.0.1:\(port).\n", stderr)
+            exit(1)
+        }
 
         let interval = max(5.0, ConfigManager.shared.currentConfig.pollIntervalSeconds)
         let pollTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
@@ -487,7 +540,6 @@ func parseCommandLine() {
         print("================================================================================")
         if action == "enable" || action == "on" || action == "true" || action == "1" {
             ConfigManager.shared.setPreSleepShield(enabled: true)
-            PowerManagementService.shared.startPreSleepShield()
             print("  Pre-Sleep External Drive Shield has been ENABLED.")
         } else if action == "disable" || action == "off" || action == "false" || action == "0" {
             ConfigManager.shared.setPreSleepShield(enabled: false)
@@ -496,7 +548,7 @@ func parseCommandLine() {
             print("  Simulating pre-sleep external volume unmount sequence...")
             let shielded = PowerManagementService.shared.shieldExternalDrivesBeforeSleep()
             print("  Shield unmount sequence completed: \(shielded) volume(s) safely unmounted.")
-        } else {
+        } else if action == "status" {
             let enabled = ConfigManager.shared.currentConfig.preSleepShieldEnabled
             print("  Shield Status: \(enabled ? "ENABLED" : "DISABLED")")
             print("  Config File  : \(ConfigManager.shared.configDir)/config.json")
@@ -517,6 +569,9 @@ func parseCommandLine() {
             if extCount == 0 {
                 print("  No external storage devices currently connected.")
             }
+        } else {
+            fputs("Error: Unknown --pre-sleep-shield action '\(action)'. Valid actions: on, off, status, trigger.\n", stderr)
+            exit(1)
         }
         print("================================================================================")
         exit(0)
@@ -578,7 +633,8 @@ func parseCommandLine() {
     let isCheckMode = args.contains("--cli") || args.contains("--status") || args.contains("--check") || args.contains("--watch-mounts") || args.contains("--deep") || args.contains("--all")
     if isCheckMode {
         let notify = args.contains("--notify") || args.contains("--notify-if-unhealthy") || args.contains("--check") || args.contains("--watch-mounts")
-        if args.contains("--deep") {
+        let ranDeepVerify = args.contains("--deep")
+        if ranDeepVerify {
             let sem = DispatchSemaphore(value: 0)
             DiskHealthMonitor.shared.runVolumeVerification(sendTelegram: notify) { _, _ in
                 sem.signal()
@@ -588,7 +644,7 @@ func parseCommandLine() {
 
         let isMulti = args.contains("--all") || ConfigManager.shared.currentConfig.monitorAllDisks || ConfigManager.shared.currentConfig.monitoredTargets.count > 1
         if isMulti {
-            let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: notify, persistState: notify)
+            let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: !ranDeepVerify, allowNotifications: notify, persistState: notify)
             print("============================================================")
             print("  \(multi.overallSeverity.emoji) FLEET DISK HEALTH MONITOR — \(multi.overallSeverity.rawValue) (Worst: \(multi.worstHealthScore)/100, Avg: \(multi.averageHealthScore)/100) [\(multi.disks.count) Disks]")
             print("============================================================")
@@ -597,6 +653,8 @@ func parseCommandLine() {
                 print("      Mount    : \(snap.isMounted ? "\(snap.mountPoint) (\(snap.filesystemType), \(snap.isReadOnly ? "RO" : "RW"))" : "UNMOUNTED")")
                 if snap.smartValid {
                     print(String(format: "      SMART    : %d°C | Wear: %d%% Left | TBW: %.2f TB | Unsafe: %llu", snap.temperatureCelsius, snap.lifeRemainingPercent, snap.totalTerabytesWritten, snap.unsafeShutdowns))
+                } else if snap.hasTemperature {
+                    print("      Thermal  : \(snap.temperatureCelsius)°C (Die Sensor)")
                 }
                 if snap.statsValid {
                     print(String(format: "      IO Stats : Read: %@, Write: %@ | Latency: %.2f ms R / %.2f ms W", formatBytes(snap.sessionBytesRead), formatBytes(snap.sessionBytesWritten), snap.avgReadLatencyMs, snap.avgWriteLatencyMs))
@@ -616,7 +674,7 @@ func parseCommandLine() {
             }
             exit(Int32(multi.overallSeverity.rank))
         } else {
-            let snap = DiskHealthMonitor.shared.evaluateHealth(forceCanary: true, allowNotifications: notify, persistState: notify)
+            let snap = DiskHealthMonitor.shared.evaluateHealth(forceCanary: !ranDeepVerify, allowNotifications: notify, persistState: notify)
 
             print("============================================================")
             print("  \(snap.overallSeverity.emoji) DISK HEALTH MONITOR — \(snap.overallSeverity.rawValue) (Score: \(snap.healthScore)/100) [\(kAppArchShort)]")
@@ -630,9 +688,12 @@ func parseCommandLine() {
                 print(String(format: "  Capacity       : %@ used / %@ free (%.1f%% of %@)%@",
                              formatBytes(snap.usedBytes), formatBytes(snap.freeBytes), snap.usedPercent, formatBytes(snap.totalBytes), purgeableSuffix))
             }
-            if snap.smartValid {
+            if snap.hasTemperature {
                 let cfg = ConfigManager.shared.currentConfig
-                print("  Temperature    : \(snap.temperatureCelsius)°C (Peak: \(snap.peakTemperatureCelsius)°C | Warn: \(cfg.tempWarningCelsius)°C | Crit: \(cfg.tempCriticalCelsius)°C)")
+                let sensorSuffix = snap.smartValid ? "Peak: \(snap.peakTemperatureCelsius)°C" : "Die Sensor"
+                print("  Temperature    : \(snap.temperatureCelsius)°C (\(sensorSuffix) | Warn: \(cfg.tempWarningCelsius)°C | Crit: \(cfg.tempCriticalCelsius)°C)")
+            }
+            if snap.smartValid {
                 print("  SSD Lifespan   : \(snap.lifeRemainingPercent)% Remaining (Percentage Used: \(snap.percentageUsed)%, Spare: \(snap.availableSpare)% / Thresh: \(snap.availableSpareThreshold)%)")
                 print(String(format: "  Lifetime I/O   : %.2f TB Written (TBW) / %.2f TB Read", snap.totalTerabytesWritten, snap.totalTerabytesRead))
                 print("  SMART Counters : Power On: \(snap.powerOnHours)h (\(snap.powerOnHours / 24)d) | Cycles: \(snap.powerCycles) | Unsafe Shutdowns: \(snap.unsafeShutdowns)")
@@ -670,14 +731,18 @@ func parseCommandLine() {
     }
 
     if args.contains("--verify") || args.contains("--verify-volume") || args.contains("--verify-apfs") {
+        let shouldNotify = args.contains("--notify")
         let sem = DispatchSemaphore(value: 0)
         var verifyOk = false
-        DiskHealthMonitor.shared.runVolumeVerification(sendTelegram: args.contains("--notify")) { ok, summary in
+        DiskHealthMonitor.shared.runVolumeVerification(sendTelegram: shouldNotify) { ok, summary in
             print("Volume Verification: \(summary)")
             verifyOk = ok
             sem.signal()
         }
         sem.wait()
+        if shouldNotify {
+            DiskHealthMonitor.shared.waitForPendingNotifications(timeout: 16.0)
+        }
         exit(verifyOk ? 0 : 1)
     }
 
@@ -702,20 +767,9 @@ func parseCommandLine() {
 }
 
 func isHeadlessCLIMode(args: [String]) -> Bool {
-    let cliFlags: Set<String> = [
-        "--version", "-v", "--help", "-h",
-        "--export-config", "--import-config",
-        "--export-diagnostics", "--export-html",
-        "--surface-scan", "--test-alert-script", "--list-disks", "--json",
-        "--cli", "--status", "--check", "--watch-mounts", "--deep", "--all",
-        "--send-report", "--verify", "--verify-volume", "--verify-apfs",
-        "--list-rules", "--simulate-rule", "--top-io",
-        "--who-blocks", "--snapshots", "--thin-snapshots",
-        "--metrics-server", "--metrics-port",
-        "--container-info", "--pre-sleep-shield"
-    ]
     for arg in args.dropFirst() {
-        if cliFlags.contains(arg) || arg.hasPrefix("--surface-scan") || arg.hasPrefix("--simulate-rule") || arg.hasPrefix("--container-info") || arg.hasPrefix("--pre-sleep-shield") {
+        if CLIFlagSpec.headlessFlags.contains(arg) ||
+           CLIFlagSpec.equalsValuePrefixes.contains(where: { arg.hasPrefix($0) }) {
             return true
         }
     }
@@ -878,7 +932,8 @@ func ensureRunningFromAppBundleIfAvailable() {
 
     // If launching GUI Menu Bar mode from a terminal or via the disk-health symlink,
     // immediately spawn a detached session process (POSIX_SPAWN_SETSID) and exit the parent.
-    if !isHeadless && (hasTTY || hasTermEnv || isInvokedViaSymlinkOrNonBundlePath) &&
+    if !isHeadless && env["DISK_HEALTH_NO_DETACH"] != "1" &&
+       (hasTTY || hasTermEnv || isInvokedViaSymlinkOrNonBundlePath) &&
        (env["DISK_HEALTH_CONFIG_DIR"] == nil || env["DISK_HEALTH_FORCE_DETACH_TEST"] == "1") {
         let childEnv = makeDetachedGuiEnvironment(from: env)
 
@@ -900,5 +955,6 @@ func ensureRunningFromAppBundleIfAvailable() {
     }
 }
 
+validateCommandLineFlags(args: CommandLine.arguments)
 ensureRunningFromAppBundleIfAvailable()
 parseCommandLine()

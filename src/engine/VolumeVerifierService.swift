@@ -2,7 +2,7 @@
 // File: VolumeVerifierService.swift
 // Module: Layer 3 (Telemetry & Domain Engine)
 // Purpose: Asynchronous filesystem verification invoking /usr/sbin/diskutil verifyVolume
-//          with grandchild process tree termination (pkill -P) and exit classification.
+//          via process-group isolated SubprocessRunner with watchdog and exit classification.
 // Concurrency: Executes on background utility dispatch queue; thread-safe.
 // ============================================================================
 
@@ -47,9 +47,15 @@ final class VolumeVerifierService: @unchecked Sendable {
     ///   - didTimeout: True if the 180s watchdog killed the process.
     ///   - timeStr: Formatted timestamp string for display.
     /// - Returns: Tuple indicating (isHealthy, isSkipped, summaryText).
-    static func classifyVolumeVerificationOutput(terminationStatus: Int32, output: String, didTimeout: Bool, timeStr: String) -> (isHealthy: Bool, isSkipped: Bool, summary: String) {
+    static func classifyVolumeVerificationOutput(
+        terminationStatus: Int32,
+        output: String,
+        didTimeout: Bool,
+        timeStr: String,
+        timeoutSec: Double = 180.0
+    ) -> (isHealthy: Bool, isSkipped: Bool, summary: String) {
         if didTimeout {
-            return (false, false, "Failed (\(timeStr)): Verification timed out after 180s")
+            return (false, false, "Failed (\(timeStr)): Verification timed out after \(Int(timeoutSec))s")
         }
         let passed = (terminationStatus == 0) &&
             (output.contains("appears to be OK") ||
@@ -70,9 +76,7 @@ final class VolumeVerifierService: @unchecked Sendable {
         return (false, false, "Failed (\(timeStr)): \(detail)")
     }
 
-    /// Terminates a parent process and all child processes spawned by it (e.g. diskutil -> fsck_apfs).
-    ///
-    /// Runs filesystem verification asynchronously on a background queue.
+    /// Runs filesystem verification asynchronously via SubprocessRunner (POSIX_SPAWN_SETPGROUP).
     ///
     /// - Parameters:
     ///   - target: Volume mount path or device BSD name (e.g. "/" or "disk0s2").
@@ -97,7 +101,8 @@ final class VolumeVerifierService: @unchecked Sendable {
                     terminationStatus: result.exitCode,
                     output: combinedOutput,
                     didTimeout: result.timedOut,
-                    timeStr: timeStr
+                    timeStr: timeStr,
+                    timeoutSec: timeoutSec
                 )
                 completion(classified.isHealthy, classified.summary)
             }

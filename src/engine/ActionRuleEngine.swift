@@ -11,6 +11,15 @@
 import Foundation
 import Darwin
 
+/// Deferred rule execution descriptor planned under `engineLock` and executed outside locks.
+struct PlannedActionExecution: Sendable {
+    let rule: ActionRule
+    let snapshot: DiskHealthSnapshot
+    let triggerReason: String
+    let nowTs: TimeInterval
+    let dryRun: Bool
+}
+
 /// Evaluates and executes user-configured `ActionRule` policies against live or simulated telemetry.
 final class ActionRuleEngine: @unchecked Sendable {
     static let shared = ActionRuleEngine()
@@ -142,8 +151,8 @@ final class ActionRuleEngine: @unchecked Sendable {
             return (false, "Severity did not transition to \(targetSeverity.rawValue)")
 
         case .temperatureCelsius:
-            guard snapshot.smartValid else {
-                return (false, "SMART temperature unavailable")
+            guard snapshot.hasTemperature else {
+                return (false, "Drive temperature unavailable")
             }
             let actual = Double(snapshot.temperatureCelsius)
             let ok = op.evaluate(actual, targetVal)
@@ -228,19 +237,30 @@ final class ActionRuleEngine: @unchecked Sendable {
         }
     }
 
-    /// Evaluates and executes rules specifically triggered by macOS kernel system sleep notifications.
-    func triggerSystemWillSleepRules(for snapshot: DiskHealthSnapshot, nowTs: TimeInterval = Date().timeIntervalSince1970) -> [ActionExecutionRecord] {
+    /// Evaluates and executes rules specifically triggered by macOS kernel system sleep notifications,
+    /// bounded by a monotonic deadline so macOS's 30s `IOAllowPowerChange` sleep budget is never exceeded.
+    func triggerSystemWillSleepRules(
+        for snapshot: DiskHealthSnapshot,
+        nowTs: TimeInterval = Date().timeIntervalSince1970,
+        deadlineUptime: TimeInterval? = nil
+    ) -> [ActionExecutionRecord] {
         let cfg = ConfigManager.shared.currentConfig
         guard cfg.enableActionRulesEngine else { return [] }
+        let effectiveDeadline = deadlineUptime ?? (ProcessInfo.processInfo.systemUptime + 8.0)
         var executed: [ActionExecutionRecord] = []
 
         let sleepRules = cfg.actionRules.filter { $0.isEnabled && $0.triggerMetric == .systemWillSleep }
         for rule in sleepRules {
+            let remaining = effectiveDeadline - ProcessInfo.processInfo.systemUptime
+            if remaining < 1.0 {
+                ConfigManager.shared.log("[AutomationRule] Skipping pre-sleep rule '\(rule.name)': sleep deadline budget exhausted.")
+                break
+            }
             let (matched, reason) = Self.evaluateRuleCondition(
                 rule: rule,
                 snapshot: snapshot,
                 previousSeverity: nil,
-                historyRates: HistoryRateMetrics(freeSpaceDropGBPerHour: 0, terabytesWrittenLast24h: 0),
+                historyRates: .zero,
                 isSleepNotificationEvent: true
             )
             guard matched else { continue }
@@ -249,7 +269,8 @@ final class ActionRuleEngine: @unchecked Sendable {
                 snapshot: snapshot,
                 triggerReason: reason,
                 nowTs: nowTs,
-                dryRun: rule.dryRunOnly
+                dryRun: rule.dryRunOnly,
+                maxActionTimeoutSec: max(1.0, remaining)
             )
             executed.append(record)
         }
@@ -262,9 +283,9 @@ final class ActionRuleEngine: @unchecked Sendable {
 
     // MARK: - 3. Stateful Hysteresis, Cooldown & Execution Pipeline
 
-    /// Evaluates all enabled rules in `config.actionRules` for `snapshot`, updating poll counters,
-    /// cooldown timestamps, and `recentActionExecutions` in `state`.
-    func evaluateAndExecuteRules(
+    /// Evaluates enabled rules under caller's state lock, updating hysteresis and cooldown state,
+    /// and returns matched actions to execute OUTSIDE `engineLock` (preventing subprocess lock stalls).
+    func planMatchingRulesLocked(
         for snapshot: DiskHealthSnapshot,
         previousSeverity: HealthSeverity?,
         state: inout DiskPersistentState,
@@ -272,10 +293,10 @@ final class ActionRuleEngine: @unchecked Sendable {
         historyRates: HistoryRateMetrics,
         nowTs: TimeInterval,
         forceDryRun: Bool = false
-    ) -> [ActionExecutionRecord] {
+    ) -> [PlannedActionExecution] {
         guard config.enableActionRulesEngine else { return [] }
 
-        var records: [ActionExecutionRecord] = []
+        var planned: [PlannedActionExecution] = []
 
         for rule in config.actionRules where rule.isEnabled {
             let scopedRuleKey = "\(rule.id):\(snapshot.driveKey)"
@@ -312,18 +333,55 @@ final class ActionRuleEngine: @unchecked Sendable {
             // Mark cooldown timestamp before executing action to prevent re-entrancy storms
             state.lastRuleFiredTimestampById[scopedRuleKey] = nowTs
 
-            let isDryRun = forceDryRun || rule.dryRunOnly
-            let record = executeRuleAction(
+            planned.append(PlannedActionExecution(
                 rule: rule,
                 snapshot: snapshot,
                 triggerReason: reason,
                 nowTs: nowTs,
-                dryRun: isDryRun
-            )
-            records.append(record)
-            appendAuditRecord(record, to: &state)
+                dryRun: forceDryRun || rule.dryRunOnly
+            ))
         }
 
+        return planned
+    }
+
+    /// Executes previously planned actions outside any engine lock.
+    func executePlannedActions(_ planned: [PlannedActionExecution]) -> [ActionExecutionRecord] {
+        planned.map { item in
+            executeRuleAction(
+                rule: item.rule,
+                snapshot: item.snapshot,
+                triggerReason: item.triggerReason,
+                nowTs: item.nowTs,
+                dryRun: item.dryRun
+            )
+        }
+    }
+
+    /// Evaluates all enabled rules in `config.actionRules` for `snapshot`, updating poll counters,
+    /// cooldown timestamps, and `recentActionExecutions` in `state`.
+    func evaluateAndExecuteRules(
+        for snapshot: DiskHealthSnapshot,
+        previousSeverity: HealthSeverity?,
+        state: inout DiskPersistentState,
+        config: DiskHealthConfig,
+        historyRates: HistoryRateMetrics,
+        nowTs: TimeInterval,
+        forceDryRun: Bool = false
+    ) -> [ActionExecutionRecord] {
+        let planned = planMatchingRulesLocked(
+            for: snapshot,
+            previousSeverity: previousSeverity,
+            state: &state,
+            config: config,
+            historyRates: historyRates,
+            nowTs: nowTs,
+            forceDryRun: forceDryRun
+        )
+        let records = executePlannedActions(planned)
+        for rec in records {
+            appendAuditRecord(rec, to: &state)
+        }
         return records
     }
 
@@ -343,7 +401,8 @@ final class ActionRuleEngine: @unchecked Sendable {
         snapshot: DiskHealthSnapshot,
         triggerReason: String,
         nowTs: TimeInterval = Date().timeIntervalSince1970,
-        dryRun: Bool = false
+        dryRun: Bool = false,
+        maxActionTimeoutSec: TimeInterval? = nil
     ) -> ActionExecutionRecord {
         let formattedTime = isoTimestampFormatter.string(from: Date(timeIntervalSince1970: nowTs))
 
@@ -390,7 +449,12 @@ final class ActionRuleEngine: @unchecked Sendable {
             )
         }
 
-        let (status, detail) = performLiveAction(rule: rule, snapshot: snapshot, triggerReason: triggerReason)
+        let (status, detail) = performLiveAction(
+            rule: rule,
+            snapshot: snapshot,
+            triggerReason: triggerReason,
+            maxActionTimeoutSec: maxActionTimeoutSec
+        )
         ConfigManager.shared.log("[AutomationRule] Rule '\(rule.name)' [\(status.rawValue)] on \(snapshot.displayLabel): \(detail)")
 
         return ActionExecutionRecord(
@@ -408,11 +472,21 @@ final class ActionRuleEngine: @unchecked Sendable {
         )
     }
 
+    private static func normalizedDevPath(for bsdName: String) -> String {
+        let clean = bsdName.hasPrefix("/dev/") ? String(bsdName.dropFirst(5)) : bsdName
+        return clean.isEmpty ? "" : "/dev/\(clean)"
+    }
+
     private func performLiveAction(
         rule: ActionRule,
         snapshot: DiskHealthSnapshot,
-        triggerReason: String
+        triggerReason: String,
+        maxActionTimeoutSec: TimeInterval? = nil
     ) -> (ActionExecutionStatus, String) {
+        let clampTimeout: (TimeInterval) -> TimeInterval = { base in
+            guard let cap = maxActionTimeoutSec else { return base }
+            return max(1.0, min(base, cap))
+        }
         switch rule.actionType {
         case .sendNotification:
             let title = "⚡ Rule Triggered: \(rule.name)"
@@ -432,30 +506,31 @@ final class ActionRuleEngine: @unchecked Sendable {
 
         case .safeUnmountDrive:
             if !snapshot.mountPoint.isEmpty {
-                let res = OpenFileBlockerInspector.shared.unmountVolume(mountPath: snapshot.mountPoint, force: false, timeoutSeconds: 20.0)
-                let out = (res.stdout + " " + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+                let res = OpenFileBlockerInspector.shared.unmountVolume(mountPath: snapshot.mountPoint, force: false, timeoutSeconds: clampTimeout(20.0))
+                let out = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
                 return res.exitCode == 0 ? (.succeeded, "Unmounted '\(snapshot.mountPoint)': \(out)") : (.failed, "diskutil unmount failed: \(out)")
             }
-            guard !snapshot.bsdName.isEmpty else {
+            let devTarget = Self.normalizedDevPath(for: snapshot.bsdName)
+            guard !devTarget.isEmpty else {
                 return (.failed, "Cannot unmount: no mount point or BSD name on snapshot.")
             }
-            let devTarget = "/dev/\(snapshot.bsdName)"
             let res = Self.runSandboxedCommand(
                 executablePath: "/usr/sbin/diskutil",
                 arguments: ["unmount", devTarget],
-                timeoutSec: 20.0
+                timeoutSec: clampTimeout(20.0)
             )
             return res.ok ? (.succeeded, "Unmounted '\(devTarget)': \(res.output)") : (.failed, "diskutil unmount failed: \(res.output)")
 
         case .safeEjectDrive:
-            let target = !snapshot.bsdName.isEmpty ? "/dev/\(snapshot.bsdName)" : snapshot.mountPoint
+            let devPath = Self.normalizedDevPath(for: snapshot.bsdName)
+            let target = !devPath.isEmpty ? devPath : snapshot.mountPoint
             guard !target.isEmpty else {
                 return (.failed, "Cannot eject: no BSD device name or mount point available.")
             }
             let res = Self.runSandboxedCommand(
                 executablePath: "/usr/sbin/diskutil",
                 arguments: ["eject", target],
-                timeoutSec: 25.0
+                timeoutSec: clampTimeout(25.0)
             )
             return res.ok ? (.succeeded, "Ejected '\(target)': \(res.output)") : (.failed, "diskutil eject failed: \(res.output)")
 
@@ -466,7 +541,7 @@ final class ActionRuleEngine: @unchecked Sendable {
             let res = Self.runSandboxedCommand(
                 executablePath: "/sbin/mount",
                 arguments: ["-u", "-r", snapshot.mountPoint],
-                timeoutSec: 15.0
+                timeoutSec: clampTimeout(15.0)
             )
             return res.ok
                 ? (.succeeded, "Volume '\(snapshot.mountPoint)' locked to Read-Only mode.")
@@ -476,7 +551,7 @@ final class ActionRuleEngine: @unchecked Sendable {
             let res = Self.runSandboxedCommand(
                 executablePath: "/usr/bin/tmutil",
                 arguments: ["startbackup", "--auto"],
-                timeoutSec: 15.0
+                timeoutSec: clampTimeout(15.0)
             )
             return res.ok
                 ? (.succeeded, "Triggered background Time Machine auto-backup (tmutil startbackup --auto).")
@@ -487,15 +562,17 @@ final class ActionRuleEngine: @unchecked Sendable {
             let res = ApfsSnapshotService.shared.thinSnapshots(
                 mountPath: mountTarget,
                 targetPurgeBytes: 10_737_418_240,
-                urgency: 4
+                urgency: 4,
+                timeoutSeconds: clampTimeout(45.0)
             )
-            let out = (res.stdout + " " + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+            let out = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
             return res.exitCode == 0
                 ? (.succeeded, "Thinned APFS local snapshots on '\(mountTarget)': \(out.isEmpty ? "Completed" : out)")
                 : (.failed, "tmutil thinlocalsnapshots failed: \(out)")
 
         case .runVolumeVerification:
-            let mountTarget = !snapshot.mountPoint.isEmpty ? snapshot.mountPoint : (!snapshot.bsdName.isEmpty ? "/dev/\(snapshot.bsdName)" : "/")
+            let devPath = Self.normalizedDevPath(for: snapshot.bsdName)
+            let mountTarget = !snapshot.mountPoint.isEmpty ? snapshot.mountPoint : (!devPath.isEmpty ? devPath : "/")
             DispatchQueue.global(qos: .utility).async {
                 DiskHealthMonitor.shared.runVolumeVerification(
                     targetMountOverride: mountTarget,
@@ -535,20 +612,26 @@ final class ActionRuleEngine: @unchecked Sendable {
             if snapshot.isInternal || snapshot.mountPoint == "/" {
                 return (.failed, "Pre-sleep shield skipped: '\(snapshot.displayLabel)' is an internal system volume.")
             }
-            let res = OpenFileBlockerInspector.shared.unmountVolume(mountPath: snapshot.mountPoint, force: false)
+            guard !snapshot.mountPoint.isEmpty else {
+                return (.failed, "Pre-sleep shield skipped: '\(snapshot.displayLabel)' has no mounted volume.")
+            }
+            let res = OpenFileBlockerInspector.shared.unmountVolume(mountPath: snapshot.mountPoint, force: false, timeoutSeconds: clampTimeout(6.0))
             return res.exitCode == 0
                 ? (.succeeded, "Pre-sleep shield safely unmounted external volume '\(snapshot.mountPoint)'.")
-                : (.failed, "Pre-sleep shield unmount failed for '\(snapshot.mountPoint)': \(res.stderr)")
+                : (.failed, "Pre-sleep shield unmount failed for '\(snapshot.mountPoint)': \(res.combinedOutput)")
 
         case .runMacShortcut:
             let shortcutName = rule.actionParameter.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !shortcutName.isEmpty else {
                 return (.failed, "No macOS Shortcut name specified in rule parameter.")
             }
+            guard !shortcutName.hasPrefix("-") else {
+                return (.failed, "Invalid macOS Shortcut name '\(shortcutName)': names cannot start with '-'.")
+            }
             let res = Self.runSandboxedCommand(
                 executablePath: "/usr/bin/shortcuts",
                 arguments: ["run", shortcutName],
-                timeoutSec: 20.0
+                timeoutSec: clampTimeout(20.0)
             )
             return res.ok
                 ? (.succeeded, "Executed macOS Shortcut '\(shortcutName)'.")
@@ -558,28 +641,24 @@ final class ActionRuleEngine: @unchecked Sendable {
             let rawPath = rule.actionParameter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? ConfigManager.shared.resolvedAlertScriptPath.trimmingCharacters(in: .whitespacesAndNewlines)
                 : rule.actionParameter.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rawPath.isEmpty else {
-                return (.failed, "No script path configured for rule '\(rule.name)'.")
-            }
-            let expandedPath = (rawPath as NSString).expandingTildeInPath
-            guard FileManager.default.isExecutableFile(atPath: expandedPath) else {
-                return (.failed, "Script '\(expandedPath)' does not exist or is not executable (chmod +x).")
-            }
-            guard ConfigManager.isSecureUserOwnedFile(atPath: expandedPath) else {
-                return (.failed, "Security check failed: Script '\(expandedPath)' must be owned by current user/root and not group/world-writable.")
+            let expandedPath: String
+            switch AlertCoordinator.validateExecutableScript(rawPath: rawPath, missingReason: "No script path configured for rule '\(rule.name)'.") {
+            case .success(let p):
+                expandedPath = p
+            case .failure(let err):
+                return (.failed, err.localizedDescription)
             }
 
-            var env = DiskHealthMonitor.makeRuleScriptEnvironment(
+            let env = AlertCoordinator.makeRuleScriptEnvironment(
                 snapshot: snapshot,
                 rule: rule,
                 triggerReason: triggerReason
             )
-            env["DISK_HEALTH_EVENT"] = "automation_rule"
             let res = Self.runSandboxedCommand(
                 executablePath: expandedPath,
                 arguments: [],
                 environment: env,
-                timeoutSec: 15.0
+                timeoutSec: clampTimeout(15.0)
             )
             return res.ok
                 ? (.succeeded, "Script '\((expandedPath as NSString).lastPathComponent)' exited 0: \(res.output.isEmpty ? "(no output)" : res.output)")
@@ -617,7 +696,7 @@ final class ActionRuleEngine: @unchecked Sendable {
             }
         }()
 
-        let bsdName = (!rule.specificTargetFilter.isEmpty && rule.specificTargetFilter.hasPrefix("disk"))
+        let bsdName = (rule.scope == .specificTarget && !rule.specificTargetFilter.isEmpty && rule.specificTargetFilter.hasPrefix("disk"))
             ? rule.specificTargetFilter
             : (isInternal ? "disk0" : "disk6")
         let mountPoint = isInternal ? "/" : "/Volumes/SimulatedExternalSSD"
@@ -676,8 +755,8 @@ final class ActionRuleEngine: @unchecked Sendable {
         case .temperatureCelsius:
             tempC = max(1, Int(targetVal.rounded()))
         case .freeSpaceGB:
-            freeBytes = UInt64(max(0.1, targetVal) * 1_000_000_000.0)
-            usedPct = min(99.9, max(1.0, (1.0 - (Double(freeBytes) / Double(totalBytes))) * 100.0))
+            freeBytes = min(totalBytes, UInt64(max(0.1, targetVal) * 1_000_000_000.0))
+            usedPct = min(99.9, max(0.0, (1.0 - (Double(freeBytes) / Double(totalBytes))) * 100.0))
         case .usedPercent:
             usedPct = min(99.9, max(0.0, targetVal))
             freeBytes = UInt64(Double(totalBytes) * (1.0 - usedPct / 100.0))

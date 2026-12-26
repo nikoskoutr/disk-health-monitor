@@ -18,11 +18,38 @@ enum PersistentStateStore {
         return encoder
     }()
 
-    /// Loads `state.json` and runs idempotent migrations for stale verification/alert flags.
+    private static func withStateFileLock<T>(_ body: () -> T) -> T {
+        let lockPath = "\(ConfigManager.shared.stateDir)/state.lock"
+        let lockFd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        if lockFd >= 0 {
+            _ = flock(lockFd, LOCK_EX)
+        }
+        defer {
+            if lockFd >= 0 {
+                _ = flock(lockFd, LOCK_UN)
+                close(lockFd)
+            }
+        }
+        return body()
+    }
+
+    /// Loads `state.json` under `state.lock` flock and runs idempotent migrations for stale verification/alert flags.
     static func loadState() -> DiskPersistentState {
         let path = ConfigManager.shared.stateFilePath
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-           var decoded = try? JSONDecoder().decode(DiskPersistentState.self, from: data) {
+        return withStateFileLock {
+            guard FileManager.default.fileExists(atPath: path) else {
+                return DiskPersistentState()
+            }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+                ConfigManager.shared.log("Warning: Unable to read state.json at \(path); starting with fresh state.")
+                return DiskPersistentState()
+            }
+            guard var decoded = try? JSONDecoder().decode(DiskPersistentState.self, from: data) else {
+                let backupPath = "\(path).corrupt.\(Int(Date().timeIntervalSince1970))"
+                _ = AtomicFileWriter.writeRestricted(data: data, toPath: backupPath, permissions: 0o600)
+                ConfigManager.shared.log("Warning: Failed to decode state.json; preserved backup at \(backupPath).")
+                return DiskPersistentState()
+            }
             var migrated = false
             for (k, var d) in decoded.drives {
                 if !d.lastVerifyOk && VolumeVerifierService.isNonCorruptionVerifyFailure(d.lastVerifyResult) {
@@ -60,34 +87,23 @@ enum PersistentStateStore {
             }
             return decoded
         }
-        return DiskPersistentState()
     }
 
-    /// Saves `state` to `state.json` under `flock` on `state.lock`, skipping disk I/O if clean.
+    /// Saves `state` to `state.json` under `flock` on `state.lock`, skipping lock & disk I/O when unchanged.
     static func saveState(
         _ state: DiskPersistentState,
         lastSavedState: inout DiskPersistentState?,
         force: Bool = false
     ) {
         let path = ConfigManager.shared.stateFilePath
-        let lockPath = "\(ConfigManager.shared.stateDir)/state.lock"
-        let lockFd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        if lockFd >= 0 {
-            _ = flock(lockFd, LOCK_EX)
-        }
-        defer {
-            if lockFd >= 0 {
-                _ = flock(lockFd, LOCK_UN)
-                close(lockFd)
-            }
-        }
-
         if !force, let last = lastSavedState, last == state, FileManager.default.fileExists(atPath: path) {
             return
         }
-        if let data = try? prettyJSONEncoder.encode(state),
-           AtomicFileWriter.writeRestricted(data: data, toPath: path, permissions: 0o600) {
-            lastSavedState = state
+        withStateFileLock {
+            if let data = try? prettyJSONEncoder.encode(state),
+               AtomicFileWriter.writeRestricted(data: data, toPath: path, permissions: 0o600) {
+                lastSavedState = state
+            }
         }
     }
 
@@ -119,6 +135,9 @@ enum PersistentStateStore {
             if driveState.baselineMediaErrors == nil { driveState.baselineMediaErrors = 0 }
             if driveState.baselineErrorLogEntries == nil { driveState.baselineErrorLogEntries = hw.errorInfoLogEntries }
 
+            if let prevUnsafe = driveState.baselineUnsafeShutdowns, hw.unsafeShutdowns < prevUnsafe {
+                driveState.baselineUnsafeShutdowns = hw.unsafeShutdowns
+            }
             if let prevMedia = driveState.baselineMediaErrors, hw.mediaErrors < prevMedia {
                 driveState.baselineMediaErrors = hw.mediaErrors
             }
@@ -146,15 +165,17 @@ enum PersistentStateStore {
             }
         }
 
-        if driveState.baselineBusErrors == nil {
-            driveState.baselineBusErrors = hw.busErrorCount
-        } else if let prevBusErr = driveState.baselineBusErrors, hw.busErrorCount < prevBusErr {
-            driveState.baselineBusErrors = hw.busErrorCount
-        }
-        if driveState.baselineBusResets == nil {
-            driveState.baselineBusResets = hw.busResetCount
-        } else if let prevBusRst = driveState.baselineBusResets, hw.busResetCount < prevBusRst {
-            driveState.baselineBusResets = hw.busResetCount
+        if hw.found {
+            if driveState.baselineBusErrors == nil {
+                driveState.baselineBusErrors = hw.busErrorCount
+            } else if let prevBusErr = driveState.baselineBusErrors, hw.busErrorCount < prevBusErr {
+                driveState.baselineBusErrors = hw.busErrorCount
+            }
+            if driveState.baselineBusResets == nil {
+                driveState.baselineBusResets = hw.busResetCount
+            } else if let prevBusRst = driveState.baselineBusResets, hw.busResetCount < prevBusRst {
+                driveState.baselineBusResets = hw.busResetCount
+            }
         }
 
         if fsMetrics.isMounted && !fsMetrics.isReadOnly {
@@ -164,8 +185,6 @@ enum PersistentStateStore {
 
     /// Resets per-drive error baselines, cooldowns, and alert severity counters across the active fleet.
     static func resetBaselines(in state: inout DiskPersistentState, activeSnapshots: [DiskHealthSnapshot]) {
-        let oldTarget = state.monitoredTarget
-        let oldDaily = state.dailySummaryEnabled
         if !activeSnapshots.isEmpty {
             for snap in activeSnapshots {
                 state.updateDriveState(key: snap.driveKey) { d in
@@ -183,22 +202,6 @@ enum PersistentStateStore {
                     d.baselineBusResets = snap.busResetCount
                 }
             }
-        } else {
-            for k in Array(state.drives.keys) {
-                state.updateDriveState(key: k) { d in
-                    d.baselineUnsafeShutdowns = d.baselineUnsafeShutdowns ?? 0
-                    d.baselineMediaErrors = d.baselineMediaErrors ?? 0
-                    d.baselineErrorLogEntries = d.baselineErrorLogEntries ?? 0
-                    d.baselineIoReadErrors = d.baselineIoReadErrors ?? 0
-                    d.baselineIoWriteErrors = d.baselineIoWriteErrors ?? 0
-                    d.baselineIoReadRetries = d.baselineIoReadRetries ?? 0
-                    d.baselineIoWriteRetries = d.baselineIoWriteRetries ?? 0
-                    d.baselineBusErrors = d.baselineBusErrors ?? 0
-                    d.baselineBusResets = d.baselineBusResets ?? 0
-                }
-            }
-            state.monitoredTarget = oldTarget
-            state.dailySummaryEnabled = oldDaily
         }
         for k in Array(state.drives.keys) {
             state.updateDriveState(key: k) {

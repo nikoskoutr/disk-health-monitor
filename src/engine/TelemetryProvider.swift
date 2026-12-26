@@ -106,7 +106,7 @@ struct IOKitTelemetryProvider: DiskTelemetryProvider {
         guard numMounts > 0 else { return mounts }
         let allocCount = Int(numMounts) + 4
         var fsList = Array<Darwin.statfs>(repeating: Darwin.statfs(), count: allocCount)
-        let mCount = getfsstat(&fsList, Int32(MemoryLayout<Darwin.statfs>.size * allocCount), MNT_NOWAIT)
+        let mCount = getfsstat(&fsList, Int32(MemoryLayout<Darwin.statfs>.stride * allocCount), MNT_NOWAIT)
         guard mCount > 0 else { return mounts }
         for i in 0..<min(Int(mCount), allocCount) {
             let volPath = cStringToSwift(fsList[i].f_mntonname)
@@ -149,8 +149,8 @@ struct IOKitTelemetryProvider: DiskTelemetryProvider {
             isValidMatch = (resolvedMountPoint == resolvedInspect) ||
                            (resolvedMountPoint.hasPrefix("/Volumes/") && resolvedInspect.hasPrefix(resolvedMountPoint + "/"))
         } else {
-            isValidMatch = (resolvedMountPoint == resolvedInspect) ||
-                           (resolvedMountPoint == "/" || resolvedMountPoint == "/System/Volumes/Data") ||
+            isValidMatch = (resolvedMountPoint == "/" || resolvedMountPoint == "/System/Volumes/Data") ||
+                           (resolvedMountPoint == resolvedInspect) ||
                            resolvedInspect.hasPrefix(resolvedMountPoint + "/")
         }
 
@@ -187,6 +187,12 @@ struct IOKitTelemetryProvider: DiskTelemetryProvider {
 
     func checkSubpaths(mountPoint: String, isMounted: Bool, requiredSubpaths: [String]) -> [String: Bool] {
         var subpathsStatus: [String: Bool] = [:]
+        guard !requiredSubpaths.isEmpty else { return subpathsStatus }
+        if !isMounted || mountPoint.isEmpty {
+            for subpath in requiredSubpaths { subpathsStatus[subpath] = false }
+            return subpathsStatus
+        }
+        let resolvedRoot = URL(fileURLWithPath: mountPoint).resolvingSymlinksInPath().path
         for subpath in requiredSubpaths {
             let cleanSub = subpath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
             guard !cleanSub.isEmpty, !cleanSub.components(separatedBy: "/").contains("..") else {
@@ -194,9 +200,16 @@ struct IOKitTelemetryProvider: DiskTelemetryProvider {
                 continue
             }
             let fullSubpath = (mountPoint as NSString).appendingPathComponent(cleanSub)
-            var isDir: ObjCBool = false
-            let exists = isMounted && FileManager.default.fileExists(atPath: fullSubpath, isDirectory: &isDir)
-            subpathsStatus[subpath] = exists
+            guard FileManager.default.fileExists(atPath: fullSubpath) else {
+                subpathsStatus[subpath] = false
+                continue
+            }
+            // Reject symlinks escaping outside the mounted volume root
+            let resolvedFull = URL(fileURLWithPath: fullSubpath).resolvingSymlinksInPath().path
+            let staysWithinRoot = (resolvedRoot == "/") ||
+                                  (resolvedFull == resolvedRoot) ||
+                                  resolvedFull.hasPrefix(resolvedRoot + "/")
+            subpathsStatus[subpath] = staysWithinRoot
         }
         return subpathsStatus
     }
@@ -216,10 +229,11 @@ struct IOKitTelemetryProvider: DiskTelemetryProvider {
         let vCount = mountPath.withCString { cMount in
             DiskListApfsContainerVolumes(cMount, &cMetrics, &vMetrics, 32)
         }
-        guard vCount > 0 else { return nil }
+        let safeCount = min(Int(vCount), vMetrics.count)
+        guard safeCount > 0 else { return nil }
         var vols: [ApfsVolumeRoleMetrics] = []
-        vols.reserveCapacity(Int(vCount))
-        for i in 0..<Int(vCount) {
+        vols.reserveCapacity(safeCount)
+        for i in 0..<safeCount {
             let item = vMetrics[i]
             vols.append(ApfsVolumeRoleMetrics(
                 bsdName: cStringToSwift(item.bsdName),

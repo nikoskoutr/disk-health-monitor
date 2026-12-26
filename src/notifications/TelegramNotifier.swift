@@ -31,74 +31,50 @@ final class TelegramNotifier {
         return result
     }
 
-    func sendMessageAsync(htmlText: String, disableNotification: Bool = false, completion: ((Bool) -> Void)? = nil) {
-        let token = ConfigManager.shared.resolvedTelegramBotToken
-        let chatId = ConfigManager.shared.resolvedTelegramChatId
-        guard !token.isEmpty, !chatId.isEmpty,
-              let url = URL(string: "https://api.telegram.org/bot\(token)/sendMessage") else {
-            completion?(false)
-            return
+    /// Truncates Telegram HTML safely on line boundaries so open `<b>`/`<code>` tags are never split mid-tag.
+    private static func truncateTelegramHTML(_ html: String, maxLength: Int = 3980) -> String {
+        guard html.count > maxLength else { return html }
+        var kept: [String] = []
+        var total = 0
+        for line in html.components(separatedBy: "\n") {
+            let addition = line.count + (kept.isEmpty ? 0 : 1)
+            if total + addition > maxLength { break }
+            kept.append(line)
+            total += addition
         }
-
-        var safeText = htmlText
-        if safeText.count > 4000 {
-            safeText = String(safeText.prefix(3990)) + "\n... [truncated]"
+        if kept.isEmpty {
+            return boundedEscapedPlainSnippet(html, maxLength: maxLength) + "\n... [truncated]"
         }
-
-        let payload: [String: Any] = [
-            "chat_id": chatId,
-            "text": safeText,
-            "parse_mode": "HTML",
-            "disable_notification": disableNotification
-        ]
-
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
-            completion?(false)
-            return
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = body
-
-        let task = session.dataTask(with: request) { data, response, error in
-            if let error = error {
-                let safeErr = TelegramNotifier.redactToken(error.localizedDescription, token: token)
-                ConfigManager.shared.log("Telegram send error: \(safeErr)")
-                completion?(false)
-                return
-            }
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if statusCode == 200,
-               let data = data,
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let ok = json["ok"] as? Bool, ok {
-                ConfigManager.shared.log("Telegram notification sent successfully.")
-                completion?(true)
-            } else {
-                let rawResp = data.flatMap { String(data: $0, encoding: .utf8) } ?? "HTTP \(statusCode)"
-                let safeResp = TelegramNotifier.redactToken(rawResp, token: token)
-                ConfigManager.shared.log("Telegram API error (HTTP \(statusCode)): \(safeResp)")
-                completion?(false)
-            }
-        }
-        task.resume()
+        return kept.joined(separator: "\n") + "\n... [truncated]"
     }
 
-    @discardableResult
-    func sendMessage(htmlText: String, disableNotification: Bool = false) -> Bool {
-        let semaphore = DispatchSemaphore(value: 0)
-        var success = false
-        sendMessageAsync(htmlText: htmlText, disableNotification: disableNotification) { ok in
-            success = ok
-            semaphore.signal()
+    /// Escapes `&`, `<`, `>` first and slices without splitting an HTML entity or exceeding `maxLength`.
+    private static func boundedEscapedPlainSnippet(_ raw: String, maxLength: Int) -> String {
+        var result = ""
+        result.reserveCapacity(min(raw.count, maxLength))
+        var count = 0
+        for ch in raw {
+            let piece: String
+            switch ch {
+            case "&": piece = "&amp;"
+            case "<": piece = "&lt;"
+            case ">": piece = "&gt;"
+            default: piece = String(ch)
+            }
+            if count + piece.count > maxLength { break }
+            result.append(piece)
+            count += piece.count
         }
-        _ = semaphore.wait(timeout: .now() + 15.0)
-        return success
+        return result
     }
 
-    func sendTestMessage(token: String, chatId: String, completion: @escaping (Bool, String) -> Void) {
+    private func postTelegramPayload(
+        token: String,
+        chatId: String,
+        htmlText: String,
+        disableNotification: Bool,
+        completion: @escaping (Bool, String) -> Void
+    ) {
         guard !token.isEmpty else {
             completion(false, "Bot token cannot be empty.")
             return
@@ -112,14 +88,17 @@ final class TelegramNotifier {
             return
         }
 
+        let safeText = Self.truncateTelegramHTML(htmlText)
         let payload: [String: Any] = [
             "chat_id": chatId,
-            "text": "🔔 <b>Disk Health Monitor Test Alert</b>\n\nTelegram notification connection is working properly!",
-            "parse_mode": "HTML"
+            "text": safeText,
+            "parse_mode": "HTML",
+            "disable_notification": disableNotification
         ]
 
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
-            completion(false, "Failed to serialize test payload.")
+        guard JSONSerialization.isValidJSONObject(payload),
+              let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            completion(false, "Failed to serialize Telegram payload.")
             return
         }
 
@@ -134,7 +113,9 @@ final class TelegramNotifier {
                 completion(false, safeErr)
                 return
             }
-            if let data = data,
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if statusCode == 200,
+               let data = data,
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let ok = json["ok"] as? Bool, ok {
                 completion(true, "Test message delivered successfully!")
@@ -145,13 +126,58 @@ final class TelegramNotifier {
                    let errDesc = json["description"] as? String {
                     desc = errDesc
                 } else {
-                    desc = data.flatMap { String(data: $0, encoding: .utf8) } ?? "Unknown Telegram error"
+                    desc = data.flatMap { String(data: $0, encoding: .utf8) } ?? "HTTP \(statusCode)"
                 }
                 let safeDesc = TelegramNotifier.redactToken(desc, token: token)
                 completion(false, safeDesc)
             }
         }
         task.resume()
+    }
+
+    func sendMessageAsync(htmlText: String, disableNotification: Bool = false, completion: ((Bool) -> Void)? = nil) {
+        let token = ConfigManager.shared.resolvedTelegramBotToken
+        let chatId = ConfigManager.shared.resolvedTelegramChatId
+        guard !token.isEmpty, !chatId.isEmpty else {
+            completion?(false)
+            return
+        }
+        postTelegramPayload(token: token, chatId: chatId, htmlText: htmlText, disableNotification: disableNotification) { ok, msg in
+            if ok {
+                ConfigManager.shared.log("Telegram notification sent successfully.")
+            } else {
+                ConfigManager.shared.log("Telegram send error: \(msg)")
+            }
+            completion?(ok)
+        }
+    }
+
+    @discardableResult
+    func sendMessage(htmlText: String, disableNotification: Bool = false) -> Bool {
+        let semaphore = DispatchSemaphore(value: 0)
+        let resultLock = NSLock()
+        var success = false
+        sendMessageAsync(htmlText: htmlText, disableNotification: disableNotification) { ok in
+            resultLock.lock()
+            success = ok
+            resultLock.unlock()
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 16.0)
+        resultLock.lock()
+        let finalResult = success
+        resultLock.unlock()
+        return finalResult
+    }
+
+    func sendTestMessage(token: String, chatId: String, completion: @escaping (Bool, String) -> Void) {
+        postTelegramPayload(
+            token: token,
+            chatId: chatId,
+            htmlText: "🔔 <b>Disk Health Monitor Test Alert</b>\n\nTelegram notification connection is working properly!",
+            disableNotification: false,
+            completion: completion
+        )
     }
 
     func escapeHTML(_ raw: String) -> String {
@@ -175,7 +201,14 @@ final class TelegramNotifier {
                      formatBytes(snapshot.totalBytes),
                      purgeableNote)
             : "N/A"
-        let smartTemp = snapshot.smartValid ? "\(snapshot.temperatureCelsius)°C (Peak: \(snapshot.peakTemperatureCelsius)°C)" : "N/A"
+        let smartTemp: String
+        if snapshot.hasTemperature {
+            smartTemp = snapshot.smartValid
+                ? "\(snapshot.temperatureCelsius)°C (Peak: \(snapshot.peakTemperatureCelsius)°C)"
+                : "\(snapshot.temperatureCelsius)°C (Die Sensor)"
+        } else {
+            smartTemp = "N/A"
+        }
         let smartLife = snapshot.smartValid ? "\(snapshot.lifeRemainingPercent)% remaining (Spare: \(snapshot.availableSpare)%)" : "N/A"
         let smartTbw = snapshot.smartValid ? String(format: "%.2f TBW / %.2f TB Read", snapshot.totalTerabytesWritten, snapshot.totalTerabytesRead) : "N/A"
         let smartCounters = snapshot.smartValid
@@ -220,22 +253,4 @@ final class TelegramNotifier {
     }
 }
 
-// MARK: - Swift Concurrency Extensions
-
-extension TelegramNotifier: @unchecked Sendable {
-    func sendMessage(htmlText: String, disableNotification: Bool = false) async -> Bool {
-        await withCheckedContinuation { continuation in
-            sendMessageAsync(htmlText: htmlText, disableNotification: disableNotification) { ok in
-                continuation.resume(returning: ok)
-            }
-        }
-    }
-
-    func sendTestMessage(token: String, chatId: String) async -> (ok: Bool, message: String) {
-        await withCheckedContinuation { continuation in
-            sendTestMessage(token: token, chatId: chatId) { ok, msg in
-                continuation.resume(returning: (ok, msg))
-            }
-        }
-    }
-}
+extension TelegramNotifier: @unchecked Sendable {}

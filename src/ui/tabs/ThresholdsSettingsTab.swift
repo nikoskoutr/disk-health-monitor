@@ -12,6 +12,7 @@ import AppKit
 /// Preference tab managing health thresholds (temperature, space, wear, link speed).
 struct ThresholdsSettingsTab: View {
     @ObservedObject var configMgr: ConfigManager
+    @ObservedObject var viewModel: SettingsViewModel
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -24,7 +25,7 @@ struct ThresholdsSettingsTab: View {
                             get: { Double(configMgr.config.tempWarningCelsius) },
                             set: { val in
                                 let v = Int(val)
-                                configMgr.updateConfig {
+                                viewModel.scheduleDebouncedConfigUpdate {
                                     $0.tempWarningCelsius = v
                                     if v >= $0.tempCriticalCelsius {
                                         $0.tempCriticalCelsius = min(95, v + 1)
@@ -47,7 +48,7 @@ struct ThresholdsSettingsTab: View {
                             get: { Double(configMgr.config.tempCriticalCelsius) },
                             set: { val in
                                 let v = Int(val)
-                                configMgr.updateConfig {
+                                viewModel.scheduleDebouncedConfigUpdate {
                                     $0.tempCriticalCelsius = v
                                     if v <= $0.tempWarningCelsius {
                                         $0.tempWarningCelsius = max(40, v - 1)
@@ -69,7 +70,7 @@ struct ThresholdsSettingsTab: View {
                         value: Binding(
                             get: { configMgr.config.diskUsedWarningPercent },
                             set: { val in
-                                configMgr.updateConfig {
+                                viewModel.scheduleDebouncedConfigUpdate {
                                     $0.diskUsedWarningPercent = val
                                     if val >= $0.diskUsedCriticalPercent {
                                         $0.diskUsedCriticalPercent = min(99.0, val + 1.0)
@@ -91,7 +92,7 @@ struct ThresholdsSettingsTab: View {
                         value: Binding(
                             get: { configMgr.config.diskUsedCriticalPercent },
                             set: { val in
-                                configMgr.updateConfig {
+                                viewModel.scheduleDebouncedConfigUpdate {
                                     $0.diskUsedCriticalPercent = val
                                     if val <= $0.diskUsedWarningPercent {
                                         $0.diskUsedWarningPercent = max(50.0, val - 1.0)

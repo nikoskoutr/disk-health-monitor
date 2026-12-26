@@ -19,12 +19,12 @@ enum AtomicFileWriter {
         let fm = FileManager.default
         let parentDir = (path as NSString).deletingLastPathComponent
         if !parentDir.isEmpty && !fm.fileExists(atPath: parentDir) {
-            try? fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+            try? fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir)
         }
 
         let tmpPath = "\(path).tmp.\(getpid()).\(UUID().uuidString)"
-        let fd = open(tmpPath, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, permissions)
+        let fd = open(tmpPath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, permissions)
         guard fd >= 0 else { return false }
         fchmod(fd, permissions)
 
@@ -37,6 +37,7 @@ enum AtomicFileWriter {
                     if errno == EINTR { continue }
                     return false
                 }
+                if n == 0 { return false }
                 totalWritten += n
             }
             return true
@@ -53,7 +54,6 @@ enum AtomicFileWriter {
             unlink(tmpPath)
             return false
         }
-        chmod(path, permissions)
         return true
     }
 }
@@ -98,9 +98,23 @@ final class SecretStore: @unchecked Sendable {
     private var _keychainState: KeychainIntegrationState = .localOnlyDefault
     private var _useKeychainOptIn: Bool = false
     private var sessionKeychainCache: [String: String] = [:]
+    private var cachedFallbackPath: String? = nil
+    private var cachedFallbackSecrets: [String: String]? = nil
+    private var _simulatedKeychainStatusForTesting: OSStatus? = nil
 
     /// Test injection hook to simulate macOS Keychain OSStatus responses (e.g. errSecAuthFailed / -25293 or errSecUserCanceled / -128) without triggering a GUI modal dialog during automated tests.
-    var simulatedKeychainStatusForTesting: OSStatus? = nil
+    var simulatedKeychainStatusForTesting: OSStatus? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _simulatedKeychainStatusForTesting
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _simulatedKeychainStatusForTesting = newValue
+        }
+    }
 
     var configDir: String? {
         get {
@@ -111,7 +125,11 @@ final class SecretStore: @unchecked Sendable {
         set {
             lock.lock()
             defer { lock.unlock() }
-            _configDir = newValue
+            if _configDir != newValue {
+                _configDir = newValue
+                cachedFallbackPath = nil
+                cachedFallbackSecrets = nil
+            }
         }
     }
 
@@ -171,8 +189,10 @@ final class SecretStore: @unchecked Sendable {
     func resetForTesting() {
         lock.lock()
         defer { lock.unlock() }
-        simulatedKeychainStatusForTesting = nil
+        _simulatedKeychainStatusForTesting = nil
         sessionKeychainCache.removeAll()
+        cachedFallbackPath = nil
+        cachedFallbackSecrets = nil
         _useKeychainOptIn = false
         _keychainState = .localOnlyDefault
     }
@@ -189,12 +209,16 @@ final class SecretStore: @unchecked Sendable {
             return deleteSecret(forKey: key, allowInteractiveKeychain: allowInteractiveKeychain)
         }
 
-        sessionKeychainCache[key] = value
-
         // Always persist to 0600 fallback file first so credentials are never lost even if Keychain is denied or locked
-        var secrets = loadFallbackSecrets()
+        guard var secrets = loadFallbackSecrets(forMutation: true) else {
+            return false
+        }
         secrets[key] = value
         let localSaved = saveFallbackSecrets(secrets)
+        guard localSaved else {
+            return false
+        }
+        sessionKeychainCache[key] = value
 
         guard allowInteractiveKeychain && _useKeychainOptIn else {
             return localSaved
@@ -221,8 +245,8 @@ final class SecretStore: @unchecked Sendable {
             return cached
         }
 
-        // 2. Check local 0600 .secrets.json file (Zero Keychain popups)
-        let fallback = loadFallbackSecrets()
+        // 2. Check local 0600 .secrets.json file (cached in memory to avoid repeated disk reads on absent keys)
+        let fallback = loadFallbackSecrets(forMutation: false) ?? [:]
         if let val = fallback[key], !val.isEmpty {
             sessionKeychainCache[key] = val
             return val
@@ -233,7 +257,7 @@ final class SecretStore: @unchecked Sendable {
             return nil
         }
 
-        if let simulated = simulatedKeychainStatusForTesting {
+        if let simulated = _simulatedKeychainStatusForTesting {
             handleKeychainFailureStatusLocked(simulated)
             return nil
         }
@@ -267,46 +291,69 @@ final class SecretStore: @unchecked Sendable {
     }
 
     /// Explicit User Action: Onboards the provided secrets into macOS Keychain (or unlocks existing ones).
-    /// If the user clicks "Deny" or cancels the system dialog, transitions cleanly to `.accessDenied` and falls back to `.secrets.json` (0600).
+    /// Releases internal lock during interactive Security framework calls so UI/config readers never stall on a modal prompt.
     func onboardOrUnlockKeychainInteractive(secretsToStore: [String: String]) -> Result<KeychainIntegrationState, DiskHealthError> {
         lock.lock()
-        defer { lock.unlock() }
-
         _useKeychainOptIn = true
 
-        // Always ensure non-empty secrets are saved in local 0600 fallback first so nothing is lost on Deny
-        var localSecrets = loadFallbackSecrets()
+        // Always ensure non-empty secrets are saved in local 0600 fallback first so nothing is lost on Deny.
+        // Fail closed when existing .secrets.json is unreadable or corrupt to avoid wiping other secrets.
+        let secretsPath = fallbackSecretsPath
+        guard var localSecrets = loadFallbackSecrets(forMutation: true) else {
+            lock.unlock()
+            return .failure(.fileWriteFailed(path: secretsPath, underlying: "Existing local secrets file is unreadable or corrupt"))
+        }
+        var updatedLocal = false
         for (k, v) in secretsToStore where !v.isEmpty {
-            localSecrets[k] = v
+            if localSecrets[k] != v {
+                localSecrets[k] = v
+                updatedLocal = true
+            }
+        }
+        if updatedLocal {
+            guard saveFallbackSecrets(localSecrets) else {
+                lock.unlock()
+                return .failure(.fileWriteFailed(path: secretsPath, underlying: "Failed to persist local 0600 secrets backup"))
+            }
+        }
+        for (k, v) in secretsToStore where !v.isEmpty {
             sessionKeychainCache[k] = v
         }
-        saveFallbackSecrets(localSecrets)
 
-        if let simulated = simulatedKeychainStatusForTesting {
+        if let simulated = _simulatedKeychainStatusForTesting {
             if simulated == errSecSuccess {
                 _keychainState = .keychainReadyAndUnlocked
+                lock.unlock()
                 return .success(.keychainReadyAndUnlocked)
             } else {
                 let err = handleKeychainFailureStatusLocked(simulated)
+                lock.unlock()
                 return .failure(err)
             }
         }
 
         if isCustomConfigDirOverride {
             _keychainState = .keychainReadyAndUnlocked
+            lock.unlock()
             return .success(.keychainReadyAndUnlocked)
         }
+        let secretsSnapshot = localSecrets
+        lock.unlock()
 
-        // Write any non-empty secrets to Keychain interactively
-        for (key, val) in localSecrets where !val.isEmpty {
-            let res = writeSecretToKeychainInteractiveLocked(val, forKey: key)
-            if case .failure(let err) = res {
+        // Write non-empty secrets to Keychain interactively outside lock
+        for (key, val) in secretsSnapshot where !val.isEmpty {
+            let status = writeSecretToKeychainRaw(val, forKey: key)
+            if status != errSecSuccess {
+                lock.lock()
+                let err = handleKeychainFailureStatusLocked(status)
+                lock.unlock()
                 return .failure(err)
             }
         }
 
         // Also attempt to read telegramBotToken and webhookUrl from Keychain if local was empty
-        for key in ["telegramBotToken", "webhookUrl"] where (localSecrets[key] ?? "").isEmpty {
+        var recovered: [String: String] = [:]
+        for key in ["telegramBotToken", "webhookUrl"] where (secretsSnapshot[key] ?? "").isEmpty {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: serviceName,
@@ -320,16 +367,34 @@ final class SecretStore: @unchecked Sendable {
                let data = item as? Data,
                let str = String(data: data, encoding: .utf8),
                !str.isEmpty {
-                sessionKeychainCache[key] = str
-                localSecrets[key] = str
-                saveFallbackSecrets(localSecrets)
+                recovered[key] = str
             } else if status != errSecItemNotFound && status != errSecSuccess {
+                lock.lock()
                 let err = handleKeychainFailureStatusLocked(status)
+                lock.unlock()
                 return .failure(err)
             }
         }
 
+        lock.lock()
+        if !recovered.isEmpty {
+            if var merged = loadFallbackSecrets(forMutation: true) {
+                for (k, v) in recovered {
+                    merged[k] = v
+                }
+                if saveFallbackSecrets(merged) {
+                    for (k, v) in recovered {
+                        sessionKeychainCache[k] = v
+                    }
+                }
+            } else {
+                for (k, v) in recovered {
+                    sessionKeychainCache[k] = v
+                }
+            }
+        }
         _keychainState = .keychainReadyAndUnlocked
+        lock.unlock()
         return .success(.keychainReadyAndUnlocked)
     }
 
@@ -345,26 +410,61 @@ final class SecretStore: @unchecked Sendable {
     func deleteSecret(forKey key: String, allowInteractiveKeychain: Bool = false) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        sessionKeychainCache.removeValue(forKey: key)
 
-        var secrets = loadFallbackSecrets()
+        guard var secrets = loadFallbackSecrets(forMutation: true) else {
+            return false
+        }
         secrets.removeValue(forKey: key)
         let localOk = saveFallbackSecrets(secrets)
+        if localOk {
+            sessionKeychainCache.removeValue(forKey: key)
+        }
 
-        if allowInteractiveKeychain && _useKeychainOptIn && !isCustomConfigDirOverride && simulatedKeychainStatusForTesting == nil {
+        if allowInteractiveKeychain && _useKeychainOptIn && !isCustomConfigDirOverride && _simulatedKeychainStatusForTesting == nil {
             _ = deleteSecretFromKeychainLocked(key: key)
         }
         return localOk
     }
 
-    // MARK: - Private Keychain Helpers (Must be called with lock held)
+    // MARK: - Private Keychain Helpers
+
+    private func writeSecretToKeychainRaw(_ value: String, forKey key: String) -> OSStatus {
+        guard let data = value.data(using: .utf8) else {
+            return errSecParam
+        }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: key
+        ]
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        if status == errSecSuccess {
+            let updateAttrs: [String: Any] = [kSecValueData as String: data]
+            let updateStatus = SecItemUpdate(query as CFDictionary, updateAttrs as CFDictionary)
+            if updateStatus == errSecSuccess || isUserDeniedOrCancelled(updateStatus) {
+                return updateStatus
+            }
+            // If ad-hoc signature changed across rebuilds, recreate the item
+            _ = SecItemDelete(query as CFDictionary)
+            var newQuery = query
+            newQuery[kSecValueData as String] = data
+            newQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            return SecItemAdd(newQuery as CFDictionary, nil)
+        } else if status == errSecItemNotFound {
+            var newQuery = query
+            newQuery[kSecValueData as String] = data
+            newQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            return SecItemAdd(newQuery as CFDictionary, nil)
+        }
+        return status
+    }
 
     private func writeSecretToKeychainInteractiveLocked(_ value: String, forKey key: String) -> Result<Void, DiskHealthError> {
-        guard let data = value.data(using: .utf8) else {
+        guard value.data(using: .utf8) != nil else {
             return .failure(.secretStoreFailure(key: key))
         }
 
-        if let simulated = simulatedKeychainStatusForTesting {
+        if let simulated = _simulatedKeychainStatusForTesting {
             if simulated == errSecSuccess {
                 _keychainState = .keychainReadyAndUnlocked
                 return .success(())
@@ -378,49 +478,12 @@ final class SecretStore: @unchecked Sendable {
             return .success(())
         }
 
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: key
-        ]
-
-        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        let status = writeSecretToKeychainRaw(value, forKey: key)
         if status == errSecSuccess {
-            let updateAttrs: [String: Any] = [kSecValueData as String: data]
-            let updateStatus = SecItemUpdate(query as CFDictionary, updateAttrs as CFDictionary)
-            if updateStatus == errSecSuccess {
-                _keychainState = .keychainReadyAndUnlocked
-                return .success(())
-            } else if isUserDeniedOrCancelled(updateStatus) {
-                return .failure(handleKeychainFailureStatusLocked(updateStatus))
-            } else {
-                // If ad-hoc signature changed across rebuilds, recreate the item
-                _ = SecItemDelete(query as CFDictionary)
-                var newQuery = query
-                newQuery[kSecValueData as String] = data
-                newQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-                let addStatus = SecItemAdd(newQuery as CFDictionary, nil)
-                if addStatus == errSecSuccess {
-                    _keychainState = .keychainReadyAndUnlocked
-                    return .success(())
-                } else {
-                    return .failure(handleKeychainFailureStatusLocked(addStatus))
-                }
-            }
-        } else if status == errSecItemNotFound {
-            var newQuery = query
-            newQuery[kSecValueData as String] = data
-            newQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            let addStatus = SecItemAdd(newQuery as CFDictionary, nil)
-            if addStatus == errSecSuccess {
-                _keychainState = .keychainReadyAndUnlocked
-                return .success(())
-            } else {
-                return .failure(handleKeychainFailureStatusLocked(addStatus))
-            }
-        } else {
-            return .failure(handleKeychainFailureStatusLocked(status))
+            _keychainState = .keychainReadyAndUnlocked
+            return .success(())
         }
+        return .failure(handleKeychainFailureStatusLocked(status))
     }
 
     private func isUserDeniedOrCancelled(_ status: OSStatus) -> Bool {
@@ -451,13 +514,51 @@ final class SecretStore: @unchecked Sendable {
         return status == errSecSuccess || status == errSecItemNotFound
     }
 
-    private func loadFallbackSecrets() -> [String: String] {
+    private func loadFallbackSecrets(forMutation: Bool) -> [String: String]? {
         let path = fallbackSecretsPath
-        guard FileManager.default.fileExists(atPath: path),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let json = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
+        if !forMutation, cachedFallbackPath == path, let cached = cachedFallbackSecrets {
+            return cached
         }
+
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT {
+                cachedFallbackPath = path
+                cachedFallbackSecrets = [:]
+                return [:]
+            }
+            return forMutation ? nil : [:]
+        }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              (st.st_uid == getuid() || st.st_uid == 0),
+              (st.st_mode & 0o077) == 0,
+              st.st_size >= 0 && st.st_size <= 262_144 else {
+            return forMutation ? nil : [:]
+        }
+
+        var data = Data()
+        data.reserveCapacity(Int(st.st_size))
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while data.count < 262_144 {
+            let n = read(fd, &buf, min(buf.count, 262_144 - data.count))
+            if n > 0 {
+                data.append(buf, count: n)
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+
+        guard let json = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return forMutation ? nil : [:]
+        }
+        cachedFallbackPath = path
+        cachedFallbackSecrets = json
         return json
     }
 
@@ -465,12 +566,21 @@ final class SecretStore: @unchecked Sendable {
     private func saveFallbackSecrets(_ secrets: [String: String]) -> Bool {
         let path = fallbackSecretsPath
         if secrets.isEmpty {
-            try? FileManager.default.removeItem(atPath: path)
+            if unlink(path) != 0 && errno != ENOENT {
+                return false
+            }
+            cachedFallbackPath = path
+            cachedFallbackSecrets = [:]
             return true
         }
         guard let data = try? JSONEncoder().encode(secrets) else {
             return false
         }
-        return AtomicFileWriter.writeRestricted(data: data, toPath: path, permissions: 0o600)
+        let ok = AtomicFileWriter.writeRestricted(data: data, toPath: path, permissions: 0o600)
+        if ok {
+            cachedFallbackPath = path
+            cachedFallbackSecrets = secrets
+        }
+        return ok
     }
 }

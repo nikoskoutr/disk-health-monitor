@@ -21,8 +21,11 @@ final class SettingsViewModel: ObservableObject {
     @Published var isUpdatingLaunchAgent: Bool = false
     @Published var botToken: String = ""
     @Published var showToken: Bool = false
+    @Published var telegramChatIdText: String = ""
+    @Published var alertScriptPathText: String = ""
     @Published var webhookUrl: String = ""
     @Published var showWebhookUrl: Bool = false
+    @Published var isResettingBaselines: Bool = false
     @Published var isTestingTelegram: Bool = false
     @Published var testResult: String? = nil
     @Published var testSuccess: Bool = false
@@ -72,10 +75,155 @@ final class SettingsViewModel: ObservableObject {
     @Published var isUnmountingVolume: Bool = false
     @Published var isLoadingBlockers: Bool = false
 
+    private var snapshotRequestGen: Int = 0
+    private var blockerRequestGen: Int = 0
+    private let configCommitQueue = DispatchQueue(label: "io.github.disk-health-monitor.settings-commit", qos: .userInitiated)
+    private var pendingSliderWorkItem: DispatchWorkItem?
+    private var chatIdSaveWorkItem: DispatchWorkItem?
+    private var alertScriptSaveWorkItem: DispatchWorkItem?
+
     init() {
+        applyConfigFieldsOnMain()
+    }
+
+    private func applyConfigFieldsOnMain() {
+        let cfg = ConfigManager.shared.currentConfig
         self.botToken = ConfigManager.shared.resolvedTelegramBotToken
         self.webhookUrl = ConfigManager.shared.resolvedWebhookUrl
+        self.telegramChatIdText = cfg.telegramChatId.isEmpty ? ConfigManager.shared.resolvedTelegramChatId : cfg.telegramChatId
+        self.alertScriptPathText = cfg.alertScriptPath
+        self.metricsServerEnabled = cfg.metricsServerEnabled
+        self.metricsServerPortString = String(cfg.metricsServerPort)
         self.keychainState = SecretStore.shared.keychainState
+    }
+
+    /// Synchronizes editable text fields after any queued async config commits finish on `configCommitQueue`.
+    func syncEditableFieldsFromConfig() {
+        configCommitQueue.async { [weak self] in
+            DispatchQueue.main.async {
+                self?.applyConfigFieldsOnMain()
+            }
+        }
+    }
+
+    /// Applies slider edits to in-memory config immediately for smooth dragging and debounces disk persistence off main thread.
+    func scheduleDebouncedConfigUpdate(_ updater: @escaping (inout DiskHealthConfig) -> Void) {
+        ConfigManager.shared.updateConfig(persist: false, updater)
+        debounceLock.lock()
+        pendingSliderWorkItem?.cancel()
+        var workRef: DispatchWorkItem?
+        let work = DispatchWorkItem { [weak self] in
+            ConfigManager.shared.persistCurrentConfig()
+            guard let self else { return }
+            self.debounceLock.lock()
+            if self.pendingSliderWorkItem === workRef {
+                self.pendingSliderWorkItem = nil
+            }
+            self.debounceLock.unlock()
+        }
+        workRef = work
+        pendingSliderWorkItem = work
+        debounceLock.unlock()
+        configCommitQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    func updateTelegramChatId(_ newValue: String) {
+        self.telegramChatIdText = newValue
+        debounceLock.lock()
+        chatIdSaveWorkItem?.cancel()
+        var workRef: DispatchWorkItem?
+        let work = DispatchWorkItem { [weak self] in
+            ConfigManager.shared.updateConfig { $0.telegramChatId = newValue }
+            guard let self else { return }
+            self.debounceLock.lock()
+            if self.chatIdSaveWorkItem === workRef {
+                self.chatIdSaveWorkItem = nil
+            }
+            self.debounceLock.unlock()
+        }
+        workRef = work
+        chatIdSaveWorkItem = work
+        debounceLock.unlock()
+        configCommitQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    func updateAlertScriptPath(_ newValue: String) {
+        self.alertScriptPathText = newValue
+        debounceLock.lock()
+        alertScriptSaveWorkItem?.cancel()
+        var workRef: DispatchWorkItem?
+        let work = DispatchWorkItem { [weak self] in
+            ConfigManager.shared.updateConfig { $0.alertScriptPath = newValue }
+            guard let self else { return }
+            self.debounceLock.lock()
+            if self.alertScriptSaveWorkItem === workRef {
+                self.alertScriptSaveWorkItem = nil
+            }
+            self.debounceLock.unlock()
+        }
+        workRef = work
+        alertScriptSaveWorkItem = work
+        debounceLock.unlock()
+        configCommitQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    private func cancelAllPendingDebouncedSaves() {
+        debounceLock.lock()
+        pendingSliderWorkItem?.cancel()
+        pendingSliderWorkItem = nil
+        chatIdSaveWorkItem?.cancel()
+        chatIdSaveWorkItem = nil
+        alertScriptSaveWorkItem?.cancel()
+        alertScriptSaveWorkItem = nil
+        tokenSaveWorkItem?.cancel()
+        tokenSaveWorkItem = nil
+        webhookSaveWorkItem?.cancel()
+        webhookSaveWorkItem = nil
+        debounceLock.unlock()
+    }
+
+    func flushPendingTextFieldCommitsAsync() {
+        let chatVal = self.telegramChatIdText
+        let scriptVal = self.alertScriptPathText
+        let tokVal = self.botToken
+        let hookVal = self.webhookUrl
+
+        debounceLock.lock()
+        let hadSlider = (pendingSliderWorkItem != nil)
+        pendingSliderWorkItem?.cancel()
+        pendingSliderWorkItem = nil
+        let hadChat = (chatIdSaveWorkItem != nil)
+        chatIdSaveWorkItem?.cancel()
+        chatIdSaveWorkItem = nil
+        let hadScript = (alertScriptSaveWorkItem != nil)
+        alertScriptSaveWorkItem?.cancel()
+        alertScriptSaveWorkItem = nil
+        let hadToken = (tokenSaveWorkItem != nil)
+        tokenSaveWorkItem?.cancel()
+        tokenSaveWorkItem = nil
+        let hadWebhook = (webhookSaveWorkItem != nil)
+        webhookSaveWorkItem?.cancel()
+        webhookSaveWorkItem = nil
+        debounceLock.unlock()
+
+        guard hadSlider || hadChat || hadScript || hadToken || hadWebhook else { return }
+        configCommitQueue.async {
+            if hadSlider {
+                ConfigManager.shared.persistCurrentConfig()
+            }
+            if hadChat {
+                ConfigManager.shared.updateConfig { $0.telegramChatId = chatVal }
+            }
+            if hadScript {
+                ConfigManager.shared.updateConfig { $0.alertScriptPath = scriptVal }
+            }
+            if hadToken {
+                self.persistBotTokenSerialized(tokVal)
+            }
+            if hadWebhook {
+                self.persistWebhookUrlSerialized(hookVal)
+            }
+        }
     }
 
     func checkLaunchAgent() {
@@ -99,45 +247,53 @@ final class SettingsViewModel: ObservableObject {
         let isCurrentlyInstalled = launchAgentInstalled
 
         DispatchQueue.global(qos: .userInitiated).async {
-            // Temporarily ignore SIGTERM so `launchctl bootout` does not kill the currently
-            // running GUI process if this instance was originally spawned by launchd.
-            let prevSigTerm = signal(SIGTERM, SIG_IGN)
-            defer {
-                let prevPtr = unsafeBitCast(prevSigTerm, to: UnsafeRawPointer?.self)
-                let ignPtr = unsafeBitCast(SIG_IGN, to: UnsafeRawPointer?.self)
-                let errPtr = unsafeBitCast(SIG_ERR, to: UnsafeRawPointer?.self)
-                if prevPtr != ignPtr && prevPtr != errPtr {
-                    signal(SIGTERM, prevSigTerm)
-                } else {
-                    signal(SIGTERM, SIG_DFL)
+            // Only mask SIGTERM during `launchctl bootout` so uninstalling a launchd-spawned instance does not self-terminate.
+            func runBootoutWithSigTermGuard() {
+                let prevSigTerm = signal(SIGTERM, SIG_IGN)
+                defer {
+                    let prevPtr = unsafeBitCast(prevSigTerm, to: UnsafeRawPointer?.self)
+                    let ignPtr = unsafeBitCast(SIG_IGN, to: UnsafeRawPointer?.self)
+                    let errPtr = unsafeBitCast(SIG_ERR, to: UnsafeRawPointer?.self)
+                    if prevPtr != ignPtr && prevPtr != errPtr {
+                        signal(SIGTERM, prevSigTerm)
+                    } else {
+                        signal(SIGTERM, SIG_DFL)
+                    }
                 }
-            }
-
-            if isCurrentlyInstalled {
                 _ = SubprocessRunner.run(
                     executable: "/bin/launchctl",
                     arguments: ["bootout", "gui/\(getuid())/\(bundleId)"],
                     timeoutSeconds: 10.0
                 )
+            }
+
+            if isCurrentlyInstalled {
+                runBootoutWithSigTermGuard()
                 try? FileManager.default.removeItem(atPath: plistPath)
             } else {
                 try? FileManager.default.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
                 try? FileManager.default.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
                 let plistDict = SettingsViewModel.makeLaunchAgentPlistDict(bundleId: bundleId, binaryPath: binaryPath, logsDir: logsDir)
-                if let plistData = try? PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0) {
-                    _ = AtomicFileWriter.writeRestricted(data: plistData, toPath: plistPath, permissions: 0o600)
+                guard let plistData = try? PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0),
+                      AtomicFileWriter.writeRestricted(data: plistData, toPath: plistPath, permissions: 0o600) else {
+                    ConfigManager.shared.log("Failed to write LaunchAgent plist at \(plistPath)")
+                    DispatchQueue.main.async {
+                        self.checkLaunchAgent()
+                        self.isUpdatingLaunchAgent = false
+                    }
+                    return
                 }
                 // Ensure any stale registration is unloaded before bootstrapping
-                _ = SubprocessRunner.run(
-                    executable: "/bin/launchctl",
-                    arguments: ["bootout", "gui/\(getuid())/\(bundleId)"],
-                    timeoutSeconds: 10.0
-                )
-                _ = SubprocessRunner.run(
+                runBootoutWithSigTermGuard()
+                let bootRes = SubprocessRunner.run(
                     executable: "/bin/launchctl",
                     arguments: ["bootstrap", "gui/\(getuid())", plistPath],
                     timeoutSeconds: 10.0
                 )
+                if !bootRes.isSuccess {
+                    ConfigManager.shared.log("launchctl bootstrap failed (exit \(bootRes.exitCode)): \(bootRes.combinedOutput)")
+                    try? FileManager.default.removeItem(atPath: plistPath)
+                }
             }
             DispatchQueue.main.async {
                 self.checkLaunchAgent()
@@ -188,12 +344,8 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func toggleDiskSelection(_ id: String) {
-        ConfigManager.shared.toggleTargetInMonitoredList(id)
-    }
-
-    func toggleMonitorAllDisks() {
-        ConfigManager.shared.updateConfig {
-            $0.monitorAllDisks.toggle()
+        configCommitQueue.async {
+            ConfigManager.shared.toggleTargetInMonitoredList(id)
         }
     }
 
@@ -204,20 +356,23 @@ final class SettingsViewModel: ObservableObject {
         self.botToken = newValue
         debounceLock.lock()
         tokenSaveWorkItem?.cancel()
+        var workRef: DispatchWorkItem?
         let work = DispatchWorkItem { [weak self] in
-            self?.commitBotTokenNow(newValue)
+            self?.persistBotTokenSerialized(newValue)
+            guard let self else { return }
+            self.debounceLock.lock()
+            if self.tokenSaveWorkItem === workRef {
+                self.tokenSaveWorkItem = nil
+            }
+            self.debounceLock.unlock()
         }
+        workRef = work
         tokenSaveWorkItem = work
         debounceLock.unlock()
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3, execute: work)
+        configCommitQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
 
-    func commitBotTokenNow(_ val: String) {
-        debounceLock.lock()
-        tokenSaveWorkItem?.cancel()
-        tokenSaveWorkItem = nil
-        debounceLock.unlock()
-
+    private func persistBotTokenSerialized(_ val: String) {
         if val.isEmpty {
             _ = SecretStore.shared.deleteSecret(forKey: "telegramBotToken", allowInteractiveKeychain: false)
             ConfigManager.shared.updateConfig { $0.telegramBotToken = "" }
@@ -227,26 +382,40 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
+    func commitBotTokenNow(_ val: String) {
+        debounceLock.lock()
+        tokenSaveWorkItem?.cancel()
+        tokenSaveWorkItem = nil
+        debounceLock.unlock()
+
+        configCommitQueue.sync {
+            persistBotTokenSerialized(val)
+        }
+    }
+
     private var webhookSaveWorkItem: DispatchWorkItem?
 
     func updateWebhookUrl(_ newValue: String) {
         self.webhookUrl = newValue
         debounceLock.lock()
         webhookSaveWorkItem?.cancel()
+        var workRef: DispatchWorkItem?
         let work = DispatchWorkItem { [weak self] in
-            self?.commitWebhookUrlNow(newValue)
+            self?.persistWebhookUrlSerialized(newValue)
+            guard let self else { return }
+            self.debounceLock.lock()
+            if self.webhookSaveWorkItem === workRef {
+                self.webhookSaveWorkItem = nil
+            }
+            self.debounceLock.unlock()
         }
+        workRef = work
         webhookSaveWorkItem = work
         debounceLock.unlock()
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3, execute: work)
+        configCommitQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
 
-    func commitWebhookUrlNow(_ val: String) {
-        debounceLock.lock()
-        webhookSaveWorkItem?.cancel()
-        webhookSaveWorkItem = nil
-        debounceLock.unlock()
-
+    private func persistWebhookUrlSerialized(_ val: String) {
         let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             _ = SecretStore.shared.deleteSecret(forKey: "webhookUrl", allowInteractiveKeychain: false)
@@ -257,35 +426,53 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
+    func commitWebhookUrlNow(_ val: String) {
+        debounceLock.lock()
+        webhookSaveWorkItem?.cancel()
+        webhookSaveWorkItem = nil
+        debounceLock.unlock()
+
+        configCommitQueue.sync {
+            persistWebhookUrlSerialized(val)
+        }
+    }
+
     func onboardCredentialsToKeychainAction() {
         guard !isOnboardingKeychain else { return }
-        commitBotTokenNow(botToken)
-        commitWebhookUrlNow(webhookUrl)
         isOnboardingKeychain = true
         keychainStatusMessage = nil
 
         let currentBotToken = self.botToken
         let currentWebhook = self.webhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            let res = SecretStore.shared.onboardOrUnlockKeychainInteractive(secretsToStore: [
-                "telegramBotToken": currentBotToken,
-                "webhookUrl": currentWebhook
-            ])
-            DispatchQueue.main.async {
-                self.isOnboardingKeychain = false
-                self.keychainState = SecretStore.shared.keychainState
-                switch res {
-                case .success:
-                    ConfigManager.shared.updateConfig { $0.useKeychainStorage = true }
-                    self.botToken = ConfigManager.shared.resolvedTelegramBotToken
-                    self.webhookUrl = ConfigManager.shared.resolvedWebhookUrl
-                    self.keychainStatusIsError = false
-                    self.keychainStatusMessage = "macOS Keychain unlocked and credentials synchronized."
-                case .failure(let err):
-                    ConfigManager.shared.updateConfig { $0.useKeychainStorage = false }
-                    self.keychainStatusIsError = true
-                    self.keychainStatusMessage = err.localizedDescription
+        configCommitQueue.async {
+            self.persistBotTokenSerialized(currentBotToken)
+            self.persistWebhookUrlSerialized(currentWebhook)
+            // Hand off interactive Keychain modal off serial configCommitQueue so other config saves never stall
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = SecretStore.shared.onboardOrUnlockKeychainInteractive(secretsToStore: [
+                    "telegramBotToken": currentBotToken,
+                    "webhookUrl": currentWebhook
+                ])
+                DispatchQueue.main.async {
+                    self.isOnboardingKeychain = false
+                    self.keychainState = SecretStore.shared.keychainState
+                    switch res {
+                    case .success:
+                        self.configCommitQueue.async {
+                            ConfigManager.shared.updateConfig { $0.useKeychainStorage = true }
+                        }
+                        self.botToken = ConfigManager.shared.resolvedTelegramBotToken
+                        self.webhookUrl = ConfigManager.shared.resolvedWebhookUrl
+                        self.keychainStatusIsError = false
+                        self.keychainStatusMessage = "macOS Keychain unlocked and credentials synchronized."
+                    case .failure(let err):
+                        self.configCommitQueue.async {
+                            ConfigManager.shared.updateConfig { $0.useKeychainStorage = false }
+                        }
+                        self.keychainStatusIsError = true
+                        self.keychainStatusMessage = err.localizedDescription
+                    }
                 }
             }
         }
@@ -337,41 +524,49 @@ final class SettingsViewModel: ObservableObject {
         guard !isVerifyingVolumeInSettings && !DiskHealthMonitor.shared.isVerifyingVolume else { return }
         isVerifyingVolumeInSettings = true
         diagnosticsStatusMsg = "Running diskutil verifyVolume on active target..."
-        DiskHealthMonitor.shared.runVolumeVerification(sendTelegram: false) { ok, summary in
-            DispatchQueue.main.async {
-                self.isVerifyingVolumeInSettings = false
-                self.diagnosticsStatusMsg = "Volume Verification: \(summary)"
+        DispatchQueue.global(qos: .userInitiated).async {
+            DiskHealthMonitor.shared.runVolumeVerification(sendTelegram: false) { _, summary in
+                DispatchQueue.main.async {
+                    self.isVerifyingVolumeInSettings = false
+                    self.diagnosticsStatusMsg = "Volume Verification: \(summary)"
+                }
             }
         }
     }
 
     func runTelegramTest() {
-        commitBotTokenNow(botToken)
         isTestingTelegram = true
         testResult = nil
         let token = botToken
-        let chatId = ConfigManager.shared.resolvedTelegramChatId
-
-        TelegramNotifier.shared.sendTestMessage(token: token, chatId: chatId) { success, message in
-            DispatchQueue.main.async {
-                self.isTestingTelegram = false
-                self.testSuccess = success
-                self.testResult = message
+        let chatDraft = telegramChatIdText
+        configCommitQueue.async {
+            self.persistBotTokenSerialized(token)
+            if !chatDraft.isEmpty {
+                ConfigManager.shared.updateConfig { $0.telegramChatId = chatDraft }
+            }
+            let chatId = ConfigManager.shared.resolvedTelegramChatId
+            TelegramNotifier.shared.sendTestMessage(token: token, chatId: chatId) { success, message in
+                DispatchQueue.main.async {
+                    self.isTestingTelegram = false
+                    self.testSuccess = success
+                    self.testResult = message
+                }
             }
         }
     }
 
     func runWebhookTest() {
-        commitWebhookUrlNow(webhookUrl)
         isTestingWebhook = true
         webhookTestResult = nil
         let targetUrl = webhookUrl
-
-        WebhookNotifier.shared.sendTestWebhook(webhookUrl: targetUrl) { success, message in
-            DispatchQueue.main.async {
-                self.isTestingWebhook = false
-                self.webhookTestSuccess = success
-                self.webhookTestResult = message
+        configCommitQueue.async {
+            self.persistWebhookUrlSerialized(targetUrl)
+            WebhookNotifier.shared.sendTestWebhook(webhookUrl: targetUrl) { success, message in
+                DispatchQueue.main.async {
+                    self.isTestingWebhook = false
+                    self.webhookTestSuccess = success
+                    self.webhookTestResult = message
+                }
             }
         }
     }
@@ -383,19 +578,27 @@ final class SettingsViewModel: ObservableObject {
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         if panel.runModal() == .OK, let url = panel.url {
-            ConfigManager.shared.updateConfig { $0.alertScriptPath = url.path }
+            alertScriptPathText = url.path
+            configCommitQueue.async {
+                ConfigManager.shared.updateConfig { $0.alertScriptPath = url.path }
+            }
         }
     }
 
     func runAlertScriptTest() {
         isTestingAlertScript = true
         alertScriptTestResult = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            let res = DiskHealthMonitor.shared.testAlertScript()
-            DispatchQueue.main.async {
-                self.isTestingAlertScript = false
-                self.alertScriptTestSuccess = res.ok
-                self.alertScriptTestResult = res.summary
+        let scriptDraft = alertScriptPathText
+        configCommitQueue.async {
+            ConfigManager.shared.updateConfig { $0.alertScriptPath = scriptDraft }
+            // Run blocking alert script test off serial configCommitQueue so config saves never stall
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = DiskHealthMonitor.shared.testAlertScript()
+                DispatchQueue.main.async {
+                    self.isTestingAlertScript = false
+                    self.alertScriptTestSuccess = res.ok
+                    self.alertScriptTestResult = res.summary
+                }
             }
         }
     }
@@ -424,12 +627,31 @@ final class SettingsViewModel: ObservableObject {
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
-            if ConfigManager.shared.importConfigFile(at: url) {
-                self.botToken = ConfigManager.shared.resolvedTelegramBotToken
-                self.webhookUrl = ConfigManager.shared.resolvedWebhookUrl
-                diagnosticsStatusMsg = "Imported configuration from \(url.lastPathComponent)"
-            } else {
-                diagnosticsStatusMsg = "Failed to decode configuration file."
+            cancelAllPendingDebouncedSaves()
+            configCommitQueue.async { [weak self] in
+                let ok = ConfigManager.shared.importConfigFile(at: url)
+                let cfg = ConfigManager.shared.currentConfig
+                if ok {
+                    if cfg.metricsServerEnabled {
+                        OpenMetricsServer.shared.start(port: cfg.metricsServerPort)
+                    } else {
+                        OpenMetricsServer.shared.stop()
+                    }
+                    if cfg.preSleepShieldEnabled {
+                        PowerManagementService.shared.startPreSleepShield()
+                    } else {
+                        PowerManagementService.shared.stopPreSleepShield()
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if ok {
+                        self.applyConfigFieldsOnMain()
+                        self.diagnosticsStatusMsg = "Imported configuration from \(url.lastPathComponent)"
+                    } else {
+                        self.diagnosticsStatusMsg = "Failed to decode configuration file."
+                    }
+                }
             }
         }
     }
@@ -440,8 +662,9 @@ final class SettingsViewModel: ObservableObject {
         panel.nameFieldStringValue = "diagnostic-report.json"
         panel.allowedContentTypes = [.json]
         if panel.runModal() == .OK, let url = panel.url {
+            let cachedSnap = DiskHealthMonitor.shared.publishedSnapshot
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let savedPath = DiagnosticExporter.shared.saveDiagnosticReportToFile(at: url.path)
+                let savedPath = DiagnosticExporter.shared.saveDiagnosticReportToFile(at: url.path, snapshot: cachedSnap)
                 DispatchQueue.main.async {
                     if let savedPath = savedPath {
                         self?.diagnosticsStatusMsg = "Saved diagnostic report to \((savedPath as NSString).lastPathComponent)"
@@ -459,8 +682,9 @@ final class SettingsViewModel: ObservableObject {
         panel.nameFieldStringValue = "disk-health-report.html"
         panel.allowedContentTypes = [.html]
         if panel.runModal() == .OK, let url = panel.url {
+            let cachedSnap = DiskHealthMonitor.shared.publishedSnapshot
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let savedPath = DiagnosticExporter.shared.saveDiagnosticReportHTMLToFile(at: url.path)
+                let savedPath = DiagnosticExporter.shared.saveDiagnosticReportHTMLToFile(at: url.path, snapshot: cachedSnap)
                 DispatchQueue.main.async {
                     if let savedPath = savedPath {
                         self?.diagnosticsStatusMsg = "Saved HTML report to \((savedPath as NSString).lastPathComponent)"
@@ -500,11 +724,14 @@ final class SettingsViewModel: ObservableObject {
 
     func loadApfsSnapshots(mountPath: String = "/") {
         let target = mountPath.isEmpty ? "/" : mountPath
+        snapshotRequestGen += 1
+        let gen = snapshotRequestGen
         apfsSnapshotsMount = target
         isLoadingSnapshots = true
         DispatchQueue.global(qos: .userInitiated).async {
             let list = ApfsSnapshotService.shared.listSnapshots(mountPath: target)
             DispatchQueue.main.async {
+                guard self.snapshotRequestGen == gen else { return }
                 self.apfsSnapshots = list
                 self.isLoadingSnapshots = false
             }
@@ -513,17 +740,22 @@ final class SettingsViewModel: ObservableObject {
 
     func thinApfsSnapshots(mountPath: String = "/", targetGB: UInt64 = 20) {
         let target = mountPath.isEmpty ? "/" : mountPath
+        snapshotRequestGen += 1
+        let gen = snapshotRequestGen
         apfsSnapshotsMount = target
         snapshotThinningStatus = "Thinning snapshots on '\(target)'..."
         DispatchQueue.global(qos: .userInitiated).async {
-            let bytes = targetGB * 1_000_000_000
+            let bytes = max(1, min(targetGB, 500)) * 1_000_000_000
             let res = ApfsSnapshotService.shared.thinSnapshots(mountPath: target, targetPurgeBytes: bytes, urgency: 4)
             let updated = ApfsSnapshotService.shared.listSnapshots(mountPath: target)
             DispatchQueue.main.async {
+                guard self.snapshotRequestGen == gen else { return }
                 self.apfsSnapshots = updated
                 self.snapshotThinningStatus = res.isSuccess ? "Thinned successfully on '\(target)'" : "Thinning completed on '\(target)'"
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
-                    self.snapshotThinningStatus = nil
+                    if self.snapshotRequestGen == gen {
+                        self.snapshotThinningStatus = nil
+                    }
                 }
             }
         }
@@ -531,12 +763,19 @@ final class SettingsViewModel: ObservableObject {
 
     func inspectOpenFileBlockers(mountPath: String) {
         let trimmed = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let target = trimmed.isEmpty ? "/" : trimmed
-        inspectingBlockerTarget = target
+        guard !trimmed.isEmpty else {
+            openFileBlockers = []
+            inspectingBlockerTarget = nil
+            return
+        }
+        blockerRequestGen += 1
+        let gen = blockerRequestGen
+        inspectingBlockerTarget = trimmed
         isLoadingBlockers = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let list = OpenFileBlockerInspector.shared.inspectBlockers(mountPath: target)
+            let list = OpenFileBlockerInspector.shared.inspectBlockers(mountPath: trimmed)
             DispatchQueue.main.async {
+                guard self.blockerRequestGen == gen else { return }
                 self.openFileBlockers = list
                 self.isLoadingBlockers = false
             }
@@ -545,11 +784,17 @@ final class SettingsViewModel: ObservableObject {
 
     func unmountVolumeAction(mountPath: String, force: Bool) {
         let trimmed = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let target = trimmed.isEmpty ? "/" : trimmed
+        let norm = (trimmed as NSString).standardizingPath
+        guard !trimmed.isEmpty, norm != "/", !norm.hasPrefix("/System") else {
+            unmountStatusMessage = "Cannot unmount unmounted or protected macOS system volume."
+            unmountStatusIsError = true
+            return
+        }
+        guard !isUnmountingVolume else { return }
         isUnmountingVolume = true
-        unmountStatusMessage = force ? "Force unmounting '\(target)'..." : "Unmounting '\(target)'..."
+        unmountStatusMessage = force ? "Force unmounting '\(norm)'..." : "Unmounting '\(norm)'..."
         DispatchQueue.global(qos: .userInitiated).async {
-            let res = OpenFileBlockerInspector.shared.unmountVolume(mountPath: target, force: force)
+            let res = OpenFileBlockerInspector.shared.unmountVolume(mountPath: norm, force: force)
             if res.isSuccess {
                 _ = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: true)
             }
@@ -557,24 +802,29 @@ final class SettingsViewModel: ObservableObject {
                 self.isUnmountingVolume = false
                 let out = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.unmountStatusMessage = res.isSuccess
-                    ? "Volume '\(target)' unmounted successfully."
-                    : (out.isEmpty ? "Failed to unmount '\(target)' (code \(res.exitCode))." : out)
+                    ? "Volume '\(norm)' unmounted successfully."
+                    : (out.isEmpty ? "Failed to unmount '\(norm)' (code \(res.exitCode))." : out)
                 self.unmountStatusIsError = !res.isSuccess
                 if res.isSuccess {
                     self.openFileBlockers = []
                 } else {
-                    self.inspectOpenFileBlockers(mountPath: target)
+                    self.inspectOpenFileBlockers(mountPath: norm)
                 }
             }
         }
     }
 
     func terminateBlockerAction(_ blocker: OpenFileBlocker, mountPath: String) {
+        let trimmed = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        blockerRequestGen += 1
+        let gen = blockerRequestGen
         isLoadingBlockers = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let (ok, msg) = OpenFileBlockerInspector.shared.terminateBlocker(blocker, mountPath: mountPath)
-            let updatedList = OpenFileBlockerInspector.shared.inspectBlockers(mountPath: mountPath.isEmpty ? "/" : mountPath)
+            let (ok, msg) = OpenFileBlockerInspector.shared.terminateBlocker(blocker, mountPath: trimmed)
+            let updatedList = OpenFileBlockerInspector.shared.inspectBlockers(mountPath: trimmed)
             DispatchQueue.main.async {
+                guard self.blockerRequestGen == gen else { return }
                 self.unmountStatusMessage = msg
                 self.unmountStatusIsError = !ok
                 self.openFileBlockers = updatedList
@@ -620,17 +870,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
         SettingsWindowController.sharedVM.refreshDiskList()
         SettingsWindowController.sharedVM.checkLaunchAgent()
-        SettingsWindowController.sharedVM.botToken = ConfigManager.shared.resolvedTelegramBotToken
-        SettingsWindowController.sharedVM.webhookUrl = ConfigManager.shared.resolvedWebhookUrl
-        SettingsWindowController.sharedVM.keychainState = SecretStore.shared.keychainState
+        SettingsWindowController.sharedVM.syncEditableFieldsFromConfig()
         let window = ensureWindowCreated()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
 
     func windowWillClose(_ notification: Notification) {
-        Self.sharedVM.commitBotTokenNow(Self.sharedVM.botToken)
-        Self.sharedVM.commitWebhookUrlNow(Self.sharedVM.webhookUrl)
+        Self.sharedVM.flushPendingTextFieldCommitsAsync()
         Self.sharedVM.availableDisks.removeAll()
         Self.sharedVM.surfaceScanProgress = nil
         self.window?.contentViewController = nil

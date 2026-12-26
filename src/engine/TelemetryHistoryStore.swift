@@ -58,8 +58,10 @@ final class TelemetryHistoryStore: @unchecked Sendable {
     static let defaultMinSampleIntervalSeconds: TimeInterval = 300.0 // 5 minutes
 
     private let lock = NSLock()
+    private let archivePruneQueue = DispatchQueue(label: "io.github.disk-health.history.prune", qos: .utility)
     private var container: TelemetryHistoryContainer
     private var archiveHourlyByDriveKey: [String: [TelemetryHistoryPoint]] = [:]
+    private var forecastCacheByDriveKey: [String: (lastPointTs: TimeInterval, metrics: RollingForecastMetrics)] = [:]
     private var lastPruneAttemptByKey: [String: TimeInterval] = [:]
     private var customFilePath: String?
 
@@ -74,8 +76,22 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         return "\(ConfigManager.shared.configDir)/history"
     }
 
+    private static let safeArchiveChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+
     private func sanitizeArchiveKey(_ key: String) -> String {
-        key.components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-")).inverted).joined(separator: "_")
+        let base = key.components(separatedBy: Self.safeArchiveChars.inverted).joined(separator: "_")
+        // Preserve clean keys verbatim; append deterministic FNV-1a hash only when sanitization altered characters
+        // so distinct keys (e.g. "SN#disk4" vs "SN_disk4") never collide on disk.
+        if base == key && !base.isEmpty {
+            return base
+        }
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for b in key.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1_099_511_628_211
+        }
+        let prefix = base.isEmpty ? "drive" : base
+        return String(format: "%@_%08x", prefix, UInt32(truncatingIfNeeded: hash))
     }
 
     init(customFilePath: String? = nil) {
@@ -106,8 +122,12 @@ final class TelemetryHistoryStore: @unchecked Sendable {
 
         if !force, let last = series.last {
             let elapsed = snapshot.timestamp - last.timestamp
+            // Reject out-of-order timestamps (e.g. backward NTP step) to preserve chronological invariants
+            if elapsed < 0 {
+                return false
+            }
             let severityChanged = (last.overallSeverity != snapshot.overallSeverity)
-            if elapsed >= 0 && elapsed < minIntervalSeconds && !severityChanged {
+            if elapsed < minIntervalSeconds && !severityChanged {
                 return false
             }
         }
@@ -123,18 +143,45 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             avgReadLatencyMs: snapshot.avgReadLatencyMs,
             avgWriteLatencyMs: snapshot.avgWriteLatencyMs
         )
-        series.append(point)
+        if let last = series.last, point.timestamp < last.timestamp {
+            series.append(point)
+            series.sort { $0.timestamp < $1.timestamp }
+        } else {
+            series.append(point)
+        }
         if series.count > Self.maxPointsPerDrive {
             series.removeFirst(series.count - Self.maxPointsPerDrive)
         }
         container.pointsByDriveKey[key] = series
-        updateArchiveBucketLocked(forKey: key, point: point)
+        updateArchiveBucketLocked(forKey: key, point: point, nowTs: snapshot.timestamp)
+        forecastCacheByDriveKey.removeValue(forKey: key)
 
         if persistToDisk {
             saveLocked()
             appendArchiveRecordLocked(snapshot: snapshot, point: point)
         }
         return true
+    }
+
+    /// Persists in-memory history.json and appends archive records for a batch of recorded snapshots.
+    func flushBatch(snapshots: [DiskHealthSnapshot]) {
+        lock.lock()
+        defer { lock.unlock() }
+        saveLocked()
+        for snap in snapshots {
+            let point = TelemetryHistoryPoint(
+                timestamp: snap.timestamp,
+                overallSeverity: snap.overallSeverity,
+                healthScore: snap.healthScore,
+                temperatureCelsius: snap.temperatureCelsius,
+                freeBytes: snap.freeBytes,
+                usedPercent: snap.usedPercent,
+                totalTerabytesWritten: snap.totalTerabytesWritten,
+                avgReadLatencyMs: snap.avgReadLatencyMs,
+                avgWriteLatencyMs: snap.avgWriteLatencyMs
+            )
+            appendArchiveRecordLocked(snapshot: snap, point: point)
+        }
     }
 
     /// Returns a chronological array of historical telemetry points for a specific drive.
@@ -152,9 +199,9 @@ final class TelemetryHistoryStore: @unchecked Sendable {
 
         let nowTs = snapshot.timestamp
 
-        // 1. Free Space Drop Rate (GB / hour) over the most recent 10m..6h window
+        // 1. Free Space Drop Rate (GB / hour) over the most recent 1m..6h window (no stale multi-day fallback)
         var freeSpaceDropGBPerHour = 0.0
-        if snapshot.isMounted, let baselinePoint = series.first(where: { (nowTs - $0.timestamp) <= 6 * 3600 && (nowTs - $0.timestamp) >= 60 }) ?? series.first {
+        if snapshot.isMounted, let baselinePoint = series.first(where: { (nowTs - $0.timestamp) <= 6 * 3600 && (nowTs - $0.timestamp) >= 60 }) {
             let dtHours = (nowTs - baselinePoint.timestamp) / 3600.0
             if dtHours >= (1.0 / 60.0) && baselinePoint.freeBytes > snapshot.freeBytes {
                 let droppedBytes = Double(baselinePoint.freeBytes - snapshot.freeBytes)
@@ -163,9 +210,9 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             }
         }
 
-        // 2. Terabytes Written in Last 24h (or extrapolated from active history / SMART lifetime)
+        // 2. Terabytes Written in Last 24h (require >= 1h window for daily extrapolation to avoid short-burst spikes)
         var tbw24h = snapshot.dailyTerabytesWritten
-        if snapshot.smartValid, let oldestIn24h = series.first(where: { (nowTs - $0.timestamp) <= 24 * 3600 && (nowTs - $0.timestamp) >= 300 }) {
+        if snapshot.smartValid, let oldestIn24h = series.first(where: { (nowTs - $0.timestamp) <= 24 * 3600 && (nowTs - $0.timestamp) >= 3600 }) {
             let dtDays = (nowTs - oldestIn24h.timestamp) / 86400.0
             if dtDays > 0 && snapshot.totalTerabytesWritten >= oldestIn24h.totalTerabytesWritten {
                 let deltaTB = snapshot.totalTerabytesWritten - oldestIn24h.totalTerabytesWritten
@@ -183,46 +230,60 @@ final class TelemetryHistoryStore: @unchecked Sendable {
     }
 
     /// Computes rolling OLS linear regressions and p95 latency/temperature percentiles (HIST-01).
+    /// Memoized per driveKey until new telemetry points arrive, eliminating redundant O(M log M) sorts on every poll.
     func computeRollingForecasts(for snapshot: DiskHealthSnapshot) -> RollingForecastMetrics {
         let nowTs = snapshot.timestamp
+        let driveKey = snapshot.driveKey
+        let cutoff90d = nowTs - (90.0 * 86400.0)
+
         lock.lock()
-        let inMemorySeries = container.pointsByDriveKey[snapshot.driveKey] ?? []
-        let archiveBuckets = loadArchiveHistoryLocked(for: snapshot.driveKey, nowTs: nowTs)
+        let inMemorySeries = container.pointsByDriveKey[driveKey] ?? []
+        let latestTs = inMemorySeries.last?.timestamp ?? 0
+        if let cached = forecastCacheByDriveKey[driveKey],
+           cached.lastPointTs == latestTs,
+           !inMemorySeries.isEmpty {
+            lock.unlock()
+            return cached.metrics
+        }
+        let archiveBuckets = loadArchiveHistoryLocked(for: driveKey, nowTs: nowTs)
         lock.unlock()
 
         let earliestInMemoryTs = inMemorySeries.first?.timestamp ?? Double.greatestFiniteMagnitude
-        let olderArchive = archiveBuckets.filter { $0.timestamp < earliestInMemoryTs }
-        let series = olderArchive + inMemorySeries
+        let olderArchive = archiveBuckets.filter { $0.timestamp >= cutoff90d && $0.timestamp < earliestInMemoryTs }
+        let recentInMemory = inMemorySeries.filter { $0.timestamp >= cutoff90d }
+        let series = olderArchive + recentInMemory
 
         guard !series.isEmpty else { return .zero }
 
-        // OLS regression helper over window: (timestamp, TBW)
+        // OLS regression helper over window: (timestamp, TBW), skipping !smartValid zero-TBW gaps
         func computeOlsSlope(windowSeconds: TimeInterval) -> Double {
-            let windowPoints = series.filter { (nowTs - $0.timestamp) <= windowSeconds }
-            guard windowPoints.count >= 2 else { return snapshot.dailyTerabytesWritten }
+            let windowPoints = series.filter { (nowTs - $0.timestamp) <= windowSeconds && $0.totalTerabytesWritten > 0 }
+            guard windowPoints.count >= 2,
+                  let first = windowPoints.first,
+                  let last = windowPoints.last,
+                  (last.timestamp - first.timestamp) >= 3600.0 else {
+                return snapshot.dailyTerabytesWritten
+            }
 
             var sumX: Double = 0.0
             var sumY: Double = 0.0
-            let t0 = windowPoints[0].timestamp
+            let t0 = first.timestamp
 
-            let xyPairs = windowPoints.map { p -> (Double, Double) in
-                let xDays = (p.timestamp - t0) / 86400.0
-                let y = p.totalTerabytesWritten
-                sumX += xDays
-                sumY += y
-                return (xDays, y)
+            for p in windowPoints {
+                sumX += (p.timestamp - t0) / 86400.0
+                sumY += p.totalTerabytesWritten
             }
 
-            let n = Double(xyPairs.count)
+            let n = Double(windowPoints.count)
             let meanX = sumX / n
             let meanY = sumY / n
 
             var numerator: Double = 0.0
             var denominator: Double = 0.0
 
-            for (x, y) in xyPairs {
-                let dx = x - meanX
-                let dy = y - meanY
+            for p in windowPoints {
+                let dx = ((p.timestamp - t0) / 86400.0) - meanX
+                let dy = p.totalTerabytesWritten - meanY
                 numerator += dx * dy
                 denominator += dx * dx
             }
@@ -232,18 +293,14 @@ final class TelemetryHistoryStore: @unchecked Sendable {
                 return max(0.0, slope)
             }
 
-            // Fallback: simple delta
-            if let first = windowPoints.first, let last = windowPoints.last, last.timestamp > first.timestamp {
-                let dtDays = (last.timestamp - first.timestamp) / 86400.0
-                return max(0.0, (last.totalTerabytesWritten - first.totalTerabytesWritten) / dtDays)
-            }
-            return snapshot.dailyTerabytesWritten
+            let dtDays = (last.timestamp - first.timestamp) / 86400.0
+            return max(0.0, (last.totalTerabytesWritten - first.totalTerabytesWritten) / dtDays)
         }
 
         let rolling7d = computeOlsSlope(windowSeconds: 7 * 86400)
         let rolling30d = computeOlsSlope(windowSeconds: 30 * 86400)
 
-        // Percentiles: p95 of write latency and temperature
+        // Percentiles: p95 of write latency and positive operating temperature
         let writeLatencies = series.map(\.avgWriteLatencyMs).sorted()
         let p95Lat: Double = {
             guard !writeLatencies.isEmpty else { return snapshot.avgWriteLatencyMs }
@@ -251,23 +308,31 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             return writeLatencies[idx]
         }()
 
-        let temps = series.map(\.temperatureCelsius).sorted()
+        let temps = series.map(\.temperatureCelsius).filter { $0 > 0 }.sorted()
         let p95Tmp: Int = {
             guard !temps.isEmpty else { return snapshot.temperatureCelsius }
             let idx = min(temps.count - 1, Int(Double(temps.count - 1) * 0.95))
             return temps[idx]
         }()
 
-        return RollingForecastMetrics(
+        let metrics = RollingForecastMetrics(
             rolling7dTBPerDay: rolling7d,
             rolling30dTBPerDay: rolling30d,
             p95WriteLatencyMs: p95Lat,
             p95TempCelsius: p95Tmp
         )
+        lock.lock()
+        forecastCacheByDriveKey[driveKey] = (latestTs, metrics)
+        lock.unlock()
+        return metrics
     }
 
-    private func updateArchiveBucketLocked(forKey key: String, point: TelemetryHistoryPoint) {
+    private func updateArchiveBucketLocked(forKey key: String, point: TelemetryHistoryPoint, nowTs: TimeInterval) {
         guard var buckets = archiveHourlyByDriveKey[key] else { return }
+        let cutoffTs = nowTs - (90.0 * 86400.0)
+        if let first = buckets.first, first.timestamp < cutoffTs {
+            buckets.removeAll { $0.timestamp < cutoffTs }
+        }
         let bucketHour = Int64(point.timestamp / 3600.0)
         if let last = buckets.last, Int64(last.timestamp / 3600.0) == bucketHour {
             buckets[buckets.count - 1] = point
@@ -277,25 +342,53 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         archiveHourlyByDriveKey[key] = buckets
     }
 
+    /// Reads a JSONL file as raw bytes and decodes line-by-line so one corrupt/non-UTF-8 byte never breaks the archive.
+    private static func readArchiveLinesLossy(atPath filePath: String) -> [Data] {
+        guard let rawData = try? Data(contentsOf: URL(fileURLWithPath: filePath)), !rawData.isEmpty else {
+            return []
+        }
+        var lines: [Data] = []
+        rawData.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            let count = rawBuf.count
+            var lineStart = 0
+            for i in 0..<count {
+                if base[i] == 0x0A { // '\n'
+                    if i > lineStart {
+                        lines.append(Data(bytes: base.advanced(by: lineStart), count: i - lineStart))
+                    }
+                    lineStart = i + 1
+                }
+            }
+            if lineStart < count {
+                lines.append(Data(bytes: base.advanced(by: lineStart), count: count - lineStart))
+            }
+        }
+        return lines
+    }
+
     private func loadArchiveHistoryLocked(for driveKey: String, nowTs: TimeInterval) -> [TelemetryHistoryPoint] {
-        if let cached = archiveHourlyByDriveKey[driveKey] {
+        let cutoffTs = nowTs - (90.0 * 86400.0)
+        if var cached = archiveHourlyByDriveKey[driveKey] {
+            if let first = cached.first, first.timestamp < cutoffTs {
+                cached.removeAll { $0.timestamp < cutoffTs }
+                archiveHourlyByDriveKey[driveKey] = cached
+            }
             return cached
         }
         let sanitizedKey = sanitizeArchiveKey(driveKey)
         let filePath = "\(archiveDirectoryPath)/\(sanitizedKey).jsonl"
-        guard let content = try? String(contentsOfFile: filePath, encoding: .utf8) else {
+        let rawLines = Self.readArchiveLinesLossy(atPath: filePath)
+        guard !rawLines.isEmpty else {
             archiveHourlyByDriveKey[driveKey] = []
             return []
         }
 
-        let cutoffTs = nowTs - (90.0 * 86400.0)
         let decoder = JSONDecoder()
         var byHour: [Int64: TelemetryHistoryPoint] = [:]
 
-        for line in content.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8),
-                  let point = try? decoder.decode(TelemetryHistoryPoint.self, from: data),
+        for lineData in rawLines {
+            guard let point = try? decoder.decode(TelemetryHistoryPoint.self, from: lineData),
                   point.timestamp >= cutoffTs else { continue }
             let bucket = Int64(point.timestamp / 3600.0)
             byHour[bucket] = point
@@ -321,7 +414,24 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         )
         lock.lock()
         defer { lock.unlock() }
+        updateArchiveBucketLocked(forKey: snapshot.driveKey, point: point, nowTs: snapshot.timestamp)
+        forecastCacheByDriveKey.removeValue(forKey: snapshot.driveKey)
         appendArchiveRecordLocked(snapshot: snapshot, point: point)
+    }
+
+    private static func withArchiveFileLock<T>(forArchivePath filePath: String, _ body: () -> T) -> T {
+        let lockPath = "\(filePath).lock"
+        let lockFd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        if lockFd >= 0 {
+            _ = flock(lockFd, LOCK_EX)
+        }
+        defer {
+            if lockFd >= 0 {
+                _ = flock(lockFd, LOCK_UN)
+                close(lockFd)
+            }
+        }
+        return body()
     }
 
     private func appendArchiveRecordLocked(snapshot: DiskHealthSnapshot, point: TelemetryHistoryPoint) {
@@ -333,28 +443,36 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         let filePath = "\(dir)/\(sanitizedKey).jsonl"
 
         let encoder = JSONEncoder()
-        guard let data = try? encoder.encode(point),
-              let jsonStr = String(data: data, encoding: .utf8),
-              let lineData = (jsonStr + "\n").data(using: .utf8) else { return }
+        guard var lineData = try? encoder.encode(point) else { return }
+        lineData.append(0x0A) // '\n'
 
-        let fd = open(filePath, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        if fd >= 0 {
-            _ = fchmod(fd, 0o600)
-            lineData.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return }
-                var written = 0
-                while written < rawBuf.count {
-                    let rc = write(fd, base.advanced(by: written), rawBuf.count - written)
-                    if rc > 0 {
-                        written += rc
-                    } else if rc < 0 && errno == EINTR {
-                        continue
-                    } else {
-                        break
+        Self.withArchiveFileLock(forArchivePath: filePath) {
+            let fd = open(filePath, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            if fd >= 0 {
+                _ = fchmod(fd, 0o600)
+                let startOffset = lseek(fd, 0, SEEK_END)
+                var wroteAll = true
+                lineData.withUnsafeBytes { rawBuf in
+                    guard let base = rawBuf.baseAddress else { return }
+                    var written = 0
+                    while written < rawBuf.count {
+                        let rc = write(fd, base.advanced(by: written), rawBuf.count - written)
+                        if rc > 0 {
+                            written += rc
+                        } else if rc < 0 && errno == EINTR {
+                            continue
+                        } else {
+                            wroteAll = false
+                            break
+                        }
                     }
                 }
+                if !wroteAll && startOffset >= 0 {
+                    // Roll back partial JSON fragment so archive never corrupts adjacent records
+                    _ = ftruncate(fd, startOffset)
+                }
+                close(fd)
             }
-            close(fd)
         }
 
         let lastPrune = lastPruneAttemptByKey[snapshot.driveKey] ?? 0
@@ -363,45 +481,68 @@ final class TelemetryHistoryStore: @unchecked Sendable {
            let size = attrs[.size] as? UInt64,
            size > 512 * 1024 {
             lastPruneAttemptByKey[snapshot.driveKey] = snapshot.timestamp
-            pruneArchiveFileIfNeeded(filePath: filePath, nowTs: snapshot.timestamp, minSizeBytes: 128 * 1024)
+            let targetFile = filePath
+            let ts = snapshot.timestamp
+            // Offload heavy archive rewrite onto serial prune queue off TelemetryHistoryStore.lock and engineLock
+            archivePruneQueue.async { [weak self] in
+                self?.pruneArchiveFileIfNeeded(filePath: targetFile, nowTs: ts, minSizeBytes: 128 * 1024)
+            }
         }
     }
 
     /// Prunes JSONL archive entries older than 90 days and writes back atomically with 0600 permissions.
     func pruneArchiveFileIfNeeded(filePath: String, nowTs: TimeInterval, minSizeBytes: UInt64 = 128 * 1024) {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: filePath),
-              let size = attrs[.size] as? UInt64, size > minSizeBytes else { return }
+        Self.withArchiveFileLock(forArchivePath: filePath) {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: filePath),
+                  let size = attrs[.size] as? UInt64, size > minSizeBytes else { return }
 
-        guard let content = try? String(contentsOfFile: filePath, encoding: .utf8) else { return }
-        let cutoffTs = nowTs - (90.0 * 86400.0)
-        var keptLines: [String] = []
-        let decoder = JSONDecoder()
+            let rawLines = Self.readArchiveLinesLossy(atPath: filePath)
+            guard !rawLines.isEmpty else { return }
 
-        for line in content.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { continue }
-            if let point = try? decoder.decode(TelemetryHistoryPoint.self, from: data) {
-                if point.timestamp >= cutoffTs {
-                    keptLines.append(trimmed)
+            let cutoffTs = nowTs - (90.0 * 86400.0)
+            var keptData = Data()
+            keptData.reserveCapacity(Int(min(size, 2 * 1024 * 1024)))
+            var keptCount = 0
+            let decoder = JSONDecoder()
+
+            for lineData in rawLines {
+                if let point = try? decoder.decode(TelemetryHistoryPoint.self, from: lineData),
+                   point.timestamp >= cutoffTs {
+                    keptData.append(lineData)
+                    keptData.append(0x0A)
+                    keptCount += 1
                 }
             }
-        }
 
-        let compacted = keptLines.joined(separator: "\n") + (keptLines.isEmpty ? "" : "\n")
-        if let compactedData = compacted.data(using: .utf8) {
-            _ = AtomicFileWriter.writeRestricted(data: compactedData, toPath: filePath, permissions: 0o600)
+            // Skip disk rewrite when zero entries expired and no malformed lines were dropped
+            guard keptCount < rawLines.count else { return }
+            _ = AtomicFileWriter.writeRestricted(data: keptData, toPath: filePath, permissions: 0o600)
         }
     }
 
     /// Clears stored history for testing or user reset.
     func clearAll(persistToDisk: Bool = true) {
+        if persistToDisk {
+            // Drain any in-flight background archive prunes so deleted JSONL files are never resurrected
+            archivePruneQueue.sync {}
+        }
         lock.lock()
         defer { lock.unlock() }
         container = TelemetryHistoryContainer()
         archiveHourlyByDriveKey.removeAll()
+        forecastCacheByDriveKey.removeAll()
         lastPruneAttemptByKey.removeAll()
         if persistToDisk {
             saveLocked()
+            let dir = archiveDirectoryPath
+            if let files = try? FileManager.default.contentsOfDirectory(atPath: dir) {
+                for file in files where file.hasSuffix(".jsonl") {
+                    let fullPath = "\(dir)/\(file)"
+                    Self.withArchiveFileLock(forArchivePath: fullPath) {
+                        try? FileManager.default.removeItem(atPath: fullPath)
+                    }
+                }
+            }
         }
     }
 

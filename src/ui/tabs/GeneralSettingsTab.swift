@@ -25,9 +25,8 @@ struct GeneralSettingsTab: View {
                         Toggle("", isOn: Binding(
                             get: { configMgr.config.monitorAllDisks },
                             set: { val in
-                                configMgr.setMonitorAllDisks(val)
                                 DispatchQueue.global(qos: .userInitiated).async {
-                                    _ = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false)
+                                    configMgr.setMonitorAllDisks(val)
                                 }
                             }
                         ))
@@ -49,12 +48,14 @@ struct GeneralSettingsTab: View {
                                     return "auto"
                                 },
                                 set: { (newVal: String) in
-                                    if newVal == "auto" {
-                                        DiskHealthMonitor.shared.setMonitoredTarget(volumePath: nil, deviceQuery: nil)
-                                    } else if newVal.hasPrefix("/") {
-                                        DiskHealthMonitor.shared.setMonitoredTarget(volumePath: newVal, deviceQuery: nil)
-                                    } else {
-                                        DiskHealthMonitor.shared.setMonitoredTarget(volumePath: nil, deviceQuery: newVal)
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        if newVal == "auto" {
+                                            DiskHealthMonitor.shared.setMonitoredTarget(volumePath: nil, deviceQuery: nil)
+                                        } else if newVal.hasPrefix("/") {
+                                            DiskHealthMonitor.shared.setMonitoredTarget(volumePath: newVal, deviceQuery: nil)
+                                        } else {
+                                            DiskHealthMonitor.shared.setMonitoredTarget(volumePath: nil, deviceQuery: newVal)
+                                        }
                                     }
                                 }
                             )) {
@@ -100,7 +101,7 @@ struct GeneralSettingsTab: View {
                         subtitle: "S.M.A.R.T. & I/O telemetry refresh rate",
                         value: Binding(
                             get: { configMgr.config.pollIntervalSeconds },
-                            set: { val in configMgr.updateConfig { $0.pollIntervalSeconds = val } }
+                            set: { val in viewModel.scheduleDebouncedConfigUpdate { $0.pollIntervalSeconds = val } }
                         ),
                         range: 10...300,
                         step: 5,
@@ -179,7 +180,9 @@ struct GeneralSettingsTab: View {
             .padding(8)
         }
         .onAppear {
-            viewModel.refreshDiskList()
+            if viewModel.availableDisks.isEmpty {
+                viewModel.refreshDiskList()
+            }
             viewModel.checkLaunchAgent()
         }
     }

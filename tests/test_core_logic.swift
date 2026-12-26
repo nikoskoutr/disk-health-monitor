@@ -4677,6 +4677,186 @@ struct CoreLogicTestRunner {
             assertTrue(false, "Test 68 threw unexpected error: \(error)")
         }
 
+        // ====================================================================
+        // Test 69: End-to-End Code Review Hardening Regressions
+        // ====================================================================
+        do {
+            print("=== Swift Unit Test 69: End-to-End Code Review Hardening Regressions ===")
+
+            // 69a. Resilient decodeIfPresent for legacy ActionRule & DiskHealthSnapshot payloads
+            let legacyRuleJSON = """
+            {"name":"Legacy Thermal Rule","triggerMetric":"TEMP_CELSIUS","thresholdValue":55,"cooldownSeconds":9999999,"actionType":"SEND_NOTIFICATION"}
+            """.data(using: .utf8)!
+            let decodedRule = try JSONDecoder().decode(ActionRule.self, from: legacyRuleJSON)
+            assertTrue(decodedRule.name == "Legacy Thermal Rule", "Legacy ActionRule name must decode")
+            assertTrue(decodedRule.cooldownSeconds <= 604_800, "Legacy ActionRule cooldown must clamp to <= 604800s, got \(decodedRule.cooldownSeconds)")
+            assertTrue(decodedRule.scope == .allDrives, "Legacy ActionRule missing scope must default to .allDrives")
+
+            let legacySnapJSON = """
+            {"timestamp":1700000000,"productName":"LegacySSD","bsdName":"disk9","serialNumber":"LEG123","overallSeverity":"HEALTHY","healthScore":100}
+            """.data(using: .utf8)!
+            let decodedSnap = try JSONDecoder().decode(DiskHealthSnapshot.self, from: legacySnapJSON)
+            assertTrue(decodedSnap.productName == "LegacySSD" && decodedSnap.driveKey == "LEG123", "Legacy DiskHealthSnapshot must decode with synthesized driveKey")
+            assertTrue(decodedSnap.damagedExtents.isEmpty && decodedSnap.apfsContainer == nil, "Legacy DiskHealthSnapshot missing optional collections must default cleanly")
+
+            // 69b. Exact redacted placeholder check & non-finite Double sanitization
+            assertTrue(ConfigManager.isRealSecretToken("123456:myProtectedSecretToken"), "Real secret containing substring 'Protected' must be treated as real secret")
+            assertTrue(!ConfigManager.isRealSecretToken("•••••••• (Protected)"), "Exact redacted placeholder must not be treated as real secret")
+            assertTrue(!ConfigManager.isRealSecretToken("REDACTED_IN_KEYCHAIN"), "Keychain marker must not be treated as real secret")
+
+            var nanCfg = DiskHealthConfig()
+            nanCfg.pollIntervalSeconds = Double.nan
+            nanCfg.alertCooldownSeconds = Double.infinity
+            nanCfg.diskUsedWarningPercent = Double.nan
+            nanCfg.diskUsedCriticalPercent = Double.infinity
+            nanCfg.minFreeSpaceWarningGB = -Double.infinity
+            nanCfg.minFreeSpaceCriticalGB = Double.nan
+            nanCfg.scheduledVerifyIntervalHours = -5
+            let sanitizedNanCfg = nanCfg.validated()
+            assertTrue(sanitizedNanCfg.pollIntervalSeconds.isFinite && sanitizedNanCfg.alertCooldownSeconds.isFinite, "validated() must sanitize NaN/Inf timing fields")
+            assertTrue(sanitizedNanCfg.diskUsedWarningPercent.isFinite && sanitizedNanCfg.diskUsedCriticalPercent.isFinite, "validated() must sanitize NaN/Inf disk space thresholds")
+            assertTrue(sanitizedNanCfg.diskUsedWarningPercent < sanitizedNanCfg.diskUsedCriticalPercent, "validated() must maintain warn < crit after NaN sanitization")
+            assertTrue(sanitizedNanCfg.minFreeSpaceWarningGB.isFinite && sanitizedNanCfg.minFreeSpaceCriticalGB.isFinite, "validated() must sanitize NaN/Inf free-space GB thresholds")
+            assertTrue(sanitizedNanCfg.scheduledVerifyIntervalHours == 0, "validated() must clamp negative scheduledVerifyIntervalHours to 0")
+
+            // 69c. SubprocessRunner keeps STDIN open (/dev/null) and decodes truncated UTF-8 safely
+            let catRes = SubprocessRunner.run(executable: "/bin/cat", arguments: [], timeoutSeconds: 3.0)
+            assertTrue(catRes.exitCode == 0 && !catRes.timedOut, "/bin/cat with /dev/null stdin must exit 0 cleanly, got exit=\(catRes.exitCode)")
+            let utf8Res = SubprocessRunner.run(
+                executable: "/usr/bin/printf",
+                arguments: ["hello\\360\\237"],
+                timeoutSeconds: 3.0
+            )
+            assertTrue(utf8Res.exitCode == 0 && utf8Res.stdout.hasPrefix("hello"), "Truncated multi-byte UTF-8 stdout must decode lossily instead of empty, got '\(utf8Res.stdout)'")
+
+            // 69d. ParallelDriveProber never quarantines internal '/' even on timeout
+            ParallelDriveProber.shared.clearQuarantinedMount("/")
+            let slowMock = MockTelemetryProvider()
+            slowMock.filesystemMetrics = FilesystemMountMetrics(
+                isMounted: true, mountPoint: "/", filesystemType: "apfs", isReadOnly: false,
+                totalBytes: 500_000_000_000, freeBytes: 250_000_000_000, purgeableBytes: 0, usedBytes: 250_000_000_000, usedPercent: 50.0
+            )
+            let rootProbe = ParallelDriveProber.shared.probeAll(
+                targets: [DriveProbeTarget(driveKey: "rootDisk69", mountPath: "/", isInternal: true, runCanary: false)],
+                forceCanary: false,
+                isSystemSleeping: false,
+                nowTs: Date().timeIntervalSince1970,
+                timeoutSeconds: 2.0,
+                telemetry: slowMock
+            )
+            assertTrue(rootProbe["rootDisk69"]?.isQuarantined == false && rootProbe["rootDisk69"]?.fsMetrics.isMounted == true, "Internal root '/' probe must succeed without quarantine")
+
+            // 69e. OpenMetricsServer 503 on nil snapshot, RFC 9110 HEAD, and gated non-SMART/unmounted gauges
+            let monitor = DiskHealthMonitor.shared
+            monitor.clearCurrentSnapshotForTesting()
+            let status503 = OpenMetricsServer.shared.routeRequest("GET /status.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            assertTrue(status503.hasPrefix("HTTP/1.1 503 Service Unavailable\r\n"), "/status.json must return 503 when snapshot is nil, got: \(status503.prefix(60))")
+
+            let headHealthz = OpenMetricsServer.shared.routeRequest("HEAD /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            let headParts = headHealthz.components(separatedBy: "\r\n\r\n")
+            assertTrue(headHealthz.hasPrefix("HTTP/1.1 200 OK\r\n"), "HEAD /healthz must return 200 OK")
+            assertTrue(headParts.count == 2 && headParts[1].isEmpty, "HEAD /healthz must return empty body")
+            assertTrue(!headParts[0].contains("Content-Length: 0\r\n"), "HEAD /healthz must preserve real Content-Length header")
+
+            let mock69 = MockTelemetryProvider()
+            var hw69 = DiskHardwareMetrics()
+            hw69.found = true
+            hw69.isInternal = false
+            hw69.isRemovable = true
+            hw69.smartValid = false
+            hw69.temperatureCelsius = 0
+            hw69.statsValid = false
+            _ = "RawEnclosure".withCString { strlcpy(&hw69.productName.0, $0, 128) }
+            _ = "disk69".withCString { strlcpy(&hw69.bsdName.0, $0, 32) }
+            _ = "NOSMART69".withCString { strlcpy(&hw69.serialNumber.0, $0, 64) }
+            _ = "USB".withCString { strlcpy(&hw69.interconnectType.0, $0, 64) }
+            mock69.hardwareMetrics = hw69
+            mock69.filesystemMetrics = FilesystemMountMetrics(
+                isMounted: false, mountPoint: "", filesystemType: "", isReadOnly: false,
+                totalBytes: 0, freeBytes: 0, purgeableBytes: 0, usedBytes: 0, usedPercent: 0
+            )
+            let savedCfg69 = ConfigManager.shared.currentConfig
+            defer {
+                ConfigManager.shared.updateConfig { cfg in
+                    cfg.monitorAllDisks = savedCfg69.monitorAllDisks
+                    cfg.targetDeviceQuery = savedCfg69.targetDeviceQuery
+                    cfg.targetVolumePath = savedCfg69.targetVolumePath
+                }
+            }
+            ConfigManager.shared.updateConfig { cfg in
+                cfg.monitorAllDisks = false
+                cfg.targetDeviceQuery = "disk69"
+                cfg.targetVolumePath = nil
+            }
+            _ = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, persistState: false, telemetryProvider: mock69)
+            let metrics69 = OpenMetricsServer.shared.generatePrometheusMetrics()
+            assertTrue(metrics69.contains("disk_health_score{"), "OpenMetrics must emit health score for drive")
+            assertTrue(metrics69.contains("drive_key=\"NOSMART69\""), "OpenMetrics must include drive_key label")
+            assertTrue(!metrics69.contains("disk_temperature_celsius{drive_key=\"NOSMART69\""), "OpenMetrics must omit bogus 0C temperature gauge when !hasTemperature")
+            assertTrue(!metrics69.contains("disk_life_remaining_percent{drive_key=\"NOSMART69\""), "OpenMetrics must omit SMART wear gauge when !smartValid")
+            assertTrue(!metrics69.contains("disk_capacity_total_bytes{drive_key=\"NOSMART69\""), "OpenMetrics must omit capacity gauges when !isMounted")
+
+            // 69f. AlertCoordinator recovery cooldown purge preserves DAILY_DIGEST while clearing expired issue cooldowns
+            var recState = DiskPersistentState()
+            let now69 = Date().timeIntervalSince1970
+            let key69 = "REC_DIGEST_69"
+            recState.dailySummaryEnabled = false
+            recState.lastAlertTimestampByCode["\(key69):DAILY_DIGEST"] = now69 - 3600.0
+            recState.lastAlertTimestampByCode["\(key69):TEMP_WARNING"] = now69 - 3600.0
+            recState.updateDriveState(key: key69) { d in
+                d.lastNotifiedSeverity = HealthSeverity.warning.rawValue
+                d.consecutiveHealthyPolls = 1
+            }
+            var hwRec69 = DiskHardwareMetrics()
+            hwRec69.found = true
+            hwRec69.smartValid = true
+            hwRec69.temperatureCelsius = 30
+            _ = "disk69".withCString { strlcpy(&hwRec69.bsdName.0, $0, 32) }
+            _ = key69.withCString { strlcpy(&hwRec69.serialNumber.0, $0, 64) }
+            let healthyRecSnap = try JSONDecoder().decode(
+                DiskHealthSnapshot.self,
+                from: """
+                {"timestamp":\(now69),"driveKey":"\(key69)","productName":"HealthySSD","bsdName":"disk69","serialNumber":"\(key69)","smartValid":true,"temperatureCelsius":30,"overallSeverity":"HEALTHY","healthScore":100}
+                """.data(using: .utf8)!
+            )
+            var recCfg = DiskHealthConfig()
+            recCfg.enableNativeNotifications = false
+            recCfg.telegramBotToken = ""
+            recCfg.webhookUrl = ""
+            recCfg.alertScriptPath = ""
+            _ = AlertCoordinator.shared.processAlertsAndDigestLocked(
+                snapshot: healthyRecSnap,
+                rawMetrics: hwRec69,
+                driveKey: key69,
+                state: &recState,
+                config: recCfg
+            )
+            assertTrue(recState.lastAlertTimestampByCode["\(key69):DAILY_DIGEST"] != nil, "Recovery cooldown purge must preserve DAILY_DIGEST timestamp")
+            assertTrue(recState.lastAlertTimestampByCode["\(key69):TEMP_WARNING"] == nil, "Recovery cooldown purge must clear expired issue cooldown")
+
+            // 69g. OpenFileBlockerInspector.unmountVolume refuses empty, '/', and flag-prefixed paths
+            let emptyUnmount = OpenFileBlockerInspector.shared.unmountVolume(mountPath: "")
+            let rootUnmount = OpenFileBlockerInspector.shared.unmountVolume(mountPath: "/")
+            let flagUnmount = OpenFileBlockerInspector.shared.unmountVolume(mountPath: "-force")
+            assertTrue(emptyUnmount.exitCode != 0 && rootUnmount.exitCode != 0 && flagUnmount.exitCode != 0, "unmountVolume must reject empty, '/', and flag-prefixed mount paths")
+
+            // 69h. DiagnosticExporter HTML escaping (including quotes) & readLastLogLines mid-line boundary drop
+            let escapedDoc = DiagnosticExporter.escapeHTML("<a title=\"x\" data-k='y'>&</a>")
+            assertTrue(escapedDoc.contains("&quot;") && escapedDoc.contains("&#39;") && escapedDoc.contains("&amp;") && escapedDoc.contains("&lt;") && escapedDoc.contains("&gt;"), "DiagnosticExporter.escapeHTML must escape all 5 HTML entities")
+            assertTrue(TelegramNotifier.shared.escapeHTML("it's <ok>") == "it's &lt;ok&gt;", "TelegramNotifier.escapeHTML must preserve single quotes")
+
+            let tmpLog69 = (NSTemporaryDirectory() as NSString).appendingPathComponent("dhm_logtail69_\(UUID().uuidString).log")
+            defer { try? FileManager.default.removeItem(atPath: tmpLog69) }
+            let longPrefix = String(repeating: "A", count: 70_000) + "\nLINE_ONE\nLINE_TWO\n"
+            try longPrefix.write(toFile: tmpLog69, atomically: true, encoding: .utf8)
+            let tailed = DiagnosticExporter.readLastLogLines(path: tmpLog69, maxLines: 5, maxTailBytes: 64)
+            assertTrue(tailed == ["LINE_ONE", "LINE_TWO"], "readLastLogLines must drop truncated mid-line prefix cleanly, got \(tailed)")
+
+            print("  [OK] End-to-End Code Review Hardening Regressions (69a-69h) verified")
+        } catch {
+            assertTrue(false, "Test 69 threw unexpected error: \(error)")
+        }
+
         print("✅ All Swift Core Logic Unit Tests Passed!")
     }
 }

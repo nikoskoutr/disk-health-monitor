@@ -13,6 +13,7 @@ import AppKit
 struct NotificationsSettingsTab: View {
     @ObservedObject var configMgr: ConfigManager
     @ObservedObject var viewModel: SettingsViewModel
+    @ObservedObject var monitor: DiskHealthMonitor
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -206,8 +207,8 @@ struct NotificationsSettingsTab: View {
                         .frame(width: 175, alignment: .leading)
 
                         TextField("e.g. 123456789 or -100...", text: Binding(
-                            get: { configMgr.config.telegramChatId.isEmpty ? configMgr.resolvedTelegramChatId : configMgr.config.telegramChatId },
-                            set: { val in configMgr.updateConfig { $0.telegramChatId = val } }
+                            get: { viewModel.telegramChatIdText },
+                            set: { val in viewModel.updateTelegramChatId(val) }
                         ))
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12, design: .monospaced))
@@ -220,8 +221,8 @@ struct NotificationsSettingsTab: View {
                         subtitle: "Automatically send a silent daily status summary every morning at 09:00 local time."
                     ) {
                         Toggle("", isOn: Binding(
-                            get: { DiskHealthMonitor.shared.dailySummaryEnabled },
-                            set: { val in DiskHealthMonitor.shared.dailySummaryEnabled = val }
+                            get: { monitor.publishedDailySummaryEnabled },
+                            set: { val in monitor.setDailySummaryEnabledAsync(val) }
                         ))
                         .labelsHidden()
                         .toggleStyle(.switch)
@@ -245,7 +246,7 @@ struct NotificationsSettingsTab: View {
                             }
                             .padding(.horizontal, 4)
                         }
-                        .disabled(viewModel.isTestingTelegram || viewModel.botToken.isEmpty || configMgr.resolvedTelegramChatId.isEmpty)
+                        .disabled(viewModel.isTestingTelegram || viewModel.botToken.isEmpty || (viewModel.telegramChatIdText.isEmpty && configMgr.resolvedTelegramChatId.isEmpty))
                     }
 
                     if let result = viewModel.testResult {
@@ -343,8 +344,8 @@ struct NotificationsSettingsTab: View {
 
                         HStack(spacing: 6) {
                             TextField("/usr/local/bin/on-disk-alert.sh", text: Binding(
-                                get: { configMgr.config.alertScriptPath },
-                                set: { val in configMgr.updateConfig { $0.alertScriptPath = val } }
+                                get: { viewModel.alertScriptPathText },
+                                set: { val in viewModel.updateAlertScriptPath(val) }
                             ))
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
@@ -361,7 +362,7 @@ struct NotificationsSettingsTab: View {
                                     Text("Test")
                                 }
                             }
-                            .disabled(viewModel.isTestingAlertScript || configMgr.config.alertScriptPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(viewModel.isTestingAlertScript || viewModel.alertScriptPathText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
 
@@ -386,12 +387,10 @@ struct NotificationsSettingsTab: View {
             .padding(8)
         }
         .onAppear {
-            viewModel.botToken = configMgr.resolvedTelegramBotToken
-            viewModel.webhookUrl = configMgr.resolvedWebhookUrl
+            viewModel.syncEditableFieldsFromConfig()
         }
         .onDisappear {
-            viewModel.commitBotTokenNow(viewModel.botToken)
-            viewModel.commitWebhookUrlNow(viewModel.webhookUrl)
+            viewModel.flushPendingTextFieldCommitsAsync()
         }
     }
 }

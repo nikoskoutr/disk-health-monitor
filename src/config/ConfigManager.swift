@@ -81,18 +81,29 @@ struct DiskHealthConfig: Codable, Equatable {
 
     func validated() -> DiskHealthConfig {
         var v = self
-        if v.pollIntervalSeconds < 5.0 { v.pollIntervalSeconds = 5.0 }
-        if v.alertCooldownSeconds < 0.0 { v.alertCooldownSeconds = 0.0 }
+        if !v.pollIntervalSeconds.isFinite || v.pollIntervalSeconds < 5.0 { v.pollIntervalSeconds = 30.0 }
+        v.pollIntervalSeconds = max(5.0, min(v.pollIntervalSeconds, 86_400.0))
+        if !v.alertCooldownSeconds.isFinite || v.alertCooldownSeconds < 0.0 { v.alertCooldownSeconds = 3600.0 }
+        v.alertCooldownSeconds = min(v.alertCooldownSeconds, 604_800.0)
+        v.scheduledVerifyIntervalHours = max(0, min(v.scheduledVerifyIntervalHours, 8760))
         v.tempWarningCelsius = max(20, min(v.tempWarningCelsius, 110))
         v.tempCriticalCelsius = max(v.tempWarningCelsius + 1, min(v.tempCriticalCelsius, 120))
+        if !v.diskUsedWarningPercent.isFinite { v.diskUsedWarningPercent = 85.0 }
         v.diskUsedWarningPercent = max(10.0, min(v.diskUsedWarningPercent, 98.0))
+        if !v.diskUsedCriticalPercent.isFinite { v.diskUsedCriticalPercent = 93.0 }
         v.diskUsedCriticalPercent = max(v.diskUsedWarningPercent + 1.0, min(v.diskUsedCriticalPercent, 99.9))
+        if !v.minFreeSpaceWarningGB.isFinite { v.minFreeSpaceWarningGB = 30.0 }
         v.minFreeSpaceWarningGB = max(1.0, v.minFreeSpaceWarningGB)
+        if !v.minFreeSpaceCriticalGB.isFinite { v.minFreeSpaceCriticalGB = 15.0 }
         v.minFreeSpaceCriticalGB = max(0.5, min(v.minFreeSpaceCriticalGB, v.minFreeSpaceWarningGB - 0.5))
         v.metricsServerPort = max(1024, min(v.metricsServerPort, 65535))
         for i in v.actionRules.indices {
             v.actionRules[i].requiredConsecutivePolls = max(1, min(v.actionRules[i].requiredConsecutivePolls, 20))
-            v.actionRules[i].cooldownSeconds = max(60.0, min(v.actionRules[i].cooldownSeconds, 604_800.0))
+            let cd = v.actionRules[i].cooldownSeconds
+            v.actionRules[i].cooldownSeconds = max(60.0, min(cd.isFinite ? cd : 1800.0, 604_800.0))
+            if !v.actionRules[i].thresholdValue.isFinite {
+                v.actionRules[i].thresholdValue = 0.0
+            }
         }
         return v
     }
@@ -137,17 +148,9 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
     }
 
     var config: DiskHealthConfig {
-        get {
-            configLock.lock()
-            defer { configLock.unlock() }
-            return _config
-        }
-        set {
-            configLock.lock()
-            _config = newValue
-            configLock.unlock()
-            notifyObjectWillChangeOnMain()
-        }
+        configLock.lock()
+        defer { configLock.unlock() }
+        return _config
     }
 
     private func notifyObjectWillChangeOnMain() {
@@ -180,8 +183,9 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
                 self.configDir = userConfig
             }
         }
-        try? FileManager.default.createDirectory(atPath: self.configDir, withIntermediateDirectories: true)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: self.configDir)
+        let dirAttrs: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        try? FileManager.default.createDirectory(atPath: self.configDir, withIntermediateDirectories: true, attributes: dirAttrs)
+        try? FileManager.default.setAttributes(dirAttrs, ofItemAtPath: self.configDir)
         SecretStore.shared.configDir = self.configDir
 
         // 2. Resolve State and Logs Directory
@@ -192,29 +196,38 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
             self.stateDir = self.configDir
             self.logsDir = "\(self.configDir)/logs"
         }
-        try? FileManager.default.createDirectory(atPath: self.logsDir, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(atPath: self.stateDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: self.logsDir, withIntermediateDirectories: true, attributes: dirAttrs)
+        try? FileManager.default.createDirectory(atPath: self.stateDir, withIntermediateDirectories: true, attributes: dirAttrs)
 
-        // 3. Load JSON configuration
+        // 3. Load JSON configuration (preserve corrupt backup rather than silently wiping user config)
         var loadedConfig = DiskHealthConfig()
         let configPath = "\(self.configDir)/config.json"
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
-           let decoded = try? JSONDecoder().decode(DiskHealthConfig.self, from: data) {
-            loadedConfig = decoded.validated()
+        if FileManager.default.fileExists(atPath: configPath) {
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)) {
+                if let decoded = try? JSONDecoder().decode(DiskHealthConfig.self, from: data) {
+                    loadedConfig = decoded.validated()
+                } else {
+                    let backupPath = "\(configPath).corrupt.\(Int(Date().timeIntervalSince1970))"
+                    _ = AtomicFileWriter.writeRestricted(data: data, toPath: backupPath, permissions: 0o600)
+                    fputs("Warning: Failed to decode \(configPath); preserved backup at \(backupPath)\n", stderr)
+                }
+            }
         }
         SecretStore.shared.useKeychainOptIn = loadedConfig.useKeychainStorage
 
-        // 4. Migrate plaintext Telegram Bot Token & Webhook URL into SecretStore
+        // 4. Migrate plaintext Telegram Bot Token & Webhook URL into SecretStore (only redact if secret write succeeded)
         var needsResave = false
         if ConfigManager.isRealSecretToken(loadedConfig.telegramBotToken) {
-            _ = SecretStore.shared.setSecret(loadedConfig.telegramBotToken, forKey: "telegramBotToken", allowInteractiveKeychain: false)
-            loadedConfig.telegramBotToken = "REDACTED_IN_KEYCHAIN"
-            needsResave = true
+            if SecretStore.shared.setSecret(loadedConfig.telegramBotToken, forKey: "telegramBotToken", allowInteractiveKeychain: false) {
+                loadedConfig.telegramBotToken = "REDACTED_IN_KEYCHAIN"
+                needsResave = true
+            }
         }
         if ConfigManager.isRealSecretToken(loadedConfig.webhookUrl) {
-            _ = SecretStore.shared.setSecret(loadedConfig.webhookUrl, forKey: "webhookUrl", allowInteractiveKeychain: false)
-            loadedConfig.webhookUrl = "REDACTED_IN_KEYCHAIN"
-            needsResave = true
+            if SecretStore.shared.setSecret(loadedConfig.webhookUrl, forKey: "webhookUrl", allowInteractiveKeychain: false) {
+                loadedConfig.webhookUrl = "REDACTED_IN_KEYCHAIN"
+                needsResave = true
+            }
         }
         if needsResave {
             ConfigManager.saveSanitizedConfigFile(loadedConfig, path: configPath)
@@ -232,23 +245,23 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         // 6. Apply Environment variables
         self._config = ConfigManager.applyEnvironmentVariables(into: dotConfig).validated()
 
-        // Enforce 0600 on config.json if it exists
-        if FileManager.default.fileExists(atPath: configPath) {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configPath)
+        // Enforce 0600 on config.json via O_NOFOLLOW fchmod (symlink-safe)
+        let cfgFd = open(configPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if cfgFd >= 0 {
+            fchmod(cfgFd, 0o600)
+            close(cfgFd)
         }
     }
 
     var currentConfig: DiskHealthConfig {
-        configLock.lock()
-        defer { configLock.unlock() }
-        return _config
+        config
     }
 
-    private static func isRealSecretToken(_ token: String) -> Bool {
+    static func isRealSecretToken(_ token: String) -> Bool {
         return !token.isEmpty &&
                token != "REDACTED_IN_KEYCHAIN" &&
                token != "Stored in Keychain" &&
-               !token.contains("Protected")
+               token != "•••••••• (Protected)"
     }
 
     var resolvedTelegramBotToken: String {
@@ -319,6 +332,50 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         return (res, tok, chat)
     }
 
+    /// Opens a file with O_NOFOLLOW, verifies regular-file ownership/mode via fstat (TOCTOU-safe), and reads its UTF-8 content.
+    private static func readSecureUserOwnedTextFile(atPath path: String, maxBytes: Int = 262_144) -> String? {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { return nil }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        let uid = getuid()
+        guard st.st_uid == uid || st.st_uid == 0 else { return nil }
+        guard (st.st_mode & 0o022) == 0 else { return nil }
+        guard st.st_size >= 0 && st.st_size <= off_t(maxBytes) else { return nil }
+
+        var data = Data()
+        data.reserveCapacity(Int(st.st_size))
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while data.count < maxBytes {
+            let n = read(fd, &buf, min(buf.count, maxBytes - data.count))
+            if n > 0 {
+                data.append(buf, count: n)
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func parseDotEnvValue(_ rawValue: String) -> String {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return "" }
+        if (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"") && trimmed.count >= 2) ||
+           (trimmed.hasPrefix("'") && trimmed.hasSuffix("'") && trimmed.count >= 2) {
+            return String(trimmed.dropFirst().dropLast())
+        }
+        // Strip unquoted inline comment starting with " #" or "\t#"
+        if let commentRange = trimmed.range(of: " #") ?? trimmed.range(of: "\t#") {
+            return trimmed[..<commentRange.lowerBound].trimmingCharacters(in: .whitespaces)
+        }
+        return trimmed
+    }
+
     static func loadDotEnvWithWebhook(into cfg: DiskHealthConfig, configDir: String) -> (DiskHealthConfig, String?, String?, String?) {
         var result = cfg
         var foundToken: String? = nil
@@ -337,18 +394,19 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
 
         var dotEnvMap: [String: String] = [:]
         for path in searchPaths {
-            guard FileManager.default.fileExists(atPath: path),
-                  ConfigManager.isSecureUserOwnedFile(atPath: path),
-                  let content = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+            guard let content = readSecureUserOwnedTextFile(atPath: path) else { continue }
 
             for rawLine in content.components(separatedBy: .newlines) {
-                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                var line = rawLine.trimmingCharacters(in: .whitespaces)
                 if line.isEmpty || line.hasPrefix("#") { continue }
+                if line.hasPrefix("export ") {
+                    line = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                }
                 let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
                 if parts.count == 2 {
                     let key = parts[0].trimmingCharacters(in: .whitespaces)
-                    let val = parts[1].trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                    if !val.isEmpty {
+                    let val = parseDotEnvValue(parts[1])
+                    if !key.isEmpty && !val.isEmpty {
                         dotEnvMap[key] = val
                     }
                 }
@@ -388,18 +446,17 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         if let v = map["SCHEDULED_VERIFY_INTERVAL_HOURS"], let val = Int(v), val >= 0 {
             result.scheduledVerifyIntervalHours = val
         }
-        if let v = map["POLL_INTERVAL_SECONDS"], let val = TimeInterval(v), val >= 5.0 { result.pollIntervalSeconds = val }
-        if let v = map["ALERT_COOLDOWN_SECONDS"], let val = TimeInterval(v), val >= 0.0 { result.alertCooldownSeconds = val }
+        if let v = map["POLL_INTERVAL_SECONDS"], let val = TimeInterval(v), val.isFinite, val >= 5.0 { result.pollIntervalSeconds = val }
+        if let v = map["ALERT_COOLDOWN_SECONDS"], let val = TimeInterval(v), val.isFinite, val >= 0.0 { result.alertCooldownSeconds = val }
         if let v = map["MIN_EXPECTED_USB_SPEED_BPS"], let val = UInt64(v) { result.minExpectedUsbSpeedBps = val }
         if let v = map["TELEGRAM_CHAT_ID"], !v.isEmpty { result.telegramChatId = v }
-        if let v = map["WEBHOOK_URL"], !v.isEmpty { result.webhookUrl = v }
         if let v = map["ALERT_SCRIPT_PATH"], !v.isEmpty { result.alertScriptPath = v }
         if let v = map["TEMP_WARNING_CELSIUS"], let val = Int(v) { result.tempWarningCelsius = val }
         if let v = map["TEMP_CRITICAL_CELSIUS"], let val = Int(v) { result.tempCriticalCelsius = val }
-        if let v = map["DISK_USED_WARNING_PERCENT"], let val = Double(v) { result.diskUsedWarningPercent = val }
-        if let v = map["DISK_USED_CRITICAL_PERCENT"], let val = Double(v) { result.diskUsedCriticalPercent = val }
-        if let v = map["MIN_FREE_SPACE_CRITICAL_GB"], let val = Double(v) { result.minFreeSpaceCriticalGB = val }
-        if let v = map["MIN_FREE_SPACE_WARNING_GB"], let val = Double(v) { result.minFreeSpaceWarningGB = val }
+        if let v = map["DISK_USED_WARNING_PERCENT"], let val = Double(v), val.isFinite { result.diskUsedWarningPercent = val }
+        if let v = map["DISK_USED_CRITICAL_PERCENT"], let val = Double(v), val.isFinite { result.diskUsedCriticalPercent = val }
+        if let v = map["MIN_FREE_SPACE_CRITICAL_GB"], let val = Double(v), val.isFinite { result.minFreeSpaceCriticalGB = val }
+        if let v = map["MIN_FREE_SPACE_WARNING_GB"], let val = Double(v), val.isFinite { result.minFreeSpaceWarningGB = val }
         if let v = map["DISK_HEALTH_METRICS_SERVER"], !v.isEmpty {
             result.metricsServerEnabled = parseBoolFlag(v)
         }
@@ -421,6 +478,11 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         var next = self._config
         next.targetVolumePath = volumePath
         next.targetDeviceQuery = deviceQuery
+        // Explicit CLI target override scopes execution to that single target
+        if volumePath != nil || deviceQuery != nil {
+            next.monitorAllDisks = false
+            next.monitoredTargets = []
+        }
         self._config = next
         configLock.unlock()
         notifyObjectWillChangeOnMain()
@@ -477,38 +539,54 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         }
     }
 
-    func updateConfig(_ updater: (inout DiskHealthConfig) -> Void) {
+    /// Persists the current in-memory `persistedConfig` to `config.json` (used after debounced UI edits).
+    func persistCurrentConfig() {
         configLock.lock()
+        let toSave = self.persistedConfig
+        saveConfigLocked(toSave)
+        configLock.unlock()
+    }
+
+    func updateConfig(persist: Bool = true, _ updater: (inout DiskHealthConfig) -> Void) {
+        configLock.lock()
+        let prevBotToken = self.persistedConfig.telegramBotToken
+        let prevWebhook = self.persistedConfig.webhookUrl
         updater(&self.persistedConfig)
         self.persistedConfig = self.persistedConfig.validated()
         SecretStore.shared.useKeychainOptIn = self.persistedConfig.useKeychainStorage
+
+        let userUpdatedBotToken = self.persistedConfig.telegramBotToken != prevBotToken
+        let userUpdatedWebhook = self.persistedConfig.webhookUrl != prevWebhook
+
         if ConfigManager.isRealSecretToken(self.persistedConfig.telegramBotToken) {
-            _ = SecretStore.shared.setSecret(self.persistedConfig.telegramBotToken, forKey: "telegramBotToken", allowInteractiveKeychain: false)
-            self.dotEnvTelegramToken = nil
-            self.persistedConfig.telegramBotToken = "REDACTED_IN_KEYCHAIN"
+            if SecretStore.shared.setSecret(self.persistedConfig.telegramBotToken, forKey: "telegramBotToken", allowInteractiveKeychain: false) {
+                self.dotEnvTelegramToken = nil
+                self.persistedConfig.telegramBotToken = "REDACTED_IN_KEYCHAIN"
+            }
         }
         if ConfigManager.isRealSecretToken(self.persistedConfig.webhookUrl) {
-            _ = SecretStore.shared.setSecret(self.persistedConfig.webhookUrl, forKey: "webhookUrl", allowInteractiveKeychain: false)
-            self.dotEnvWebhookUrl = nil
-            self.persistedConfig.webhookUrl = "REDACTED_IN_KEYCHAIN"
+            if SecretStore.shared.setSecret(self.persistedConfig.webhookUrl, forKey: "webhookUrl", allowInteractiveKeychain: false) {
+                self.dotEnvWebhookUrl = nil
+                self.persistedConfig.webhookUrl = "REDACTED_IN_KEYCHAIN"
+            }
         }
-        saveConfigLocked(self.persistedConfig)
+        let toSave = self.persistedConfig
+        if persist {
+            saveConfigLocked(toSave)
+        }
 
         // Recompute effective config from updated persistedConfig + .env + env
-        let (dotConfig, dotToken, dotChat, dotWebhook) = ConfigManager.loadDotEnvWithWebhook(into: self.persistedConfig, configDir: self.configDir)
-        if let tok = dotToken { self.dotEnvTelegramToken = tok }
-        if let chat = dotChat { self.dotEnvChatId = chat }
-        if let hook = dotWebhook, ConfigManager.isRealSecretToken(hook) { self.dotEnvWebhookUrl = hook }
+        let (dotConfig, dotToken, dotChat, dotWebhook) = ConfigManager.loadDotEnvWithWebhook(into: toSave, configDir: self.configDir)
+        if !userUpdatedBotToken {
+            self.dotEnvTelegramToken = dotToken
+        }
+        self.dotEnvChatId = dotChat
+        if !userUpdatedWebhook {
+            self.dotEnvWebhookUrl = (dotWebhook != nil && ConfigManager.isRealSecretToken(dotWebhook!)) ? dotWebhook : nil
+        }
         self._config = ConfigManager.applyEnvironmentVariables(into: dotConfig).validated()
         configLock.unlock()
         notifyObjectWillChangeOnMain()
-    }
-
-    func saveConfig() {
-        configLock.lock()
-        let current = self.persistedConfig
-        configLock.unlock()
-        ConfigManager.saveSanitizedConfigFile(current, path: configFilePath)
     }
 
     private func saveConfigLocked(_ cfg: DiskHealthConfig) {
@@ -519,15 +597,21 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         var sanitized = cfg
         if !sanitized.telegramBotToken.isEmpty {
             if ConfigManager.isRealSecretToken(sanitized.telegramBotToken) {
-                _ = SecretStore.shared.setSecret(sanitized.telegramBotToken, forKey: "telegramBotToken", allowInteractiveKeychain: false)
+                if SecretStore.shared.setSecret(sanitized.telegramBotToken, forKey: "telegramBotToken", allowInteractiveKeychain: false) {
+                    sanitized.telegramBotToken = "REDACTED_IN_KEYCHAIN"
+                }
+            } else {
+                sanitized.telegramBotToken = "REDACTED_IN_KEYCHAIN"
             }
-            sanitized.telegramBotToken = "REDACTED_IN_KEYCHAIN"
         }
         if !sanitized.webhookUrl.isEmpty {
             if ConfigManager.isRealSecretToken(sanitized.webhookUrl) {
-                _ = SecretStore.shared.setSecret(sanitized.webhookUrl, forKey: "webhookUrl", allowInteractiveKeychain: false)
+                if SecretStore.shared.setSecret(sanitized.webhookUrl, forKey: "webhookUrl", allowInteractiveKeychain: false) {
+                    sanitized.webhookUrl = "REDACTED_IN_KEYCHAIN"
+                }
+            } else {
+                sanitized.webhookUrl = "REDACTED_IN_KEYCHAIN"
             }
-            sanitized.webhookUrl = "REDACTED_IN_KEYCHAIN"
         }
 
         let encoder = JSONEncoder()
@@ -545,9 +629,11 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
     func exportSanitizedConfigJSON(includeSecrets: Bool = false) -> String {
         configLock.lock()
         var exported = self._config
-        configLock.unlock()
         let token = resolvedTelegramBotToken
         let webhook = resolvedWebhookUrl
+        let chatId = resolvedTelegramChatId
+        configLock.unlock()
+
         if includeSecrets {
             exported.telegramBotToken = token
             exported.webhookUrl = webhook
@@ -556,7 +642,7 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
             exported.webhookUrl = webhook.isEmpty ? "" : "•••••••• (Protected)"
         }
         if exported.telegramChatId.isEmpty {
-            exported.telegramChatId = resolvedTelegramChatId
+            exported.telegramChatId = chatId
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -575,10 +661,10 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
             let existingToken = cfg.telegramBotToken
             let existingWebhook = cfg.webhookUrl
             cfg = imported
-            if imported.telegramBotToken.isEmpty || imported.telegramBotToken.contains("Protected") || imported.telegramBotToken == "REDACTED_IN_KEYCHAIN" {
+            if !ConfigManager.isRealSecretToken(imported.telegramBotToken) {
                 cfg.telegramBotToken = existingToken
             }
-            if imported.webhookUrl.isEmpty || imported.webhookUrl.contains("Protected") || imported.webhookUrl == "REDACTED_IN_KEYCHAIN" {
+            if !ConfigManager.isRealSecretToken(imported.webhookUrl) {
                 cfg.webhookUrl = existingWebhook
             }
         }
@@ -649,14 +735,24 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         }
 
         var fd = open(logFilePath, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        if fd < 0 && errno == ENOENT {
+            let parentDir = (logFilePath as NSString).deletingLastPathComponent
+            try? FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            fd = open(logFilePath, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        }
         if fd >= 0 {
             let currentSize = lseek(fd, 0, SEEK_END)
             if currentSize > maxLogFileBytes {
+                if flock(fd, LOCK_EX) == 0 {
+                    // Re-verify size under flock so concurrent CLI/LaunchAgent runs do not double-rotate
+                    var st = stat()
+                    if stat(logFilePath, &st) == 0 && st.st_size > maxLogFileBytes {
+                        let rotatedPath = "\(logFilePath).1"
+                        _ = Darwin.rename(logFilePath, rotatedPath)
+                    }
+                    flock(fd, LOCK_UN)
+                }
                 close(fd)
-                let fm = FileManager.default
-                let rotatedPath = "\(logFilePath).1"
-                try? fm.removeItem(atPath: rotatedPath)
-                try? fm.moveItem(atPath: logFilePath, toPath: rotatedPath)
                 fd = open(logFilePath, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
             }
         }
@@ -673,6 +769,7 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
                         if errno == EINTR { continue }
                         break
                     }
+                    if rc == 0 { break }
                     bytesWritten += rc
                 }
             }

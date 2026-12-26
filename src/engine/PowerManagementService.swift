@@ -32,6 +32,8 @@ public final class PowerManagementService {
     private var rootPowerPort: io_connect_t = 0
     private var notifierRef: io_object_t = 0
     private var notifyPortRef: IONotificationPortRef? = nil
+    /// Dedicated serial queue for IOPMrootDomain callbacks so stopPreSleepShield() can drain cleanly.
+    private let powerQueue = DispatchQueue(label: "io.github.disk-health-monitor.power-events", qos: .utility)
 
     public var isShieldRegistered: Bool {
         lock.lock()
@@ -56,28 +58,37 @@ public final class PowerManagementService {
             self.rootPowerPort = kernelPort
             self.notifierRef = notifier
             self.notifyPortRef = thePort
-            IONotificationPortSetDispatchQueue(thePort, DispatchQueue.global(qos: .utility))
+            IONotificationPortSetDispatchQueue(thePort, powerQueue)
             ConfigManager.shared.log("Pre-Sleep External Drive Shield registered with macOS IOPMrootDomain.")
         }
     }
 
     /// Deregisters from macOS kernel sleep/wake notifications (DA-02 / PWR-02).
+    /// Destroys notification port and drains any in-flight serial callback before closing `rootPowerPort`.
     public func stopPreSleepShield() {
         lock.lock()
-        defer { lock.unlock() }
-        guard rootPowerPort != 0 else { return }
+        guard rootPowerPort != 0 else {
+            lock.unlock()
+            return
+        }
+        var localNotifier = notifierRef
+        let localNotifyPort = notifyPortRef
+        let localPowerPort = rootPowerPort
+        notifierRef = 0
+        notifyPortRef = nil
+        rootPowerPort = 0
+        lock.unlock()
 
-        if notifierRef != 0 {
-            IODeregisterForSystemPower(&notifierRef)
-            notifierRef = 0
+        if localNotifier != 0 {
+            IODeregisterForSystemPower(&localNotifier)
         }
-        if let thePort = notifyPortRef {
+        if let thePort = localNotifyPort {
             IONotificationPortDestroy(thePort)
-            notifyPortRef = nil
         }
-        if rootPowerPort != 0 {
-            IOServiceClose(rootPowerPort)
-            rootPowerPort = 0
+        // Barrier-drain any in-flight handlePowerMessage on powerQueue before IOServiceClose
+        powerQueue.sync {}
+        if localPowerPort != 0 {
+            IOServiceClose(localPowerPort)
         }
         ConfigManager.shared.log("Pre-Sleep External Drive Shield deregistered from macOS IOPMrootDomain.")
     }
@@ -96,9 +107,12 @@ public final class PowerManagementService {
         switch messageType {
         case kIOMessageSystemWillSleepConst:
             ConfigManager.shared.log("macOS power event: System will sleep (kIOMessageSystemWillSleep).")
-            DiskHealthMonitor.shared.noteSystemWillSleep()
+            // Shared 20s cumulative budget across sleep rules + unmount shield so macOS 30s sleep ack never times out
+            let totalSleepDeadline = ProcessInfo.processInfo.systemUptime + 20.0
+            let rulesDeadline = min(totalSleepDeadline, ProcessInfo.processInfo.systemUptime + 6.0)
+            DiskHealthMonitor.shared.noteSystemWillSleep(deadlineUptime: rulesDeadline)
             if ConfigManager.shared.currentConfig.preSleepShieldEnabled {
-                _ = shieldExternalDrivesBeforeSleep()
+                _ = shieldExternalDrivesBeforeSleep(deadlineUptime: totalSleepDeadline)
             }
             if port != 0 {
                 _ = IOAllowPowerChange(port, msgId)
@@ -111,6 +125,7 @@ public final class PowerManagementService {
 
         case kIOMessageSystemHasPoweredOnConst:
             ConfigManager.shared.log("macOS power event: System has powered on (kIOMessageSystemHasPoweredOn).")
+            DiskHealthMonitor.shared.noteSystemDidWake()
 
         default:
             break
@@ -118,7 +133,7 @@ public final class PowerManagementService {
     }
 
     @discardableResult
-    public func shieldExternalDrivesBeforeSleep() -> Int {
+    public func shieldExternalDrivesBeforeSleep(deadlineUptime: TimeInterval? = nil) -> Int {
         var mountCandidates: [String] = []
         var seen = Set<String>()
 
@@ -141,7 +156,7 @@ public final class PowerManagementService {
             }
         }
 
-        let totalDeadline = ProcessInfo.processInfo.systemUptime + 18.0
+        let totalDeadline = deadlineUptime ?? (ProcessInfo.processInfo.systemUptime + 18.0)
         var unmountedCount = 0
         for mount in mountCandidates {
             if ParallelDriveProber.shared.isMountQuarantined(mount) {
@@ -150,7 +165,7 @@ public final class PowerManagementService {
             }
             let remaining = totalDeadline - ProcessInfo.processInfo.systemUptime
             if remaining <= 0.5 {
-                ConfigManager.shared.log("Pre-Sleep Shield: Reached 18.0s cumulative deadline; skipping remaining unmounts to protect IOAllowPowerChange budget.")
+                ConfigManager.shared.log("Pre-Sleep Shield: Reached cumulative sleep deadline; skipping remaining unmounts to protect IOAllowPowerChange budget.")
                 break
             }
             let perDriveTimeout = min(6.0, remaining)
@@ -160,7 +175,7 @@ public final class PowerManagementService {
                 ConfigManager.shared.log("Pre-Sleep Shield: Safely unmounted '\(mount)'.")
                 unmountedCount += 1
             } else {
-                ConfigManager.shared.log("Pre-Sleep Shield: Unmount failed for '\(mount)': \(res.stderr)")
+                ConfigManager.shared.log("Pre-Sleep Shield: Unmount failed for '\(mount)': \(res.combinedOutput)")
             }
         }
         return unmountedCount
@@ -172,21 +187,20 @@ public final class PowerManagementService {
     }
 
     /// Acquires an IOPMAssertion preventing idle system sleep while executing the supplied closure.
-    ///
-    /// - Parameters:
-    ///   - reason: Human-readable diagnostic description (e.g. "DiskHealthMonitor Surface Scan").
-    ///   - work: The blocking or synchronous operation to execute.
-    /// - Returns: The result of the `work` closure.
+    /// Only releases the assertion if acquisition actually succeeded.
     public func withPreventIdleSleepAssertion<T>(reason: String, _ work: () throws -> T) rethrows -> T {
-        acquireAssertion(reason: reason)
+        let acquired = acquireAssertion(reason: reason)
         defer {
-            releaseAssertion()
+            if acquired {
+                releaseAssertion()
+            }
         }
         return try work()
     }
 
     /// Acquires an IOPMAssertion preventing idle system sleep asynchronously.
-    public func acquireAssertion(reason: String) {
+    @discardableResult
+    public func acquireAssertion(reason: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
 
@@ -202,9 +216,12 @@ public final class PowerManagementService {
             if returnCode == kIOReturnSuccess {
                 self.currentAssertionID = assertionID
                 self.activeAssertionCount = 1
+                return true
             }
+            return false
         } else {
             activeAssertionCount += 1
+            return true
         }
     }
 

@@ -23,7 +23,6 @@ final class SurfaceScannerService: @unchecked Sendable {
     static let shared = SurfaceScannerService()
 
     private let lock = NSLock()
-    private(set) var lastDamagedExtents: [DamagedPhysicalExtent] = []
     private var damagedExtentsByMount: [String: [DamagedPhysicalExtent]] = [:]
 
     init() {}
@@ -119,11 +118,11 @@ final class SurfaceScannerService: @unchecked Sendable {
         let currentFile: String
 
         var formattedBytesScanned: String {
-            ByteCountFormatter.string(fromByteCount: Int64(bytesScanned), countStyle: .file)
+            ByteCountFormatter.string(fromByteCount: Int64(min(bytesScanned, UInt64(Int64.max))), countStyle: .file)
         }
 
         var formattedTargetBytes: String {
-            ByteCountFormatter.string(fromByteCount: Int64(targetBytes), countStyle: .file)
+            ByteCountFormatter.string(fromByteCount: Int64(min(targetBytes, UInt64(Int64.max))), countStyle: .file)
         }
 
         var formattedThroughput: String {
@@ -175,8 +174,14 @@ final class SurfaceScannerService: @unchecked Sendable {
         maxFilesBudget: Int,
         isCancelled: () -> Bool
     ) -> [(path: String, size: UInt64)] {
-        // Disable APFS dataless materialization so iCloud/AssetsV2 files are never downloaded
+        // Disable APFS dataless materialization on this thread, restoring prior policy on exit
+        let previousIoPolicy = getiopolicy_np(kIOPolTypeVfsMaterializeDataless, kIOPolScopeThread)
         _ = setiopolicy_np(kIOPolTypeVfsMaterializeDataless, kIOPolScopeThread, kIOPolMaterializeOff)
+        defer {
+            if previousIoPolicy >= 0 {
+                _ = setiopolicy_np(kIOPolTypeVfsMaterializeDataless, kIOPolScopeThread, previousIoPolicy)
+            }
+        }
 
         var rootStat = stat()
         guard lstat(rootPath, &rootStat) == 0 else { return [] }
@@ -214,7 +219,8 @@ final class SurfaceScannerService: @unchecked Sendable {
 
             let fileSize = UInt64(st.st_size)
             candidates.append((String(cString: ent.pointee.fts_path), fileSize))
-            accumulatedBytes &+= fileSize
+            // Account for the bounded per-file read cap so a single multi-GB file does not halt quick/standard collection at 1 file
+            accumulatedBytes &+= min(fileSize, UInt64(mode.maxBytesPerFile))
 
             if candidates.count >= maxFilesBudget || accumulatedBytes >= maxBytesBudget {
                 break
@@ -393,7 +399,9 @@ final class SurfaceScannerService: @unchecked Sendable {
 
                     let remainingForFile = fileTargetBytes - fileBytesRead
                     let remainingGlobal = effectiveMaxBytes - bytesScanned
-                    let toRead = Int(min(off_t(bufSize), min(off_t(remainingForFile), off_t(remainingGlobal))))
+                    // Compute min in UInt64 first to avoid fatal off_t overflow when effectiveMaxBytes == UInt64.max (.full mode)
+                    let toReadU64 = min(UInt64(bufSize), min(remainingForFile, remainingGlobal))
+                    let toRead = Int(toReadU64)
                     if toRead <= 0 { break }
 
                     let n = pread(fd, buffer, toRead, offset)
@@ -433,8 +441,16 @@ final class SurfaceScannerService: @unchecked Sendable {
                             } else {
                                 ConfigManager.shared.log("DAMAGED EXTENT (SCAN-02): '\(path)' @ logical offset \(offset) (F_LOG2PHYS unavailable, errno: \(err))")
                             }
+                            if err == ENXIO {
+                                // Device disconnected mid-scan; stop scanning remaining candidates
+                                close(fd)
+                                break outerLoop
+                            }
+                            offset += step
+                        } else {
+                            // Non-media error (e.g. EACCES, ESTALE); skip rest of this file
+                            break
                         }
-                        offset += step
                     }
                 }
                 close(fd)
@@ -462,7 +478,6 @@ final class SurfaceScannerService: @unchecked Sendable {
             }
 
             lock.lock()
-            self.lastDamagedExtents = currentDamagedExtents
             let normMount = (mountPoint as NSString).standardizingPath
             self.damagedExtentsByMount[normMount] = currentDamagedExtents
             self.damagedExtentsByMount[mountPoint] = currentDamagedExtents

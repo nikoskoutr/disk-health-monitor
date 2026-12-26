@@ -18,9 +18,15 @@ public struct ApfsSnapshotInfo: Identifiable, Sendable, Codable {
     public let ageSeconds: TimeInterval
 
     public var formattedAge: String {
+        if ageSeconds < 0 {
+            return "Unknown"
+        }
         let hours = Int(ageSeconds / 3600.0)
+        if hours < 1 {
+            return "< 1h ago"
+        }
         if hours < 24 {
-            return "\(max(1, hours))h ago"
+            return "\(hours)h ago"
         }
         let days = hours / 24
         return "\(days)d ago"
@@ -37,13 +43,22 @@ public struct ApfsSnapshotInfo: Identifiable, Sendable, Codable {
 public final class ApfsSnapshotService {
     public static let shared = ApfsSnapshotService()
 
+    private static let snapshotTimestampFormatter: SynchronizedDateFormatter = {
+        let df = SynchronizedDateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd-HHmmss"
+        return df
+    }()
+
     private init() {}
 
-    /// Validates and normalizes target path ensuring it is an absolute path, has no traversal,
-    /// and resolves to a valid mounted APFS filesystem.
+    /// Validates and normalizes target path ensuring it is an absolute path, has no traversal
+    /// path components, and resolves to a valid mounted APFS filesystem.
     public func validatedApfsMountPoint(_ path: String) -> String? {
         let candidate = path.isEmpty ? "/" : path
-        guard candidate.hasPrefix("/"), !candidate.contains("\0"), !candidate.contains("..") else { return nil }
+        guard candidate.hasPrefix("/"),
+              !candidate.contains("\0"),
+              !candidate.split(separator: "/").contains("..") else { return nil }
 
         var fs = statfs()
         guard statfs(candidate, &fs) == 0 else { return nil }
@@ -77,9 +92,6 @@ public final class ApfsSnapshotService {
 
         var snapshots: [ApfsSnapshotInfo] = []
         let now = Date()
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
 
         let lines = result.stdout.components(separatedBy: .newlines)
         for line in lines {
@@ -98,8 +110,8 @@ public final class ApfsSnapshotService {
                 tsPart = String(tsPart[..<dotRange.lowerBound])
             }
 
-            var age: TimeInterval = 0
-            if let date = formatter.date(from: tsPart) {
+            var age: TimeInterval = -1
+            if let date = Self.snapshotTimestampFormatter.date(from: tsPart) {
                 age = max(0, now.timeIntervalSince(date))
             }
 
@@ -121,7 +133,8 @@ public final class ApfsSnapshotService {
     public func thinSnapshots(
         mountPath: String = "/",
         targetPurgeBytes: UInt64 = 20_000_000_000,
-        urgency: Int = 4
+        urgency: Int = 4,
+        timeoutSeconds: TimeInterval = 45.0
     ) -> SubprocessResult {
         guard let target = validatedApfsMountPoint(mountPath) else {
             return SubprocessResult(
@@ -142,7 +155,7 @@ public final class ApfsSnapshotService {
                 String(clampedPurgeBytes),
                 String(clampedUrgency)
             ],
-            timeoutSeconds: 45.0
+            timeoutSeconds: max(1.0, timeoutSeconds)
         )
     }
 }

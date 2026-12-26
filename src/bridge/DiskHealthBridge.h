@@ -239,7 +239,7 @@ int DiskListProcessOpenFilesOnMount(pid_t pid, const char *mountPath, DiskFileBl
  * @brief Verifies blocker PID identity, start time, user ownership, and optional open mount handle before signaling.
  *
  * @param pid Process ID to verify.
- * @param expectedStartTimeSec Captured pbi_start_tvsec (or 0 to skip start-time check).
+ * @param expectedStartTimeSec Captured pbi_start_tvsec (must be > 0; fail-closed against PID reuse).
  * @param expectedName Expected process name, or NULL to skip name check.
  * @param mountPath Optional mount path to require an active open file descriptor on (or NULL).
  * @param outIsZombie Output bool set to true if process is in SZOMB state.

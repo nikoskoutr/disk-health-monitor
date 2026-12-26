@@ -9,6 +9,7 @@ TEST_SANDBOX_DIR="${BUILD_CACHE}/test-sandbox"
 mkdir -p "${BUILD_CACHE}"
 rm -rf "${TEST_SANDBOX_DIR}"
 mkdir -p "${TEST_SANDBOX_DIR}/config" "${TEST_SANDBOX_DIR}/logs"
+trap 'rm -rf "${TEST_SANDBOX_DIR}"' EXIT
 
 export TMPDIR="${BUILD_CACHE}"
 export DISK_HEALTH_CONFIG_DIR="${TEST_SANDBOX_DIR}/config"
@@ -63,9 +64,15 @@ rm -f "${TEST_BRIDGE_OBJECTS[@]}"
 
 # 3. Test CLI binary commands
 echo "--- [3/5] Testing CLI Binary Options ---"
+NEEDS_REBUILD=false
 if [[ ! -x "${ROOT_DIR}/disk-health" ]]; then
-    echo "  [INFO] Building disk-health binary for CLI integration tests..."
-    "${ROOT_DIR}/build_and_install.sh" > /dev/null
+    NEEDS_REBUILD=true
+elif [[ -n "$(find "${ROOT_DIR}/src" -type f -newer "${ROOT_DIR}/DiskHealthMonitor.app/Contents/MacOS/DiskHealthMonitor" 2>/dev/null | head -n 1)" ]]; then
+    NEEDS_REBUILD=true
+fi
+if [[ "${NEEDS_REBUILD}" == "true" ]]; then
+    echo "  [INFO] Building fresh disk-health binary for CLI integration tests..."
+    CI=1 "${ROOT_DIR}/build_and_install.sh" > /dev/null
 fi
 "${ROOT_DIR}/disk-health" --help > /dev/null
 echo "  [OK] disk-health --help"
@@ -268,7 +275,8 @@ res = subprocess.run([bin_path, "--menubar"], env=env, timeout=3.0)
 dt = time.time() - t0
 assert res.returncode == 0, f"Expected returncode 0, got {res.returncode}"
 assert dt < 2.0, f"Parent did not detach immediately (took {dt:.2f}s)"
-time.sleep(0.2)
+# Hold lock long enough for detached child to hit SingleInstanceLock contention and exit cleanly
+time.sleep(0.8)
 fcntl.flock(fd, fcntl.LOCK_UN)
 os.close(fd)
 ' "${DETACH_LOCK}" "${ROOT_DIR}/disk-health"
@@ -364,7 +372,7 @@ cat << EOF > "${TEST_HOOK_SCRIPT}"
 #!/bin/sh
 echo "HOOK_OK event=\${DISK_HEALTH_EVENT} device=\${DISK_HEALTH_DEVICE}" > "${TEST_HOOK_LOG}"
 EOF
-chmod +x "${TEST_HOOK_SCRIPT}"
+chmod 700 "${TEST_HOOK_SCRIPT}"
 HOOK_OUT="$(ALERT_SCRIPT_PATH="${TEST_HOOK_SCRIPT}" "${ROOT_DIR}/disk-health" --test-alert-script 2>&1)"
 if echo "${HOOK_OUT}" | grep -q "Alert script executed successfully" && grep -q "HOOK_OK" "${TEST_HOOK_LOG}"; then
     echo "  [OK] disk-health --test-alert-script executed hook successfully"

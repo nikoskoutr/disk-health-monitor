@@ -34,11 +34,11 @@ struct DashboardMenuView: View {
                                 }) {
                                     HStack(spacing: 5) {
                                         Circle()
-                                            .fill(statusColor(disk.overallSeverity))
+                                            .fill(disk.overallSeverity.statusColor)
                                             .frame(width: 7, height: 7)
                                         Text(disk.bsdName.isEmpty ? disk.productName : disk.bsdName)
                                             .font(.system(size: 11, weight: isSelected ? .bold : .medium))
-                                        if disk.smartValid {
+                                        if disk.hasTemperature {
                                             Text("\(disk.temperatureCelsius)°C")
                                                 .font(.system(size: 10, design: .monospaced))
                                                 .foregroundColor(.secondary)
@@ -68,11 +68,11 @@ struct DashboardMenuView: View {
                 HStack(alignment: .center, spacing: 10) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(statusColor(snap.overallSeverity).opacity(0.18))
+                            .fill(snap.overallSeverity.statusColor.opacity(0.18))
                             .frame(width: 38, height: 38)
                         Image(systemName: statusIconName(snap.overallSeverity))
                             .font(.system(size: 19, weight: .semibold))
-                            .foregroundColor(statusColor(snap.overallSeverity))
+                            .foregroundColor(snap.overallSeverity.statusColor)
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -99,10 +99,10 @@ struct DashboardMenuView: View {
 
                     Text("\(snap.overallSeverity.rawValue) \(snap.healthScore)%")
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(statusColor(snap.overallSeverity))
+                        .foregroundColor(snap.overallSeverity.statusColor)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(statusColor(snap.overallSeverity).opacity(0.15))
+                        .background(snap.overallSeverity.statusColor.opacity(0.15))
                         .cornerRadius(6)
                 }
 
@@ -151,6 +151,9 @@ struct DashboardMenuView: View {
 
                 // 2x2 Telemetry Grid with Visual Gauges
                 HStack(spacing: 8) {
+                    let tempTint: Color = snap.temperatureCelsius >= cfg.tempCriticalCelsius
+                        ? .red
+                        : (snap.temperatureCelsius >= cfg.tempWarningCelsius ? .orange : .green)
                     metricTile(
                         icon: "thermometer.medium",
                         title: "TEMPERATURE",
@@ -158,9 +161,9 @@ struct DashboardMenuView: View {
                         subtitle: snap.hasTemperature
                             ? (snap.smartValid ? "Peak: \(snap.peakTemperatureCelsius)°C (Warn \(cfg.tempWarningCelsius)°C)" : "Apple Silicon Die Sensor (Warn \(cfg.tempWarningCelsius)°C)")
                             : "No Temp Sensor",
-                        tint: snap.temperatureCelsius >= cfg.tempWarningCelsius ? .orange : .green,
+                        tint: tempTint,
                         progress: snap.hasTemperature ? min(1.0, max(0.0, Double(snap.temperatureCelsius) / Double(max(1, cfg.tempCriticalCelsius)))) : nil,
-                        progressColor: snap.temperatureCelsius >= cfg.tempCriticalCelsius ? .red : (snap.temperatureCelsius >= cfg.tempWarningCelsius ? .orange : .green)
+                        progressColor: tempTint
                     )
                     metricTile(
                         icon: "bolt.heart.fill",
@@ -274,11 +277,12 @@ struct DashboardMenuView: View {
                     .font(.system(size: 9.5))
                     .foregroundColor(.secondary)
 
-                    if !snap.isInternal && snap.isMounted {
+                    if !snap.isInternal && snap.isMounted && !snap.mountPoint.isEmpty {
                         HStack {
                             Spacer()
                             Button(action: {
-                                DiskHealthMonitor.shared.selectDashboardDrive(key: snap.driveKey)
+                                AppDelegate.dismissStatusMenu()
+                                monitor.selectDashboardDrive(key: snap.driveKey)
                                 SettingsWindowController.shared.showSettings(tab: 5)
                                 SettingsWindowController.sharedVM.inspectOpenFileBlockers(mountPath: snap.mountPoint)
                             }) {
@@ -340,14 +344,6 @@ struct DashboardMenuView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.10))
         .cornerRadius(8)
-    }
-
-    private func statusColor(_ severity: HealthSeverity) -> Color {
-        switch severity {
-        case .healthy: return .green
-        case .warning: return .orange
-        case .critical: return .red
-        }
     }
 
     private func statusIconName(_ severity: HealthSeverity) -> String {

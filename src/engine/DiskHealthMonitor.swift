@@ -47,12 +47,19 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     @Published private(set) var isVerifyingVolume: Bool = false
     private var isVerifyingInternal: Bool = false
     @Published private(set) var publishedActionLog: [ActionExecutionRecord] = []
+    @Published private(set) var publishedDailySummaryEnabled: Bool = false
 
     private let engineLock = NSRecursiveLock()
+    private let dailySummaryQueue = DispatchQueue(label: "io.github.disk-health.daily-summary", qos: .utility)
     private var state: DiskPersistentState
     private var lastSavedState: DiskPersistentState?
     private var lastWakeTime: TimeInterval = 0
-    private(set) var isSystemSleeping: Bool = false
+    private var _isSystemSleeping: Bool = false
+    var isSystemSleeping: Bool {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _isSystemSleeping
+    }
     private var recentTemperatureSamples: [String: [(timestamp: TimeInterval, tempC: Int)]] = [:]
     private var defaultTelemetryProvider: any DiskTelemetryProvider = IOKitTelemetryProvider.shared
 
@@ -99,41 +106,33 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         self.state = loaded
         self.lastSavedState = loaded
         self.publishedActionLog = loaded.recentActionExecutions
+        self.publishedDailySummaryEnabled = loaded.dailySummaryEnabled
     }
 
     /// Switches the currently inspected drive in the Menu Bar popover and Settings tabs.
+    /// Synchronizes leaf `snapshotLock` inline to eliminate concurrent out-of-order click races.
     func selectDashboardDrive(key: String) {
-        let applySelectionToLock = { [weak self] in
-            guard let self = self else { return }
-            self.snapshotLock.lock()
-            self.selectedDashboardDriveKeyInternal = key
-            let matchingSnap = self.latestMultiSnapshotInternal?.disks.first(where: { $0.driveKey == key })
-            if let matchingSnap = matchingSnap {
-                self.latestSnapshotInternal = matchingSnap
+        snapshotLock.lock()
+        selectedDashboardDriveKeyInternal = key
+        let matchingSnap = latestMultiSnapshotInternal?.disks.first(where: { $0.driveKey == key })
+        if let matchingSnap {
+            latestSnapshotInternal = matchingSnap
+        }
+        snapshotLock.unlock()
+
+        let publishOnMain = { [weak self] in
+            guard let self else { return }
+            if self.selectedDashboardDriveKey != key {
+                self.selectedDashboardDriveKey = key
             }
-            self.snapshotLock.unlock()
-            if let matchingSnap = matchingSnap {
-                if Thread.isMainThread {
-                    self.publishedSnapshot = matchingSnap
-                } else {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.publishedSnapshot = matchingSnap
-                    }
-                }
+            if let snap = matchingSnap ?? self.publishedMultiSnapshot?.disks.first(where: { $0.driveKey == key }) {
+                self.publishedSnapshot = snap
             }
         }
-
         if Thread.isMainThread {
-            self.selectedDashboardDriveKey = key
-            if let matching = self.publishedMultiSnapshot?.disks.first(where: { $0.driveKey == key }) {
-                self.publishedSnapshot = matching
-            }
-            DispatchQueue.global(qos: .userInitiated).async(execute: applySelectionToLock)
+            publishOnMain()
         } else {
-            applySelectionToLock()
-            DispatchQueue.main.async { [weak self] in
-                self?.selectedDashboardDriveKey = key
-            }
+            DispatchQueue.main.async(execute: publishOnMain)
         }
     }
 
@@ -141,10 +140,6 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
     static func evaluateThermalSpike(samples: [(timestamp: TimeInterval, tempC: Int)], currentTempC: Int, nowTs: TimeInterval) -> (updatedSamples: [(timestamp: TimeInterval, tempC: Int)], issue: HealthIssue?, scorePenalty: Int) {
         ThermalAndSpikeRule.evaluateThermalSpike(samples: samples, currentTempC: currentTempC, nowTs: nowTs)
-    }
-
-    static func isNonCorruptionVerifyFailure(_ result: String) -> Bool {
-        VolumeVerifierService.isNonCorruptionVerifyFailure(result)
     }
 
     static func classifyVolumeVerificationOutput(terminationStatus: Int32, output: String, didTimeout: Bool, timeStr: String) -> (isHealthy: Bool, isSkipped: Bool, summary: String) {
@@ -169,48 +164,60 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         PersistentStateStore.saveState(self.state, lastSavedState: &self.lastSavedState, force: force)
     }
 
-    func recordActionExecutions(_ records: [ActionExecutionRecord]) {
+    func recordActionExecutions(_ records: [ActionExecutionRecord], persistState: Bool = true) {
         guard !records.isEmpty else { return }
         engineLock.lock()
-        defer { engineLock.unlock() }
         for rec in records {
             ActionRuleEngine.shared.appendAuditRecord(rec, to: &self.state)
         }
-        saveStateLocked()
+        let updatedLog = self.state.recentActionExecutions
+        if persistState {
+            saveStateLocked()
+        }
+        engineLock.unlock()
+
+        if Thread.isMainThread {
+            self.publishedActionLog = updatedLog
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.publishedActionLog = updatedLog
+            }
+        }
     }
 
     // MARK: - System Lifecycle & Sleep/Wake Management
 
-    func noteSystemWillSleep() {
-        engineLock.lock()
-        if isSystemSleeping {
-            engineLock.unlock()
+    func noteSystemWillSleep(deadlineUptime: TimeInterval? = nil) {
+        snapshotLock.lock()
+        if _isSystemSleeping {
+            snapshotLock.unlock()
             return
         }
-        isSystemSleeping = true
-        engineLock.unlock()
+        _isSystemSleeping = true
+        let disksToNotify: [DiskHealthSnapshot]
+        if let multi = self.latestMultiSnapshotInternal {
+            disksToNotify = multi.disks
+        } else if let single = self.latestSnapshotInternal {
+            disksToNotify = [single]
+        } else {
+            disksToNotify = []
+        }
+        snapshotLock.unlock()
 
-        let disksToNotify: [DiskHealthSnapshot] = {
-            snapshotLock.lock()
-            defer { snapshotLock.unlock() }
-            if let multi = self.latestMultiSnapshotInternal {
-                return multi.disks
-            }
-            if let single = self.latestSnapshotInternal {
-                return [single]
-            }
-            return []
-        }()
-
+        let rulesDeadline = deadlineUptime ?? (ProcessInfo.processInfo.systemUptime + 8.0)
         ConfigManager.shared.log("System entering sleep; pausing telemetry deltas and running pre-sleep rules.")
         for disk in disksToNotify {
-            _ = ActionRuleEngine.shared.triggerSystemWillSleepRules(for: disk)
+            if ProcessInfo.processInfo.systemUptime >= rulesDeadline { break }
+            _ = ActionRuleEngine.shared.triggerSystemWillSleepRules(for: disk, deadlineUptime: rulesDeadline)
         }
     }
 
     func noteSystemDidWake(at timestamp: TimeInterval = Date().timeIntervalSince1970) {
+        snapshotLock.lock()
+        _isSystemSleeping = false
+        snapshotLock.unlock()
+
         engineLock.lock()
-        isSystemSleeping = false
         lastWakeTime = timestamp
         CanaryProbeService.shared.resetCache()
         engineLock.unlock()
@@ -228,6 +235,27 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             state.dailySummaryEnabled = newValue
             saveStateLocked()
             engineLock.unlock()
+            if Thread.isMainThread {
+                self.publishedDailySummaryEnabled = newValue
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.publishedDailySummaryEnabled = newValue
+                }
+            }
+        }
+    }
+
+    /// Asynchronously updates `dailySummaryEnabled` on a serial queue so UI toggles never race or block main thread.
+    func setDailySummaryEnabledAsync(_ enabled: Bool) {
+        if Thread.isMainThread {
+            self.publishedDailySummaryEnabled = enabled
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.publishedDailySummaryEnabled = enabled
+            }
+        }
+        dailySummaryQueue.async { [weak self] in
+            self?.dailySummaryEnabled = enabled
         }
     }
 
@@ -305,17 +333,34 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         prevSingle: DiskHealthSnapshot?,
         nowTs: TimeInterval
     ) {
+        // Preserve valid Apple Silicon HID die sensor temperature when full SMART is unavailable
+        if !hw.smartValid && hw.temperatureCelsius > 0 { return }
         guard hw.found, (!hw.smartValid || hw.temperatureCelsius <= 0) else { return }
+
         let bsdName = cStringToSwift(hw.bsdName)
         let serialNumber = cStringToSwift(hw.serialNumber)
-        let prevSnap = prevMulti?.disks.first(where: {
-            (!bsdName.isEmpty && $0.bsdName == bsdName) ||
-            (!serialNumber.isEmpty && $0.serialNumber == serialNumber)
-        }) ?? prevSingle
+        let hasRealSerial = !serialNumber.isEmpty && !DiskHealthSnapshot.isPlaceholderSerial(serialNumber)
+
+        let matchesDrive: (DiskHealthSnapshot) -> Bool = { candidate in
+            if !bsdName.isEmpty && candidate.bsdName == bsdName { return true }
+            if hasRealSerial && candidate.serialNumber == serialNumber { return true }
+            return false
+        }
+
+        let prevSnap: DiskHealthSnapshot?
+        if let prevMulti {
+            prevSnap = prevMulti.disks.first(where: matchesDrive)
+        } else if let prevSingle, matchesDrive(prevSingle) {
+            prevSnap = prevSingle
+        } else {
+            prevSnap = nil
+        }
+
         guard let prev = prevSnap, prev.smartValid, prev.temperatureCelsius > 0, (nowTs - prev.timestamp) < 15.0 else {
             return
         }
         hw.smartValid = true
+        hw.smartSourceType = prev.smartSourceType
         hw.temperatureCelsius = Int32(prev.temperatureCelsius)
         hw.temperatureKelvin = Int32(prev.temperatureKelvin)
         hw.criticalWarning = prev.criticalWarning
@@ -492,25 +537,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             ))
         }
 
-        if inputs.isEmpty {
-            inputs.append(prepareInput(
-                targetMount: cfg.targetVolumePath ?? "",
-                targetQuery: cfg.targetDeviceQuery ?? "",
-                disambiguatedDriveKey: nil,
-                preloadedHardware: nil,
-                isAutoDiscovered: false,
-                cfg: cfg,
-                provider: provider,
-                prevMulti: prevMulti,
-                prevSingle: prevSingle,
-                nowTs: nowTs
-            ))
-        }
-
-        let batchTargets: [DriveProbeTarget] = inputs.compactMap { inp in
+        let batchTargets: [DriveProbeTarget] = inputs.enumerated().compactMap { idx, inp in
             guard !inp.mountToInspect.isEmpty else { return nil }
             return DriveProbeTarget(
-                driveKey: inp.driveKeyHint,
+                driveKey: "idx:\(idx):\(inp.driveKeyHint)",
                 mountPath: inp.mountToInspect,
                 isInternal: inp.hardware.isInternal,
                 runCanary: cfg.enableActiveCanary,
@@ -528,8 +558,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             telemetry: provider
         )
 
-        return inputs.map { inp in
-            let probe = probeResults[inp.driveKeyHint]
+        return inputs.enumerated().map { idx, inp in
+            let probeKey = "idx:\(idx):\(inp.driveKeyHint)"
+            let probe = probeResults[probeKey]
             let isQuarantined = probe?.isQuarantined ?? (!inp.mountToInspect.isEmpty && ParallelDriveProber.shared.isMountQuarantined(inp.mountToInspect))
 
             let fsMetrics: FilesystemMountMetrics
@@ -548,8 +579,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 )
             } else if let probedFs = probe?.fsMetrics {
                 fsMetrics = probedFs
-            } else {
+            } else if !inp.mountToInspect.isEmpty {
                 fsMetrics = provider.inspectFilesystem(mountPath: inp.mountToInspect)
+            } else {
+                fsMetrics = FilesystemMountMetrics()
             }
 
             let effectiveMount = (inp.isAutoDiscovered && !fsMetrics.isMounted) ? "" : inp.mountToInspect
@@ -557,8 +590,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             let subpathsStatus: [String: Bool]
             if !checkSub {
                 subpathsStatus = [:]
-            } else if let probedSub = probe?.subpathsStatus, !probedSub.isEmpty || cfg.requiredSubpaths.isEmpty {
-                subpathsStatus = probedSub
+            } else if let probe {
+                subpathsStatus = probe.subpathsStatus
             } else {
                 subpathsStatus = provider.checkSubpaths(
                     mountPoint: fsMetrics.mountPoint,
@@ -568,8 +601,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             }
 
             let apfsContainer: ApfsContainerFleetMetrics?
-            if let probedApfs = probe?.apfsContainer {
-                apfsContainer = probedApfs
+            if let probe {
+                // Trust prober outcome without running unprotected sync fallback outside circuit breaker
+                apfsContainer = probe.apfsContainer
             } else if !isQuarantined && fsMetrics.isMounted && fsMetrics.filesystemType.lowercased() == "apfs" {
                 apfsContainer = provider.inspectApfsContainer(mountPath: fsMetrics.mountPoint)
             } else {
@@ -587,18 +621,28 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 if isSystemSleeping {
                     canaryOk = true
                     canaryError = "Suppressed while system is sleeping"
+                } else if let probe {
+                    if let res = probe.canaryResult {
+                        canaryOk = res.ok
+                        canaryLatencyMs = res.latencyMs
+                        canaryError = res.error
+                        if !canaryOk && inp.isAutoDiscovered && !probe.timedOut {
+                            let postCheck = provider.inspectFilesystem(mountPath: fsMetrics.mountPoint)
+                            if !postCheck.isMounted {
+                                canaryOk = true
+                                canaryError = "Volume unmounted during probe"
+                            }
+                        }
+                    } else if probe.canaryWasSkipped {
+                        // Prober intentionally deferred canary (Dark Wake on external drive, read-only mount, or overlapping internal poll)
+                        canaryOk = true
+                        canaryError = "Canary deferred"
+                    }
                 } else {
-                    let res = probe?.canaryResult ?? provider.runCanaryProbe(targetMount: fsMetrics.mountPoint, force: forceCanary, nowTs: nowTs)
+                    let res = provider.runCanaryProbe(targetMount: fsMetrics.mountPoint, force: forceCanary, nowTs: nowTs)
                     canaryOk = res.ok
                     canaryLatencyMs = res.latencyMs
                     canaryError = res.error
-                    if !canaryOk && inp.isAutoDiscovered {
-                        let postCheck = provider.inspectFilesystem(mountPath: fsMetrics.mountPoint)
-                        if !postCheck.isMounted {
-                            canaryOk = true
-                            canaryError = "Volume unmounted during probe"
-                        }
-                    }
                 }
             }
 
@@ -629,7 +673,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         formattedTime: String,
         formattedShortTime: String,
         cfg: DiskHealthConfig,
-        provider: any DiskTelemetryProvider
+        provider: any DiskTelemetryProvider,
+        pendingActions: inout [PlannedActionExecution],
+        pendingScheduledVerify: inout (mount: String, key: String)?
     ) -> DiskHealthSnapshot {
         let hw = prepared.hardware
         let vendorName = hw.found ? cStringToSwift(hw.vendorName) : "Generic"
@@ -646,24 +692,21 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             if let disambiguated = prepared.disambiguatedDriveKey, !disambiguated.isEmpty {
                 return disambiguated
             }
-            if !serialNumber.isEmpty && !DiskHealthSnapshot.isPlaceholderSerial(serialNumber) {
-                return serialNumber
-            }
-            if !serialNumber.isEmpty && !bsdName.isEmpty {
-                return "\(serialNumber)#\(bsdName)"
-            }
-            if !bsdName.isEmpty { return bsdName }
-            if !prepared.mountToInspect.isEmpty { return prepared.mountToInspect }
-            if !prepared.targetQuery.isEmpty { return prepared.targetQuery }
-            return "default"
+            return DiskHealthSnapshot.canonicalDriveKey(
+                serialNumber: serialNumber,
+                bsdName: bsdName,
+                mountPoint: prepared.mountToInspect,
+                fallback: prepared.targetQuery.isEmpty ? "\(vendorName)-\(productName)" : prepared.targetQuery
+            )
         }()
 
-        // Throughput & Latency Calculations (tracked per driveKey)
+        // Throughput & Latency Calculations (tracked independently per read/write channel)
         var readMBps = 0.0
         var writeMBps = 0.0
         var intervalReadLatMs = 0.0
         var intervalWriteLatMs = 0.0
-        var hasIntervalLatency = false
+        var hasIntervalReadLatency = false
+        var hasIntervalWriteLatency = false
 
         if hw.statsValid {
             if let prev = throughputSamplesByDrive[driveKey], prev.timestamp > 0 && nowTs > prev.timestamp {
@@ -679,7 +722,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                     let deltaTimeNsR = hw.totalTimeReadNs - prev.totalTimeReadNs
                     if deltaOpsR >= 50 {
                         intervalReadLatMs = Double(deltaTimeNsR) / Double(deltaOpsR) / 1_000_000.0
-                        hasIntervalLatency = true
+                        hasIntervalReadLatency = true
                     }
                 }
                 if hw.operationsWritten >= prev.operationsWritten && hw.totalTimeWriteNs >= prev.totalTimeWriteNs {
@@ -687,7 +730,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                     let deltaTimeNsW = hw.totalTimeWriteNs - prev.totalTimeWriteNs
                     if deltaOpsW >= 50 {
                         intervalWriteLatMs = Double(deltaTimeNsW) / Double(deltaOpsW) / 1_000_000.0
-                        hasIntervalLatency = true
+                        hasIntervalWriteLatency = true
                     }
                 }
             }
@@ -702,10 +745,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             )
         }
 
-        let avgReadLatMs = hasIntervalLatency ? intervalReadLatMs : ((hw.statsValid && hw.operationsRead > 0)
+        let avgReadLatMs = hasIntervalReadLatency ? intervalReadLatMs : ((hw.statsValid && hw.operationsRead > 0)
             ? (Double(hw.totalTimeReadNs) / Double(hw.operationsRead) / 1_000_000.0)
             : 0.0)
-        let avgWriteLatMs = hasIntervalLatency ? intervalWriteLatMs : ((hw.statsValid && hw.operationsWritten > 0)
+        let avgWriteLatMs = hasIntervalWriteLatency ? intervalWriteLatMs : ((hw.statsValid && hw.operationsWritten > 0)
             ? (Double(hw.totalTimeWriteNs) / Double(hw.operationsWritten) / 1_000_000.0)
             : 0.0)
 
@@ -713,7 +756,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         PersistentStateStore.synchronizeBaselines(driveState: &driveState, hardware: hw, filesystem: fsMetrics)
         state.drives[driveKey] = driveState
 
-        let inWakeGrace = isSystemSleeping || (lastWakeTime > 0 && (nowTs - lastWakeTime < 8.0))
+        let sleepingNow = self.isSystemSleeping
+        let inWakeGrace = sleepingNow || (lastWakeTime > 0 && (nowTs - lastWakeTime < 8.0))
         let evaluationContext = HealthEvaluationContext(
             nowTs: nowTs,
             config: cfg,
@@ -750,13 +794,15 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 recentTemperatureSamples[driveKey] = updatedTemps
             }
             if outcome.healVerifyFailureToSkipped {
+                let healedResult = driveState.lastVerifyResult.starts(with: "Skipped")
+                    ? driveState.lastVerifyResult
+                    : "Skipped: Requires administrator privileges (-69863)"
                 state.updateDriveState(key: driveKey) {
                     $0.lastVerifyOk = true
-                    if !$0.lastVerifyResult.starts(with: "Skipped") {
-                        $0.lastVerifyResult = "Skipped: Requires administrator privileges (-69863)"
-                    }
+                    $0.lastVerifyResult = healedResult
                 }
                 driveState.lastVerifyOk = true
+                driveState.lastVerifyResult = healedResult
             }
         }
 
@@ -770,6 +816,12 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let tbWritten = Double(hw.dataUnitsWritten) * 512_000.0 / 1_000_000_000_000.0
         let lifeRemaining = max(0, 100 - Int(hw.percentageUsed))
         let tempC = Int(hw.temperatureCelsius)
+        let effectiveCustomKey: String? = (driveKey != DiskHealthSnapshot.canonicalDriveKey(
+            serialNumber: serialNumber,
+            bsdName: bsdName,
+            mountPoint: fsMetrics.mountPoint,
+            fallback: "\(vendorName)-\(productName)"
+        )) ? driveKey : prepared.disambiguatedDriveKey
 
         var finalSnapshot = DiskHealthSnapshot(
             timestamp: nowTs,
@@ -840,7 +892,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             writeThroughputMBps: writeMBps,
             lastVerifyResult: driveState.lastVerifyResult,
             lastVerifyOk: driveState.lastVerifyOk,
-            customDriveKey: prepared.disambiguatedDriveKey,
+            customDriveKey: effectiveCustomKey,
             usbCurrentAvailableMa: hw.usbCurrentAvailableMa,
             usbCurrentRequiredMa: hw.usbCurrentRequiredMa,
             linkWidthLanes: hw.linkWidthLanes,
@@ -858,36 +910,23 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         finalSnapshot.p95WriteLatencyMs = rolling.p95WriteLatencyMs
         finalSnapshot.p95TemperatureCelsius = rolling.p95TempCelsius
 
-        if let disambiguated = prepared.disambiguatedDriveKey, !disambiguated.isEmpty, disambiguated != finalSnapshot.serialNumber {
-            finalSnapshot.customDriveKey = disambiguated
-        }
-
         if allowNotifications {
-            AlertCoordinator.shared.processAlertsAndDigestLocked(
+            let planned = AlertCoordinator.shared.processAlertsAndDigestLocked(
                 snapshot: finalSnapshot,
                 rawMetrics: hw,
                 driveKey: driveKey,
                 state: &self.state,
                 config: cfg
-            ) { [weak self] updatedLog in
-                if Thread.isMainThread {
-                    self?.publishedActionLog = updatedLog
-                } else {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.publishedActionLog = updatedLog
-                    }
-                }
+            )
+            if !planned.isEmpty {
+                pendingActions.append(contentsOf: planned)
             }
         }
 
-        if allowNotifications && !isSystemSleeping && !isVerifyingInternal && cfg.scheduledVerifyIntervalHours > 0 && fsMetrics.isMounted {
+        if allowNotifications && !sleepingNow && !isVerifyingInternal && pendingScheduledVerify == nil && cfg.scheduledVerifyIntervalHours > 0 && fsMetrics.isMounted {
             let intervalSec = Double(cfg.scheduledVerifyIntervalHours) * 3600.0
             if (nowTs - driveState.lastVerifyTimestamp) >= intervalSec {
-                let scheduledMount = fsMetrics.mountPoint
-                let scheduledDriveKey = driveKey
-                DispatchQueue.global(qos: .utility).async { [weak self] in
-                    self?.runVolumeVerification(targetMountOverride: scheduledMount, driveKeyOverride: scheduledDriveKey, sendTelegram: true)
-                }
+                pendingScheduledVerify = (fsMetrics.mountPoint, driveKey)
             }
         }
 
@@ -928,9 +967,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let formattedShortTime = shortTimeFormatter.string(from: now)
         let cfg = ConfigManager.shared.currentConfig
 
-        engineLock.lock()
         let sleepingAtStart = self.isSystemSleeping
-        engineLock.unlock()
 
         // Phase A: Concurrent Unlocked Telemetry Acquisition
         let preparedTargets = collectPhaseATelemetry(
@@ -941,7 +978,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             nowTs: nowTs
         )
 
-        // Phase B: Synchronized Delta, Rule, State & Alert Evaluation
+        // Phase B: Synchronized Delta, Rule, State & Alert Planning (Zero Blocking Subprocesses Under Lock)
+        var pendingActions: [PlannedActionExecution] = []
+        var pendingScheduledVerify: (mount: String, key: String)? = nil
+
         engineLock.lock()
         let snapshots = preparedTargets.map { prepared in
             evaluatePreparedTargetLocked(
@@ -951,7 +991,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 formattedTime: formattedTime,
                 formattedShortTime: formattedShortTime,
                 cfg: cfg,
-                provider: provider
+                provider: provider,
+                pendingActions: &pendingActions,
+                pendingScheduledVerify: &pendingScheduledVerify
             )
         }
 
@@ -990,33 +1032,68 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             selectedDashboardDriveKeyInternal = multi.primarySnapshot?.driveKey ?? snapshots.first?.driveKey ?? ""
         }
         let resolvedSelectedKey = selectedDashboardDriveKeyInternal
-        let primary = snapshots.first(where: { $0.driveKey == resolvedSelectedKey }) ?? multi.primarySnapshot ?? snapshots[0]
-        self.latestSnapshotInternal = primary
+        let primary = snapshots.first(where: { $0.driveKey == resolvedSelectedKey }) ?? multi.primarySnapshot ?? snapshots.first
+        if let primary {
+            self.latestSnapshotInternal = primary
+        }
         snapshotLock.unlock()
 
-        if persistState {
+        if persistState, let primary {
+            var newlyRecorded: [DiskHealthSnapshot] = []
             for snap in snapshots {
-                _ = TelemetryHistoryStore.shared.recordSnapshot(snap, persistToDisk: true)
+                if TelemetryHistoryStore.shared.recordSnapshot(snap, persistToDisk: false) {
+                    newlyRecorded.append(snap)
+                }
+            }
+            if !newlyRecorded.isEmpty {
+                TelemetryHistoryStore.shared.flushBatch(snapshots: newlyRecorded)
             }
             PersistentStateStore.saveLatestStatus(multi: multi, primary: primary)
             saveStateLocked()
         }
         engineLock.unlock()
 
-        if Thread.isMainThread {
-            if self.selectedDashboardDriveKey != resolvedSelectedKey {
-                self.selectedDashboardDriveKey = resolvedSelectedKey
+        // Publish fresh telemetry immediately after Phase B so UI updates never stall behind Phase C rule actions,
+        // while preserving any newer user drive selection made concurrently via selectDashboardDrive(key:).
+        let publishSnapshots: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            self.snapshotLock.lock()
+            let currentKey = self.selectedDashboardDriveKeyInternal
+            let effectiveKey: String
+            if !currentKey.isEmpty, multi.disks.contains(where: { $0.driveKey == currentKey }) {
+                effectiveKey = currentKey
+            } else {
+                effectiveKey = resolvedSelectedKey
+                self.selectedDashboardDriveKeyInternal = effectiveKey
+            }
+            let effectivePrimary = multi.disks.first(where: { $0.driveKey == effectiveKey }) ?? primary
+            if let effectivePrimary {
+                self.latestSnapshotInternal = effectivePrimary
+            }
+            self.snapshotLock.unlock()
+
+            if self.selectedDashboardDriveKey != effectiveKey {
+                self.selectedDashboardDriveKey = effectiveKey
             }
             self.publishedMultiSnapshot = multi
-            self.publishedSnapshot = primary
+            if let effectivePrimary { self.publishedSnapshot = effectivePrimary }
+        }
+        if Thread.isMainThread {
+            publishSnapshots()
         } else {
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                if self.selectedDashboardDriveKey != resolvedSelectedKey {
-                    self.selectedDashboardDriveKey = resolvedSelectedKey
-                }
-                self.publishedMultiSnapshot = multi
-                self.publishedSnapshot = primary
+            DispatchQueue.main.async(execute: publishSnapshots)
+        }
+
+        // Phase C (Unlocked): Execute Planned Automation Rules & Scheduled Verify Outside engineLock
+        if !pendingActions.isEmpty {
+            let executed = ActionRuleEngine.shared.executePlannedActions(pendingActions)
+            if !executed.isEmpty {
+                recordActionExecutions(executed, persistState: persistState)
+            }
+        }
+        if let scheduled = pendingScheduledVerify {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.runVolumeVerification(targetMountOverride: scheduled.mount, driveKeyOverride: scheduled.key, sendTelegram: true)
             }
         }
 
@@ -1037,7 +1114,74 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             persistState: persistState,
             telemetryProvider: telemetryProvider
         )
-        return self.currentSnapshot ?? multi.primarySnapshot ?? multi.disks[0]
+        if let snap = self.currentSnapshot ?? multi.primarySnapshot ?? multi.disks.first {
+            return snap
+        }
+        // Defensive fallback (evaluateAllMonitoredDisks always produces >= 1 disk)
+        let now = Date()
+        return DiskHealthSnapshot(
+            timestamp: now.timeIntervalSince1970,
+            formattedTime: isoTimestampFormatter.string(from: now),
+            formattedShortTime: shortTimeFormatter.string(from: now),
+            overallSeverity: .healthy,
+            healthScore: 100,
+            issues: [],
+            hardwareFound: false,
+            vendorName: "Generic",
+            productName: "Storage Device",
+            productRevision: "",
+            bsdName: "",
+            serialNumber: "",
+            usbSerialNumber: "",
+            interconnectType: "Storage",
+            protocolType: "",
+            isInternal: false,
+            isRemovable: false,
+            linkSpeedBps: 0,
+            linkSpeedFormatted: "Storage",
+            isMounted: false,
+            mountPoint: "",
+            filesystemType: "",
+            isReadOnly: false,
+            totalBytes: 0,
+            freeBytes: 0,
+            usedBytes: 0,
+            usedPercent: 0,
+            subpathsStatus: [:],
+            canaryOk: false,
+            canaryLatencyMs: 0,
+            canaryError: "No devices",
+            smartValid: false,
+            criticalWarning: 0,
+            temperatureCelsius: 0,
+            peakTemperatureCelsius: 0,
+            availableSpare: 0,
+            availableSpareThreshold: 0,
+            percentageUsed: 0,
+            lifeRemainingPercent: 100,
+            totalTerabytesRead: 0,
+            totalTerabytesWritten: 0,
+            powerCycles: 0,
+            powerOnHours: 0,
+            unsafeShutdowns: 0,
+            mediaErrors: 0,
+            errorInfoLogEntries: 0,
+            statsValid: false,
+            sessionBytesRead: 0,
+            sessionBytesWritten: 0,
+            operationsRead: 0,
+            operationsWritten: 0,
+            errorsRead: 0,
+            errorsWritten: 0,
+            retriesRead: 0,
+            retriesWritten: 0,
+            avgReadLatencyMs: 0,
+            avgWriteLatencyMs: 0,
+            readThroughputMBps: 0,
+            writeThroughputMBps: 0,
+            lastVerifyResult: "Not run yet",
+            lastVerifyOk: true
+        )
     }
 
     // MARK: - Volume Verification Delegation
@@ -1048,25 +1192,30 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         sendTelegram: Bool = true,
         completion: ((Bool, String) -> Void)? = nil
     ) {
+        // Resolve current snapshot OUTSIDE engineLock so Phase A never executes under engineLock
+        let multi = self.currentMultiSnapshot
+        let resolvedSnap: DiskHealthSnapshot
+        if let overrideKey = driveKeyOverride, let found = multi?.disks.first(where: { $0.driveKey == overrideKey }) {
+            resolvedSnap = found
+        } else if let current = self.currentSnapshot {
+            resolvedSnap = current
+        } else {
+            resolvedSnap = self.evaluateHealth(forceCanary: false, allowNotifications: false)
+        }
+
         engineLock.lock()
         if isVerifyingInternal {
             engineLock.unlock()
             completion?(false, "Verification already in progress")
             return
         }
-        let multi = self.currentMultiSnapshot
-        let snap: DiskHealthSnapshot
-        if let overrideKey = driveKeyOverride, let found = multi?.disks.first(where: { $0.driveKey == overrideKey }) {
-            snap = found
-        } else {
-            snap = self.currentSnapshot ?? self.evaluateHealth(forceCanary: false, allowNotifications: false)
-        }
-        let snapMount = snap.mountPoint
-        let cfgVol = ConfigManager.shared.currentConfig.targetVolumePath ?? ""
-        let target = targetMountOverride ?? (!snapMount.isEmpty ? snapMount : (!cfgVol.isEmpty ? cfgVol : (!snap.bsdName.isEmpty ? "/dev/\(snap.bsdName)" : "/")))
-        let capturedDriveKey = driveKeyOverride ?? snap.driveKey
         isVerifyingInternal = true
         engineLock.unlock()
+
+        let snapMount = resolvedSnap.mountPoint
+        let cfgVol = ConfigManager.shared.currentConfig.targetVolumePath ?? ""
+        let target = targetMountOverride ?? (!snapMount.isEmpty ? snapMount : (!cfgVol.isEmpty ? cfgVol : (!resolvedSnap.bsdName.isEmpty ? "/dev/\(resolvedSnap.bsdName)" : "/")))
+        let capturedDriveKey = driveKeyOverride ?? resolvedSnap.driveKey
 
         if Thread.isMainThread {
             self.isVerifyingVolume = true
@@ -1086,18 +1235,16 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 $0.lastVerifyResult = summary
             }
             self.saveStateLocked()
-            self.isVerifyingInternal = false
             self.engineLock.unlock()
 
             ConfigManager.shared.log("Volume verification finished: ok=\(ok), result=\(summary)")
 
-            let updatedSnap: DiskHealthSnapshot
-            if ConfigManager.shared.currentConfig.monitorAllDisks || !ConfigManager.shared.currentConfig.monitoredTargets.isEmpty {
-                let fleet = self.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: !ok)
-                updatedSnap = fleet.disks.first(where: { $0.driveKey == capturedDriveKey }) ?? fleet.primarySnapshot ?? self.currentSnapshot ?? self.evaluateHealth(forceCanary: false, allowNotifications: false)
-            } else {
-                updatedSnap = self.evaluateHealth(forceCanary: true, allowNotifications: !ok)
-            }
+            let fleet = self.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: !ok)
+            let updatedSnap = fleet.disks.first(where: { $0.driveKey == capturedDriveKey })
+                ?? fleet.primarySnapshot
+                ?? self.currentSnapshot
+                ?? resolvedSnap
+
             if sendTelegram && !summary.starts(with: "Skipped") {
                 let title: String
                 if summary.starts(with: "Verified OK") {
@@ -1106,8 +1253,12 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                     title = "\(updatedSnap.productName) File System Verification FAILED"
                 }
                 let html = TelegramNotifier.shared.formatReportHTML(snapshot: updatedSnap, title: title)
-                TelegramNotifier.shared.sendMessageAsync(htmlText: html, disableNotification: ok)
+                AlertCoordinator.shared.dispatchTelegramAsync(htmlText: html, disableNotification: ok)
             }
+
+            self.engineLock.lock()
+            self.isVerifyingInternal = false
+            self.engineLock.unlock()
 
             DispatchQueue.main.async {
                 self.isVerifyingVolume = false

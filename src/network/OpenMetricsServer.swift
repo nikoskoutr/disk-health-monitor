@@ -56,14 +56,44 @@ public final class OpenMetricsServer {
             )
 
             let newListener = try NWListener(using: params)
-            newListener.stateUpdateHandler = { [weak self] state in
-                guard let self = self else { return }
+            let bindSem = DispatchSemaphore(value: 0)
+            let bindStateLock = NSLock()
+            var bindCompleted = false
+            var bindSucceeded = false
+
+            let completeBind: (Bool) -> Void = { ok in
+                bindStateLock.lock()
+                let shouldSignal = !bindCompleted
+                if shouldSignal {
+                    bindCompleted = true
+                    bindSucceeded = ok
+                }
+                bindStateLock.unlock()
+                if shouldSignal {
+                    bindSem.signal()
+                }
+            }
+
+            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                guard let self = self else {
+                    completeBind(false)
+                    return
+                }
                 switch state {
                 case .ready:
                     ConfigManager.shared.log("OpenMetrics server listening on http://127.0.0.1:\(clampedPort)/metrics")
+                    completeBind(true)
                 case .failed(let err):
                     ConfigManager.shared.log("OpenMetrics server failed on port \(clampedPort): \(err.localizedDescription)")
-                    self.stop()
+                    completeBind(false)
+                    self.lock.lock()
+                    let isCurrent = (self.listener === newListener)
+                    if isCurrent {
+                        self.stopLocked()
+                    }
+                    self.lock.unlock()
+                case .cancelled:
+                    completeBind(false)
                 default:
                     break
                 }
@@ -73,9 +103,25 @@ public final class OpenMetricsServer {
                 self?.handleConnection(connection)
             }
 
-            newListener.start(queue: DispatchQueue(label: "io.github.disk-health.metrics.server", qos: .utility))
             self.listener = newListener
-            self.isRunning = true
+            newListener.start(queue: DispatchQueue(label: "io.github.disk-health.metrics.server", qos: .utility))
+
+            // Release self.lock while waiting up to 2s for async NWListener bind outcome (.ready / .failed)
+            lock.unlock()
+            _ = bindSem.wait(timeout: .now() + 2.0)
+            lock.lock()
+
+            bindStateLock.lock()
+            let didSucceed = bindSucceeded
+            bindStateLock.unlock()
+
+            if self.listener === newListener {
+                if didSucceed {
+                    self.isRunning = true
+                } else {
+                    self.stopLocked()
+                }
+            }
         } catch {
             ConfigManager.shared.log("Failed to start OpenMetrics server on port \(clampedPort): \(error.localizedDescription)")
             self.isRunning = false
@@ -105,53 +151,93 @@ public final class OpenMetricsServer {
     }
 
     private func receiveRequest(connection: NWConnection) {
-        let timeoutLock = NSLock()
-        var completed = false
+        let stateLock = NSLock()
+        var finished = false
+        var buffer = Data()
+        let maxRequestBytes = 4096
 
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.0) {
-            timeoutLock.lock()
-            let shouldCancel = !completed
-            completed = true
-            timeoutLock.unlock()
+        let markFinishedAndCancel: () -> Void = {
+            stateLock.lock()
+            let shouldCancel = !finished
+            finished = true
+            stateLock.unlock()
             if shouldCancel {
                 connection.cancel()
             }
         }
 
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, _ in
-            timeoutLock.lock()
-            let alreadyTimedOut = completed
-            completed = true
-            timeoutLock.unlock()
-            if alreadyTimedOut { return }
+        // Single 5s end-to-end connection watchdog covering both fragmented receive and send completion
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.0) {
+            markFinishedAndCancel()
+        }
 
-            guard let self = self else {
-                connection.cancel()
+        func readNextChunk() {
+            stateLock.lock()
+            let remaining = maxRequestBytes - buffer.count
+            let alreadyDone = finished
+            stateLock.unlock()
+            guard !alreadyDone, remaining > 0 else {
+                markFinishedAndCancel()
                 return
             }
-            if let data = data, !data.isEmpty, let req = String(data: data, encoding: .utf8) {
+
+            connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { [weak self] data, _, isComplete, error in
+                stateLock.lock()
+                if finished {
+                    stateLock.unlock()
+                    return
+                }
+                if let data, !data.isEmpty {
+                    buffer.append(data)
+                }
+                let currentReqData = buffer
+                let hasHeaderEnd = currentReqData.range(of: Data("\r\n\r\n".utf8)) != nil
+                    || currentReqData.range(of: Data("\n\n".utf8)) != nil
+                let reachedCap = currentReqData.count >= maxRequestBytes
+                stateLock.unlock()
+
+                if error != nil {
+                    markFinishedAndCancel()
+                    return
+                }
+
+                if !hasHeaderEnd && !isComplete && !reachedCap {
+                    readNextChunk()
+                    return
+                }
+
+                guard let self = self, !currentReqData.isEmpty else {
+                    markFinishedAndCancel()
+                    return
+                }
+                let req = String(decoding: currentReqData, as: UTF8.self)
                 let fullResponse = self.routeRequest(req)
                 if let outData = fullResponse.data(using: .utf8) {
                     connection.send(content: outData, completion: .contentProcessed({ _ in
-                        connection.cancel()
+                        markFinishedAndCancel()
                     }))
                     return
                 }
+                markFinishedAndCancel()
             }
-            connection.cancel()
         }
+
+        readNextChunk()
     }
 
     func routeRequest(_ req: String) -> String {
-        let firstLine = req.components(separatedBy: "\r\n").first ?? ""
+        let firstLine = req.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+            .first?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\r")) ?? ""
         let parts = firstLine.components(separatedBy: " ")
         guard parts.count >= 2 else {
-            return makeResponse(status: "400 Bad Request", contentType: "text/plain; charset=utf-8", body: "Bad Request\n")
+            return makeResponse(status: "400 Bad Request", contentType: "text/plain; charset=utf-8", body: "Bad Request\n", isHead: false)
         }
 
         let method = parts[0]
-        guard method == "GET" || method == "HEAD" else {
-            return makeResponse(status: "405 Method Not Allowed", contentType: "text/plain; charset=utf-8", body: "Method Not Allowed\n")
+        let isHead = (method == "HEAD")
+        guard method == "GET" || isHead else {
+            return makeResponse(status: "405 Method Not Allowed", contentType: "text/plain; charset=utf-8", body: "Method Not Allowed\n", isHead: false)
         }
 
         let rawTarget = parts[1]
@@ -159,21 +245,23 @@ public final class OpenMetricsServer {
 
         switch path {
         case "/metrics":
-            let body = method == "HEAD" ? "" : generatePrometheusMetrics()
-            return makeResponse(status: "200 OK", contentType: "text/plain; version=0.0.4; charset=utf-8", body: body)
+            let body = generatePrometheusMetrics()
+            return makeResponse(status: "200 OK", contentType: "text/plain; version=0.0.4; charset=utf-8", body: body, isHead: isHead)
 
         case "/status.json":
-            let snap = DiskHealthMonitor.shared.currentMultiSnapshot
+            guard let snap = DiskHealthMonitor.shared.currentMultiSnapshot else {
+                return makeResponse(status: "503 Service Unavailable", contentType: "application/json; charset=utf-8", body: "{\"error\":\"telemetry_unavailable\"}\n", isHead: isHead)
+            }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             if let data = try? encoder.encode(snap), let jsonStr = String(data: data, encoding: .utf8) {
-                return makeResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: method == "HEAD" ? "" : jsonStr)
+                return makeResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: jsonStr, isHead: isHead)
             }
-            return makeResponse(status: "500 Internal Server Error", contentType: "application/json; charset=utf-8", body: "{\"error\":\"encode_failed\"}\n")
+            return makeResponse(status: "500 Internal Server Error", contentType: "application/json; charset=utf-8", body: "{\"error\":\"encode_failed\"}\n", isHead: isHead)
 
         case "/healthz":
             let json = "{\"status\":\"ok\",\"version\":\"\(kAppVersion)\",\"build\":\"\(kAppBuildNumber)\"}\n"
-            return makeResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: method == "HEAD" ? "" : json)
+            return makeResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: json, isHead: isHead)
 
         case "/", "/index.html":
             let body = """
@@ -191,154 +279,157 @@ public final class OpenMetricsServer {
             </body>
             </html>\n
             """
-            return makeResponse(status: "200 OK", contentType: "text/html; charset=utf-8", body: method == "HEAD" ? "" : body)
+            return makeResponse(status: "200 OK", contentType: "text/html; charset=utf-8", body: body, isHead: isHead)
 
         default:
-            return makeResponse(status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: "Not Found\n")
+            return makeResponse(status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: "Not Found\n", isHead: isHead)
         }
     }
 
-    private func makeResponse(status: String, contentType: String, body: String) -> String {
+    private func makeResponse(status: String, contentType: String, body: String, isHead: Bool) -> String {
         let length = body.utf8.count
-        return "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(length)\r\nConnection: close\r\n\r\n\(body)"
+        let payload = isHead ? "" : body
+        return "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(length)\r\nConnection: close\r\n\r\n\(payload)"
     }
 
     /// Formats live snapshots as standard OpenMetrics / Prometheus gauge and counter exposition.
     public func generatePrometheusMetrics() -> String {
         let multi = DiskHealthMonitor.shared.currentMultiSnapshot
         let drives = multi?.disks ?? []
+        let driveLabels = drives.map { labels(for: $0) }
         var lines: [String] = []
+        lines.reserveCapacity(64 + drives.count * 24)
 
         lines.append("# HELP disk_health_score Overall disk health composite score (0-100)")
         lines.append("# TYPE disk_health_score gauge")
-        for drive in drives {
-            lines.append("disk_health_score{\(labels(for: drive))} \(drive.healthScore)")
+        for (i, drive) in drives.enumerated() {
+            lines.append("disk_health_score{\(driveLabels[i])} \(drive.healthScore)")
         }
 
         lines.append("# HELP disk_temperature_celsius Drive composite controller temperature in Celsius")
         lines.append("# TYPE disk_temperature_celsius gauge")
-        for drive in drives {
-            lines.append("disk_temperature_celsius{\(labels(for: drive))} \(drive.temperatureCelsius)")
+        for (i, drive) in drives.enumerated() where drive.hasTemperature {
+            lines.append("disk_temperature_celsius{\(driveLabels[i])} \(drive.temperatureCelsius)")
         }
 
         lines.append("# HELP disk_percentage_used Drive wear percentage (0% = new, >= 100% = warranty exceeded)")
         lines.append("# TYPE disk_percentage_used gauge")
-        for drive in drives {
-            lines.append("disk_percentage_used{\(labels(for: drive))} \(drive.percentageUsed)")
+        for (i, drive) in drives.enumerated() where drive.smartValid {
+            lines.append("disk_percentage_used{\(driveLabels[i])} \(drive.percentageUsed)")
         }
 
         lines.append("# HELP disk_available_spare_percent Remaining available spare percentage (0-100)")
         lines.append("# TYPE disk_available_spare_percent gauge")
-        for drive in drives {
-            lines.append("disk_available_spare_percent{\(labels(for: drive))} \(drive.availableSpare)")
+        for (i, drive) in drives.enumerated() where drive.smartValid {
+            lines.append("disk_available_spare_percent{\(driveLabels[i])} \(drive.availableSpare)")
         }
 
         lines.append("# HELP disk_free_bytes Filesystem available free capacity in bytes")
         lines.append("# TYPE disk_free_bytes gauge")
-        for drive in drives {
-            lines.append("disk_free_bytes{\(labels(for: drive))} \(drive.freeBytes)")
+        for (i, drive) in drives.enumerated() where drive.isMounted && drive.totalBytes > 0 {
+            lines.append("disk_free_bytes{\(driveLabels[i])} \(drive.freeBytes)")
         }
 
         lines.append("# HELP disk_used_percent Volume capacity utilization percentage")
         lines.append("# TYPE disk_used_percent gauge")
-        for drive in drives {
-            lines.append("disk_used_percent{\(labels(for: drive))} \(formatPromFloat(drive.usedPercent, decimals: 2))")
+        for (i, drive) in drives.enumerated() where drive.isMounted && drive.totalBytes > 0 {
+            lines.append("disk_used_percent{\(driveLabels[i])} \(formatPromFloat(drive.usedPercent, decimals: 2))")
         }
 
         lines.append("# HELP disk_io_latency_ms Recent read/write I/O latency in milliseconds")
         lines.append("# TYPE disk_io_latency_ms gauge")
-        for drive in drives {
-            lines.append("disk_io_latency_ms{\(labels(for: drive))} \(formatPromFloat(max(drive.avgReadLatencyMs, drive.avgWriteLatencyMs), decimals: 3))")
+        for (i, drive) in drives.enumerated() where drive.statsValid {
+            lines.append("disk_io_latency_ms{\(driveLabels[i])} \(formatPromFloat(max(drive.avgReadLatencyMs, drive.avgWriteLatencyMs), decimals: 3))")
         }
 
         lines.append("# HELP disk_critical_warning_bitmask NVMe S.M.A.R.T. critical warning bitmask")
         lines.append("# TYPE disk_critical_warning_bitmask gauge")
-        for drive in drives {
-            lines.append("disk_critical_warning_bitmask{\(labels(for: drive))} \(drive.criticalWarning)")
+        for (i, drive) in drives.enumerated() where drive.smartValid {
+            lines.append("disk_critical_warning_bitmask{\(driveLabels[i])} \(drive.criticalWarning)")
         }
 
         lines.append("# HELP disk_media_errors Cumulative unrecoverable media data integrity errors")
         lines.append("# TYPE disk_media_errors counter")
-        for drive in drives {
-            lines.append("disk_media_errors{\(labels(for: drive))} \(drive.mediaErrors)")
+        for (i, drive) in drives.enumerated() where drive.smartValid {
+            lines.append("disk_media_errors{\(driveLabels[i])} \(drive.mediaErrors)")
         }
 
         lines.append("# HELP disk_total_terabytes_written Lifetime host data written in terabytes")
         lines.append("# TYPE disk_total_terabytes_written counter")
-        for drive in drives {
-            lines.append("disk_total_terabytes_written{\(labels(for: drive))} \(formatPromFloat(drive.totalTerabytesWritten, decimals: 3))")
+        for (i, drive) in drives.enumerated() where drive.smartValid {
+            lines.append("disk_total_terabytes_written{\(driveLabels[i])} \(formatPromFloat(drive.totalTerabytesWritten, decimals: 3))")
         }
 
         lines.append("# HELP disk_total_terabytes_read Lifetime host data read in terabytes")
         lines.append("# TYPE disk_total_terabytes_read counter")
-        for drive in drives {
-            lines.append("disk_total_terabytes_read{\(labels(for: drive))} \(formatPromFloat(drive.totalTerabytesRead, decimals: 3))")
+        for (i, drive) in drives.enumerated() where drive.smartValid {
+            lines.append("disk_total_terabytes_read{\(driveLabels[i])} \(formatPromFloat(drive.totalTerabytesRead, decimals: 3))")
         }
 
         lines.append("# HELP disk_power_on_hours Total cumulative device power on hours")
         lines.append("# TYPE disk_power_on_hours counter")
-        for drive in drives {
-            lines.append("disk_power_on_hours{\(labels(for: drive))} \(drive.powerOnHours)")
+        for (i, drive) in drives.enumerated() where drive.smartValid {
+            lines.append("disk_power_on_hours{\(driveLabels[i])} \(drive.powerOnHours)")
         }
 
         lines.append("# HELP disk_power_cycles Total cumulative device power cycles")
         lines.append("# TYPE disk_power_cycles counter")
-        for drive in drives {
-            lines.append("disk_power_cycles{\(labels(for: drive))} \(drive.powerCycles)")
+        for (i, drive) in drives.enumerated() where drive.smartValid {
+            lines.append("disk_power_cycles{\(driveLabels[i])} \(drive.powerCycles)")
         }
 
         lines.append("# HELP disk_unsafe_shutdowns Cumulative unsafe shutdowns / power loss events")
         lines.append("# TYPE disk_unsafe_shutdowns counter")
-        for drive in drives {
-            lines.append("disk_unsafe_shutdowns{\(labels(for: drive))} \(drive.unsafeShutdowns)")
+        for (i, drive) in drives.enumerated() where drive.smartValid {
+            lines.append("disk_unsafe_shutdowns{\(driveLabels[i])} \(drive.unsafeShutdowns)")
         }
 
         lines.append("# HELP disk_bus_phy_errors_total Hardware bus physical layer link CRC errors")
         lines.append("# TYPE disk_bus_phy_errors_total counter")
-        for drive in drives {
-            lines.append("disk_bus_phy_errors_total{\(labels(for: drive))} \(drive.busErrorCount)")
+        for (i, drive) in drives.enumerated() {
+            lines.append("disk_bus_phy_errors_total{\(driveLabels[i])} \(drive.busErrorCount)")
         }
 
         lines.append("# HELP disk_bus_resets_total Hardware storage bus recovery resets")
         lines.append("# TYPE disk_bus_resets_total counter")
-        for drive in drives {
-            lines.append("disk_bus_resets_total{\(labels(for: drive))} \(drive.busResetCount)")
+        for (i, drive) in drives.enumerated() {
+            lines.append("disk_bus_resets_total{\(driveLabels[i])} \(drive.busResetCount)")
         }
 
         lines.append("# HELP disk_canary_latency_ms Active filesystem canary probe round-trip latency in milliseconds")
         lines.append("# TYPE disk_canary_latency_ms gauge")
-        for drive in drives {
-            lines.append("disk_canary_latency_ms{\(labels(for: drive))} \(formatPromFloat(drive.canaryLatencyMs, decimals: 2))")
+        for (i, drive) in drives.enumerated() where drive.isMounted {
+            lines.append("disk_canary_latency_ms{\(driveLabels[i])} \(formatPromFloat(drive.canaryLatencyMs, decimals: 2))")
         }
 
         lines.append("# HELP disk_canary_ok Active filesystem canary probe health status (1 = OK, 0 = failed)")
         lines.append("# TYPE disk_canary_ok gauge")
-        for drive in drives {
-            lines.append("disk_canary_ok{\(labels(for: drive))} \(drive.canaryOk ? 1 : 0)")
+        for (i, drive) in drives.enumerated() where drive.isMounted {
+            lines.append("disk_canary_ok{\(driveLabels[i])} \(drive.canaryOk ? 1 : 0)")
         }
 
         lines.append("# HELP disk_driver_errors_total Cumulative Darwin IOKit driver read and write errors")
         lines.append("# TYPE disk_driver_errors_total counter")
-        for drive in drives {
-            lines.append("disk_driver_errors_total{\(labels(for: drive))} \(drive.errorsRead + drive.errorsWritten)")
+        for (i, drive) in drives.enumerated() where drive.statsValid {
+            lines.append("disk_driver_errors_total{\(driveLabels[i])} \(drive.errorsRead + drive.errorsWritten)")
         }
 
         lines.append("# HELP disk_driver_retries_total Cumulative Darwin IOKit driver read and write retries")
         lines.append("# TYPE disk_driver_retries_total counter")
-        for drive in drives {
-            lines.append("disk_driver_retries_total{\(labels(for: drive))} \(drive.retriesRead + drive.retriesWritten)")
+        for (i, drive) in drives.enumerated() where drive.statsValid {
+            lines.append("disk_driver_retries_total{\(driveLabels[i])} \(drive.retriesRead + drive.retriesWritten)")
         }
 
         lines.append("# HELP disk_rolling_30d_tbw_per_day Rolling 30-day linear regression write rate in TB/day")
         lines.append("# TYPE disk_rolling_30d_tbw_per_day gauge")
-        for drive in drives {
-            lines.append("disk_rolling_30d_tbw_per_day{\(labels(for: drive))} \(formatPromFloat(drive.rolling30dTerabytesWrittenPerDay, decimals: 4))")
+        for (i, drive) in drives.enumerated() where drive.smartValid {
+            lines.append("disk_rolling_30d_tbw_per_day{\(driveLabels[i])} \(formatPromFloat(drive.rolling30dTerabytesWrittenPerDay, decimals: 4))")
         }
 
         lines.append("# HELP disk_p95_write_latency_ms Bounded 95th percentile write latency in milliseconds")
         lines.append("# TYPE disk_p95_write_latency_ms gauge")
-        for drive in drives {
-            lines.append("disk_p95_write_latency_ms{\(labels(for: drive))} \(formatPromFloat(drive.p95WriteLatencyMs, decimals: 3))")
+        for (i, drive) in drives.enumerated() where drive.statsValid {
+            lines.append("disk_p95_write_latency_ms{\(driveLabels[i])} \(formatPromFloat(drive.p95WriteLatencyMs, decimals: 3))")
         }
 
         lines.append("")
@@ -351,12 +442,13 @@ public final class OpenMetricsServer {
     }
 
     private func labels(for drive: DiskHealthSnapshot) -> String {
+        let key = sanitize(drive.driveKey)
         let bsd = sanitize(drive.bsdName)
         let model = sanitize(drive.productName)
         let mount = sanitize(drive.mountPoint)
         let bus = sanitize(drive.interconnectType)
         let isInt = drive.isInternal ? "1" : "0"
-        return "bsd_name=\"\(bsd)\",model=\"\(model)\",mount=\"\(mount)\",interconnect=\"\(bus)\",is_internal=\"\(isInt)\""
+        return "drive_key=\"\(key)\",bsd_name=\"\(bsd)\",model=\"\(model)\",mount=\"\(mount)\",interconnect=\"\(bus)\",is_internal=\"\(isInt)\""
     }
 
     private func sanitize(_ str: String) -> String {

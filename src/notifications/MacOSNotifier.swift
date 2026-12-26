@@ -8,7 +8,6 @@
 
 import Foundation
 import UserNotifications
-import AppKit
 
 // MARK: - Native macOS Notifications
 

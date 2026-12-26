@@ -61,9 +61,10 @@ final class ProcessIoInspector: @unchecked Sendable {
         let bytesWritten: UInt64
     }
 
-    private let lock = NSLock()
-    private var lastSampleByPid: [Int32: RawSample] = [:]
-    private var lastSampleTimestamp: TimeInterval = 0
+    private static let exemptThrottleProcessNames: Set<String> = [
+        "kernel_task", "launchd", "WindowServer", "loginwindow", "Finder", "backupd", "fsck_apfs",
+        "DiskHealthMonitor", "diskutil", "syslogd", "opendirectoryd"
+    ]
 
     /// Captures a raw snapshot of all accessible processes with disk I/O via C11 bridge.
     func captureRawSamples(maxCount: Int = 512) -> [Int32: RawSample] {
@@ -139,33 +140,15 @@ final class ProcessIoInspector: @unchecked Sendable {
         return Array(results.prefix(max(1, topN)))
     }
 
-    /// Updates the rolling poll baseline and returns the top N processes since the previous poll.
-    func pollAndRankCulprits(nowTs: TimeInterval = Date().timeIntervalSince1970, topN: Int = 5) -> [ProcessIoCulprit] {
-        let current = captureRawSamples()
-        lock.lock()
-        let prev = lastSampleByPid
-        let prevTs = lastSampleTimestamp
-        lastSampleByPid = current
-        lastSampleTimestamp = nowTs
-        lock.unlock()
-
-        let dt = prevTs > 0 && nowTs > prevTs ? (nowTs - prevTs) : 1.0
-        return Self.computeCulprits(previous: prev, current: current, elapsedSeconds: dt, topN: topN)
-    }
-
     /// Performs an on-demand two-point window sample (e.g. 350ms) to identify live I/O culprits immediately.
+    /// Uses monotonic `systemUptime` so NTP clock steps never skew throughput rates.
     func sampleActiveCulpritsWindow(durationSec: TimeInterval = 0.35, topN: Int = 5) -> [ProcessIoCulprit] {
         let first = captureRawSamples()
-        let start = Date().timeIntervalSince1970
+        let start = ProcessInfo.processInfo.systemUptime
         let clampedSleep = max(0.05, min(durationSec, 2.0))
         Thread.sleep(forTimeInterval: clampedSleep)
         let second = captureRawSamples()
-        let end = Date().timeIntervalSince1970
-
-        lock.lock()
-        lastSampleByPid = second
-        lastSampleTimestamp = end
-        lock.unlock()
+        let end = ProcessInfo.processInfo.systemUptime
 
         return Self.computeCulprits(
             previous: first,
@@ -175,12 +158,13 @@ final class ProcessIoInspector: @unchecked Sendable {
         )
     }
 
-    /// Pinpoints and throttles the highest disk I/O process actively writing to `mountPath` (PROC-03).
+    /// Pinpoints and throttles the highest eligible disk I/O process actively writing to `mountPath` (PROC-03).
     func throttleRunawayProcess(forMount mountPath: String) -> (throttled: Bool, culprit: ProcessIoCulprit?, message: String) {
         let trimmed = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = (trimmed as NSString).standardizingPath
         let isDataFirmlinkRoot = (normalized == "/" || normalized == "/System/Volumes/Data")
-        if trimmed.isEmpty || (!isDataFirmlinkRoot && (normalized.hasPrefix("/System") || normalized.hasPrefix("/private"))) {
+        let isExternalVolume = normalized.hasPrefix("/Volumes/") && normalized.count > "/Volumes/".count
+        guard !trimmed.isEmpty, (isDataFirmlinkRoot || isExternalVolume) else {
             return (false, nil, "Throttling runaway processes on system volume '\(mountPath)' is prohibited for safety")
         }
 
@@ -190,59 +174,70 @@ final class ProcessIoInspector: @unchecked Sendable {
             return (false, nil, "No active disk I/O processes detected for '\(mountPath)'")
         }
 
-        var matchedCulprit: ProcessIoCulprit? = nil
-        var matchedBlockers: [DiskFileBlocker] = []
+        let selfPid = getpid()
+        var firstSkippedReason: (culprit: ProcessIoCulprit, reason: String)? = nil
+
         for culprit in culprits {
             var cList = [DiskFileBlocker](repeating: DiskFileBlocker(), count: 32)
             let found = normalized.withCString { cPath in
                 DiskListProcessOpenFilesOnMount(culprit.pid, cPath, &cList, 32)
             }
-            if found > 0 {
-                matchedCulprit = culprit
-                matchedBlockers = Array(cList.prefix(Int(found)))
-                break
+            guard found > 0 else { continue }
+            let blockers = Array(cList.prefix(min(Int(found), cList.count)))
+
+            if culprit.pid <= 100 || culprit.pid == selfPid {
+                if firstSkippedReason == nil {
+                    firstSkippedReason = (culprit, "Process \(culprit.processName) (PID \(culprit.pid)) is a protected system or self process")
+                }
+                continue
+            }
+            if Self.exemptThrottleProcessNames.contains(culprit.processName) {
+                if firstSkippedReason == nil {
+                    firstSkippedReason = (culprit, "Process \(culprit.processName) is exempted from throttling")
+                }
+                continue
+            }
+
+            if isDataFirmlinkRoot {
+                guard DiskIsSafeUserSpaceProcess(culprit.pid) else {
+                    if firstSkippedReason == nil {
+                        firstSkippedReason = (culprit, "Throttling '\(culprit.processName)' (PID \(culprit.pid)) on root volume is prohibited (system UID or system binary)")
+                    }
+                    continue
+                }
+                let hasUserWritePath = blockers.contains { b in
+                    let fPath = cStringToSwift(b.filePath)
+                    return fPath.hasPrefix("/Users/") ||
+                        fPath.hasPrefix("/System/Volumes/Data/Users/") ||
+                        fPath.hasPrefix("/Volumes/") ||
+                        fPath.hasPrefix("/private/var/folders/") ||
+                        fPath.hasPrefix("/System/Volumes/Data/private/var/folders/")
+                }
+                guard hasUserWritePath else {
+                    if firstSkippedReason == nil {
+                        firstSkippedReason = (culprit, "Throttling '\(culprit.processName)' on '/' refused: no active user-space handles")
+                    }
+                    continue
+                }
+            }
+
+            // Re-verify process identity and ownership right before calling setpriority (PID-reuse guard)
+            var isZombie = false
+            guard DiskVerifyProcessForSignal(culprit.pid, culprit.processName, true, &isZombie) else {
+                continue
+            }
+
+            let res = DiskSetProcessBackgroundIoPriority(culprit.pid, true)
+            if res == 0 {
+                return (true, culprit, "Throttled \(culprit.processName) (PID \(culprit.pid)) to Darwin background I/O tier (writing \(String(format: "%.2f", culprit.writeMBps)) MB/s)")
+            } else {
+                return (false, culprit, "Failed to throttle \(culprit.processName) (PID \(culprit.pid)): errno \(-res)")
             }
         }
 
-        guard let topCulprit = matchedCulprit else {
-            return (false, nil, "No high-throughput process found among open file handles on '\(mountPath)'")
+        if let skipped = firstSkippedReason {
+            return (false, skipped.culprit, skipped.reason)
         }
-
-        // Hard safety checks: never throttle protected system processes
-        if topCulprit.pid <= 100 {
-            return (false, topCulprit, "Process \(topCulprit.processName) (PID \(topCulprit.pid)) is a protected system process (PID <= 100)")
-        }
-        let exemptNames: Set<String> = [
-            "kernel_task", "launchd", "WindowServer", "loginwindow", "Finder", "backupd", "fsck_apfs",
-            "DiskHealthMonitor", "diskutil", "syslogd", "opendirectoryd"
-        ]
-        if exemptNames.contains(topCulprit.processName) {
-            return (false, topCulprit, "Process \(topCulprit.processName) is exempted from throttling")
-        }
-
-        // On root volume "/" or "/System/Volumes/Data", allow throttling user-space processes (PROC-03 / CHG-08)
-        if isDataFirmlinkRoot {
-            guard DiskIsSafeUserSpaceProcess(topCulprit.pid) else {
-                return (false, topCulprit, "Throttling '\(topCulprit.processName)' (PID \(topCulprit.pid)) on root volume is prohibited (system UID or system binary)")
-            }
-            let hasUserWritePath = matchedBlockers.contains { b in
-                let fPath = cStringToSwift(b.filePath)
-                return fPath.hasPrefix("/Users/") ||
-                    fPath.hasPrefix("/System/Volumes/Data/Users/") ||
-                    fPath.hasPrefix("/Volumes/") ||
-                    fPath.hasPrefix("/private/var/folders/") ||
-                    fPath.hasPrefix("/System/Volumes/Data/private/var/folders/")
-            }
-            guard hasUserWritePath else {
-                return (false, topCulprit, "Throttling '\(topCulprit.processName)' on '/' refused: no active user-space handles")
-            }
-        }
-
-        let res = DiskSetProcessBackgroundIoPriority(topCulprit.pid, true)
-        if res == 0 {
-            return (true, topCulprit, "Throttled \(topCulprit.processName) (PID \(topCulprit.pid)) to Darwin background I/O tier (writing \(String(format: "%.2f", topCulprit.writeMBps)) MB/s)")
-        } else {
-            return (false, topCulprit, "Failed to throttle \(topCulprit.processName) (PID \(topCulprit.pid)): errno \(-res)")
-        }
+        return (false, nil, "No high-throughput process found among open file handles on '\(mountPath)'")
     }
 }

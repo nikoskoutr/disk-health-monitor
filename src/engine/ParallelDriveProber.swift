@@ -23,29 +23,13 @@ struct DriveProbeTarget: Sendable {
 struct DriveProbeResult: Sendable {
     let driveKey: String
     let fsMetrics: FilesystemMountMetrics
-    let subpathsStatus: [String: Bool]
-    let apfsContainer: ApfsContainerFleetMetrics?
+    var subpathsStatus: [String: Bool] = [:]
+    var apfsContainer: ApfsContainerFleetMetrics? = nil
     let canaryResult: CanaryProbeResult?
     let timedOut: Bool
     let isQuarantined: Bool
-
-    init(
-        driveKey: String,
-        fsMetrics: FilesystemMountMetrics,
-        subpathsStatus: [String: Bool] = [:],
-        apfsContainer: ApfsContainerFleetMetrics? = nil,
-        canaryResult: CanaryProbeResult?,
-        timedOut: Bool,
-        isQuarantined: Bool
-    ) {
-        self.driveKey = driveKey
-        self.fsMetrics = fsMetrics
-        self.subpathsStatus = subpathsStatus
-        self.apfsContainer = apfsContainer
-        self.canaryResult = canaryResult
-        self.timedOut = timedOut
-        self.isQuarantined = isQuarantined
-    }
+    /// True when the prober completed inspection cleanly and intentionally skipped canary (e.g. Dark Wake, sleep, or RO mount).
+    var canaryWasSkipped: Bool = false
 }
 
 /// Decoupled bounded parallel drive prober replacing monolithic serialized polling.
@@ -63,6 +47,14 @@ final class ParallelDriveProber: @unchecked Sendable {
         let q = OperationQueue()
         q.name = "io.github.disk-health-monitor.parallel-prober"
         q.maxConcurrentOperationCount = 4
+        q.qualityOfService = .utility
+        return q
+    }()
+    /// Dedicated worker queue for protected internal mounts so hung external USB drives cannot starve `/`.
+    private let protectedProbeQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "io.github.disk-health-monitor.parallel-prober-internal"
+        q.maxConcurrentOperationCount = 2
         q.qualityOfService = .utility
         return q
     }()
@@ -89,11 +81,11 @@ final class ParallelDriveProber: @unchecked Sendable {
     }
 
     /// Clears a mount path from quarantine (e.g. upon DiskArbitration mount notification).
+    /// Leaves `inFlightMounts` strictly owned by active worker `defer` blocks so live probes cannot double-launch.
     func clearQuarantinedMount(_ mountPath: String) {
         guard !mountPath.isEmpty else { return }
         lock.lock()
         quarantinedUntilByMount.removeValue(forKey: mountPath)
-        inFlightMounts.remove(mountPath)
         lock.unlock()
     }
 
@@ -130,14 +122,21 @@ final class ParallelDriveProber: @unchecked Sendable {
             let alreadyInFlight = !target.mountPath.isEmpty && inFlightMounts.contains(target.mountPath)
             if isQuarantined || alreadyInFlight {
                 lock.unlock()
-                let emptyFs = FilesystemMountMetrics(isMounted: false, mountPoint: target.mountPath)
+                // Never falsely quarantine protected internal drives on overlapping polls;
+                // only treat an in-flight external mount as quarantined if it was already hung/quarantined.
+                let markQuarantined = !neverQuarantine && (isQuarantined || alreadyInFlight)
+                let placeholderFs = FilesystemMountMetrics(
+                    isMounted: neverQuarantine && !target.mountPath.isEmpty,
+                    mountPoint: target.mountPath
+                )
                 resultLock.lock()
                 results[target.driveKey] = DriveProbeResult(
                     driveKey: target.driveKey,
-                    fsMetrics: emptyFs,
+                    fsMetrics: placeholderFs,
                     canaryResult: nil,
-                    timedOut: alreadyInFlight,
-                    isQuarantined: isQuarantined || alreadyInFlight
+                    timedOut: markQuarantined,
+                    isQuarantined: markQuarantined,
+                    canaryWasSkipped: true
                 )
                 resultLock.unlock()
                 continue
@@ -152,7 +151,8 @@ final class ParallelDriveProber: @unchecked Sendable {
             group.enter()
             pendingGroups.append((target, group, didTimeOut))
 
-            probeQueue.addOperation { [weak self] in
+            let targetQueue = neverQuarantine ? protectedProbeQueue : probeQueue
+            targetQueue.addOperation { [weak self] in
                 defer {
                     if !target.mountPath.isEmpty {
                         self?.lock.lock()
@@ -180,21 +180,21 @@ final class ParallelDriveProber: @unchecked Sendable {
                 }
 
                 var canaryRes: CanaryProbeResult? = nil
-                let shouldRunCanary = target.runCanary && fsMetrics.isMounted && !fsMetrics.isReadOnly && !isSystemSleeping
-                if shouldRunCanary && !(isDarkWake && !target.isInternal) {
-                    let mnt = fsMetrics.mountPoint.isEmpty ? target.mountPath : fsMetrics.mountPoint
+                let mnt = fsMetrics.mountPoint.isEmpty ? target.mountPath : fsMetrics.mountPoint
+                // Sealed macOS root "/" has MNT_RDONLY, but CanaryProbeService safely redirects "/" to configDir
+                let mountAllowsCanary = !fsMetrics.isReadOnly || mnt == "/"
+                let shouldRunCanary = target.runCanary && fsMetrics.isMounted && mountAllowsCanary && !isSystemSleeping
+                let deferredForDarkWake = isDarkWake && !target.isInternal
+                if shouldRunCanary && !deferredForDarkWake {
                     canaryRes = telemetry.runCanaryProbe(targetMount: mnt, force: forceCanary, nowTs: nowTs)
                 }
 
-                guard !didTimeOut.get() else { return }
-
-                if !target.mountPath.isEmpty {
-                    self?.lock.lock()
-                    self?.quarantinedUntilByMount.removeValue(forKey: target.mountPath)
-                    self?.lock.unlock()
-                }
-
+                // Atomically check timeout under resultLock before mutating results or clearing quarantine
                 resultLock.lock()
+                if didTimeOut.get() {
+                    resultLock.unlock()
+                    return
+                }
                 results[target.driveKey] = DriveProbeResult(
                     driveKey: target.driveKey,
                     fsMetrics: fsMetrics,
@@ -202,9 +202,18 @@ final class ParallelDriveProber: @unchecked Sendable {
                     apfsContainer: apfsContainer,
                     canaryResult: canaryRes,
                     timedOut: false,
-                    isQuarantined: false
+                    isQuarantined: false,
+                    canaryWasSkipped: canaryRes == nil
                 )
                 resultLock.unlock()
+
+                if !target.mountPath.isEmpty {
+                    self?.lock.lock()
+                    if !didTimeOut.get() {
+                        self?.quarantinedUntilByMount.removeValue(forKey: target.mountPath)
+                    }
+                    self?.lock.unlock()
+                }
             }
         }
 
@@ -212,29 +221,41 @@ final class ParallelDriveProber: @unchecked Sendable {
         for (target, group, didTimeOut) in pendingGroups {
             let waitRes = group.wait(timeout: overallDeadline)
             if waitRes == .timedOut {
-                didTimeOut.set(true)
                 let shouldQuarantine = !isProtectedFromQuarantine(mountPath: target.mountPath, isInternal: target.isInternal)
-                if shouldQuarantine && !target.mountPath.isEmpty {
+                resultLock.lock()
+                didTimeOut.set(true)
+                let alreadyCompleted = (results[target.driveKey] != nil)
+                if !alreadyCompleted {
+                    // Protected internal drives keep isMounted = true on transient timeout so boot volume "/"
+                    // does not emit a false CRITICAL VOLUME_UNMOUNTED alert.
+                    let timeoutFs = FilesystemMountMetrics(
+                        isMounted: !shouldQuarantine && !target.mountPath.isEmpty,
+                        mountPoint: target.mountPath
+                    )
+                    results[target.driveKey] = DriveProbeResult(
+                        driveKey: target.driveKey,
+                        fsMetrics: timeoutFs,
+                        canaryResult: nil,
+                        timedOut: true,
+                        isQuarantined: shouldQuarantine,
+                        canaryWasSkipped: true
+                    )
+                }
+                resultLock.unlock()
+
+                if !alreadyCompleted && shouldQuarantine && !target.mountPath.isEmpty {
                     lock.lock()
                     quarantinedUntilByMount[target.mountPath] = Date().timeIntervalSince1970 + Self.quarantineTtlSeconds
                     lock.unlock()
                     ConfigManager.shared.log("CIRCUIT BREAKER (CONC-03): Drive '\(target.driveKey)' at '\(target.mountPath)' hung during I/O probe (> \(String(format: "%.1f", timeoutSeconds))s). Quarantined for \(Int(Self.quarantineTtlSeconds))s.")
                 }
-
-                let timeoutFs = FilesystemMountMetrics(isMounted: false, mountPoint: target.mountPath)
-                resultLock.lock()
-                results[target.driveKey] = DriveProbeResult(
-                    driveKey: target.driveKey,
-                    fsMetrics: timeoutFs,
-                    canaryResult: nil,
-                    timedOut: true,
-                    isQuarantined: shouldQuarantine
-                )
-                resultLock.unlock()
             }
         }
 
-        return results
+        resultLock.lock()
+        let finalResults = results
+        resultLock.unlock()
+        return finalResults
     }
 }
 

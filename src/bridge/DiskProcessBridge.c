@@ -18,30 +18,59 @@
 #include <sys/resource.h>
 
 // ============================================================================
+// MARK: - Internal PID Enumeration & Process Info Helpers
+// ============================================================================
+
+/**
+ * @brief Enumerates all system PIDs via Darwin proc_listallpids.
+ *
+ * Note: Unlike proc_listpids (which returns byte counts), proc_listallpids returns
+ * the number of PID entries directly. Caller must free *outHeapPids if non-NULL.
+ */
+static int listAllSystemPids(pid_t *stackBuf, size_t stackCap, pid_t **outPids, pid_t **outHeapPids) {
+    *outPids = NULL;
+    *outHeapPids = NULL;
+
+    int estimatedCount = proc_listallpids(NULL, 0);
+    if (estimatedCount <= 0) return 0;
+
+    size_t capacity = (size_t)estimatedCount + 128;
+    pid_t *buf = stackBuf;
+    if (capacity > stackCap) {
+        buf = (pid_t *)calloc(capacity, sizeof(pid_t));
+        if (!buf) return 0;
+        *outHeapPids = buf;
+    }
+
+    int actualCount = proc_listallpids(buf, (int)(capacity * sizeof(pid_t)));
+    if (actualCount <= 0) {
+        if (*outHeapPids) {
+            free(*outHeapPids);
+            *outHeapPids = NULL;
+        }
+        return 0;
+    }
+    if ((size_t)actualCount > capacity) {
+        actualCount = (int)capacity;
+    }
+
+    *outPids = buf;
+    return actualCount;
+}
+
+// ============================================================================
 // MARK: - Process Disk I/O Telemetry via Darwin libproc (proc_pid_rusage)
 // ============================================================================
 
 int DiskSampleProcessIoMetrics(DiskProcessIoMetric *outArray, int maxCount) {
     if (!outArray || maxCount <= 0) return 0;
 
-    int numBytes = proc_listallpids(NULL, 0);
-    if (numBytes <= 0) return 0;
+    pid_t stackPids[1024];
+    pid_t *pids = NULL;
+    pid_t *heapPids = NULL;
+    int pidCount = listAllSystemPids(stackPids, 1024, &pids, &heapPids);
+    if (pidCount <= 0 || !pids) return 0;
 
-    size_t pidCapacity = (size_t)(numBytes / (int)sizeof(pid_t)) + 64;
-    pid_t stackPids[512];
-    pid_t *pids = stackPids;
-    if (pidCapacity > 512) {
-        pids = (pid_t *)calloc(pidCapacity, sizeof(pid_t));
-        if (!pids) return 0;
-    }
-
-    int actualBytes = proc_listallpids(pids, (int)(pidCapacity * sizeof(pid_t)));
-    if (actualBytes <= 0) {
-        if (pids != stackPids) free(pids);
-        return 0;
-    }
-
-    int pidCount = actualBytes / (int)sizeof(pid_t);
     int populated = 0;
 
     for (int i = 0; i < pidCount && populated < maxCount; i++) {
@@ -74,7 +103,7 @@ int DiskSampleProcessIoMetrics(DiskProcessIoMetric *outArray, int maxCount) {
         populated++;
     }
 
-    if (pids != stackPids) free(pids);
+    if (heapPids) free(heapPids);
     return populated;
 }
 
@@ -192,31 +221,19 @@ int DiskListOpenFileBlockers(const char *mountPath, DiskFileBlocker *outList, in
     size_t mountLen = normalizeMountPrefix(mountPath, normMount, sizeof(normMount));
     if (mountLen == 0) return 0;
 
-    int numBytes = proc_listallpids(NULL, 0);
-    if (numBytes <= 0) return 0;
+    pid_t stackPids[1024];
+    pid_t *pids = NULL;
+    pid_t *heapPids = NULL;
+    int pidCount = listAllSystemPids(stackPids, 1024, &pids, &heapPids);
+    if (pidCount <= 0 || !pids) return 0;
 
-    size_t pidCapacity = (size_t)(numBytes / (int)sizeof(pid_t)) + 64;
-    pid_t stackPids[512];
-    pid_t *pids = stackPids;
-    if (pidCapacity > 512) {
-        pids = (pid_t *)calloc(pidCapacity, sizeof(pid_t));
-        if (!pids) return 0;
-    }
-
-    int actualBytes = proc_listallpids(pids, (int)(pidCapacity * sizeof(pid_t)));
-    if (actualBytes <= 0) {
-        if (pids != stackPids) free(pids);
-        return 0;
-    }
-
-    int pidCount = actualBytes / (int)sizeof(pid_t);
     int populated = 0;
 
     for (int i = 0; i < pidCount && populated < maxCount; i++) {
         inspectPidOpenFilesOnMount(pids[i], normMount, mountLen, outList, maxCount, &populated);
     }
 
-    if (pids != stackPids) free(pids);
+    if (heapPids) free(heapPids);
     return populated;
 }
 
@@ -236,7 +253,13 @@ int DiskListProcessOpenFilesOnMount(pid_t pid, const char *mountPath, DiskFileBl
 // MARK: - Process Identity & Priority Control (PROC-03)
 // ============================================================================
 
-bool DiskVerifyProcessForSignal(pid_t pid, const char *expectedName, bool requireCurrentUid, bool *outIsZombie) {
+static bool verifyProcessBsdInfo(
+    pid_t pid,
+    const char *expectedName,
+    bool requireCurrentUid,
+    bool *outIsZombie,
+    struct proc_bsdinfo *outBsd
+) {
     if (outIsZombie) *outIsZombie = false;
     if (pid <= 100 || pid == getpid()) return false;
 
@@ -261,7 +284,14 @@ bool DiskVerifyProcessForSignal(pid_t pid, const char *expectedName, bool requir
             return false;
         }
     }
+    if (outBsd) {
+        *outBsd = bsd;
+    }
     return true;
+}
+
+bool DiskVerifyProcessForSignal(pid_t pid, const char *expectedName, bool requireCurrentUid, bool *outIsZombie) {
+    return verifyProcessBsdInfo(pid, expectedName, requireCurrentUid, outIsZombie, NULL);
 }
 
 bool DiskVerifyBlockerForTermination(
@@ -271,13 +301,8 @@ bool DiskVerifyBlockerForTermination(
     const char *mountPath,
     bool *outIsZombie
 ) {
-    if (!DiskVerifyProcessForSignal(pid, expectedName, true, outIsZombie)) {
-        return false;
-    }
-
     struct proc_bsdinfo bsd;
-    memset(&bsd, 0, sizeof(bsd));
-    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, (int)sizeof(bsd)) != (int)sizeof(bsd)) {
+    if (!verifyProcessBsdInfo(pid, expectedName, true, outIsZombie, &bsd)) {
         return false;
     }
 

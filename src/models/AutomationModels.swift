@@ -225,10 +225,31 @@ struct ActionRule: Codable, Identifiable, Sendable, Equatable {
         self.thresholdValue = thresholdValue
         self.targetIssueCode = targetIssueCode
         self.requiredConsecutivePolls = max(1, min(requiredConsecutivePolls, 20))
-        self.cooldownSeconds = max(60.0, cooldownSeconds)
+        self.cooldownSeconds = max(60.0, min(cooldownSeconds.isFinite ? cooldownSeconds : 1800.0, 604_800.0))
         self.actionType = actionType
         self.actionParameter = actionParameter
         self.dryRunOnly = dryRunOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Automation Rule"
+        self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        self.scope = try c.decodeIfPresent(ActionDriveScope.self, forKey: .scope) ?? .allDrives
+        self.specificTargetFilter = try c.decodeIfPresent(String.self, forKey: .specificTargetFilter) ?? ""
+        self.triggerMetric = try c.decodeIfPresent(ActionTriggerMetric.self, forKey: .triggerMetric) ?? .issueCode
+        self.conditionOperator = try c.decodeIfPresent(ActionConditionOperator.self, forKey: .conditionOperator) ?? .greaterThanOrEqual
+        let rawThreshold = try c.decodeIfPresent(Double.self, forKey: .thresholdValue) ?? 68.0
+        self.thresholdValue = rawThreshold.isFinite ? rawThreshold : 68.0
+        self.targetIssueCode = try c.decodeIfPresent(String.self, forKey: .targetIssueCode) ?? "TEMP_CRITICAL"
+        let rawPolls = try c.decodeIfPresent(Int.self, forKey: .requiredConsecutivePolls) ?? 1
+        self.requiredConsecutivePolls = max(1, min(rawPolls, 20))
+        let rawCooldown = try c.decodeIfPresent(TimeInterval.self, forKey: .cooldownSeconds) ?? 1800.0
+        self.cooldownSeconds = max(60.0, min(rawCooldown.isFinite ? rawCooldown : 1800.0, 604_800.0))
+        self.actionType = try c.decodeIfPresent(ActionExecutionType.self, forKey: .actionType) ?? .sendNotification
+        self.actionParameter = try c.decodeIfPresent(String.self, forKey: .actionParameter) ?? ""
+        self.dryRunOnly = try c.decodeIfPresent(Bool.self, forKey: .dryRunOnly) ?? false
     }
 
     /// Human-readable summary of the trigger condition (e.g. "Drive Temp >= 68°C" or "Issue == MEDIA_ERRORS").
@@ -253,8 +274,7 @@ struct ActionRule: Codable, Identifiable, Sendable, Equatable {
 
     /// Built-in curated starter automation templates.
     /// Destructive/unmount presets default to `isEnabled = false` so users opt in explicitly.
-    static var defaultStarterRules: [ActionRule] {
-        [
+    static let defaultStarterRules: [ActionRule] = [
             ActionRule(
                 id: "preset-thermal-cutoff-external",
                 name: "Thermal Cutoff Shield (External SSD)",
@@ -331,9 +351,6 @@ struct ActionRule: Codable, Identifiable, Sendable, Equatable {
                 dryRunOnly: false
             )
         ]
-    }
-
-    static var builtInPresets: [ActionRule] { defaultStarterRules }
 }
 
 /// Outcome status of an executed or simulated `ActionRule`.
