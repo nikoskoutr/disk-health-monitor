@@ -48,6 +48,28 @@ enum HealthSeverity: String, Codable, Sendable, Equatable {
     }
 }
 
+enum CanaryStatus: String, Codable, Sendable, Equatable {
+    case disabled = "DISABLED"
+    case skippedRotational = "SKIPPED_ROTATIONAL"
+    case skippedReadOnly = "SKIPPED_READ_ONLY"
+    case skippedSleep = "SKIPPED_SLEEP"
+    case ok = "OK"
+    case fallbackReadDir = "FALLBACK_READDIR"
+    case failed = "FAILED"
+
+    var displayLabel: String {
+        switch self {
+        case .disabled: return "Disabled"
+        case .skippedRotational: return "Skipped (Rotational HDD)"
+        case .skippedReadOnly: return "Skipped (Read-Only Mount)"
+        case .skippedSleep: return "Deferred (Sleep / Dark Wake)"
+        case .ok: return "Passed"
+        case .fallbackReadDir: return "Read-Only Fallback (readdir)"
+        case .failed: return "Failed"
+        }
+    }
+}
+
 struct HealthIssue: Codable, Identifiable, Sendable, Equatable {
     var id: String { "\(code):\(detail)" }
     let code: String
@@ -367,6 +389,7 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
     var ataPendingSectors: UInt64 = 0
     var ataUncorrectableSectors: UInt64 = 0
     var ataThresholdExceeded: Bool = false
+    var canaryStatus: CanaryStatus = .ok
 
     init(
         timestamp: TimeInterval,
@@ -629,6 +652,15 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         ataPendingSectors = try c.decodeIfPresent(UInt64.self, forKey: .ataPendingSectors) ?? 0
         ataUncorrectableSectors = try c.decodeIfPresent(UInt64.self, forKey: .ataUncorrectableSectors) ?? 0
         ataThresholdExceeded = try c.decodeIfPresent(Bool.self, forKey: .ataThresholdExceeded) ?? false
+        if let decodedCanaryStatus = try c.decodeIfPresent(CanaryStatus.self, forKey: .canaryStatus) {
+            canaryStatus = decodedCanaryStatus
+        } else if canaryOk {
+            canaryStatus = .ok
+        } else if canaryError.localizedCaseInsensitiveContains("disabled") {
+            canaryStatus = .disabled
+        } else {
+            canaryStatus = .failed
+        }
     }
 
     var hasTemperature: Bool {

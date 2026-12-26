@@ -98,6 +98,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let canaryOk: Bool
         let canaryLatencyMs: Double
         let canaryError: String
+        let canaryStatus: CanaryStatus
         let isQuarantined: Bool
     }
 
@@ -546,6 +547,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 driveKey: "idx:\(idx):\(inp.driveKeyHint)",
                 mountPath: inp.mountToInspect,
                 isInternal: inp.hardware.isInternal,
+                isRotational: inp.hardware.isRotational,
                 runCanary: cfg.enableActiveCanary,
                 requiredSubpaths: inp.shouldCheckSubpaths ? cfg.requiredSubpaths : [],
                 inspectApfs: true
@@ -616,36 +618,45 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             var canaryOk = false
             var canaryLatencyMs = 0.0
             var canaryError = fsMetrics.isMounted ? "Canary disabled" : "Volume not mounted"
+            var canaryStatus: CanaryStatus = cfg.enableActiveCanary ? .skippedReadOnly : .disabled
             if isQuarantined {
                 canaryOk = false
                 canaryLatencyMs = 3000.0
                 canaryError = probe?.canaryResult?.error ?? "CONTROLLER_UNRESPONSIVE_CIRCUIT_OPEN"
+                canaryStatus = .failed
             } else if fsMetrics.isMounted && cfg.enableActiveCanary {
                 if isSystemSleeping {
                     canaryOk = true
                     canaryError = "Suppressed while system is sleeping"
+                    canaryStatus = .skippedSleep
                 } else if let probe {
+                    canaryStatus = probe.canaryStatus
                     if let res = probe.canaryResult {
                         canaryOk = res.ok
                         canaryLatencyMs = res.latencyMs
-                        canaryError = res.error
+                        canaryError = res.error == "FALLBACK_READDIR" ? "" : res.error
                         if !canaryOk && inp.isAutoDiscovered && !probe.timedOut {
                             let postCheck = provider.inspectFilesystem(mountPath: fsMetrics.mountPoint)
                             if !postCheck.isMounted {
                                 canaryOk = true
                                 canaryError = "Volume unmounted during probe"
+                                canaryStatus = .skippedReadOnly
                             }
                         }
                     } else if probe.canaryWasSkipped {
-                        // Prober intentionally deferred canary (Dark Wake on external drive, read-only mount, or overlapping internal poll)
                         canaryOk = true
-                        canaryError = "Canary deferred"
+                        canaryError = probe.canaryStatus.displayLabel
                     }
+                } else if inp.hardware.isRotational {
+                    canaryOk = true
+                    canaryError = CanaryStatus.skippedRotational.displayLabel
+                    canaryStatus = .skippedRotational
                 } else {
                     let res = provider.runCanaryProbe(targetMount: fsMetrics.mountPoint, force: forceCanary, nowTs: nowTs)
                     canaryOk = res.ok
                     canaryLatencyMs = res.latencyMs
-                    canaryError = res.error
+                    canaryError = res.error == "FALLBACK_READDIR" ? "" : res.error
+                    canaryStatus = !res.ok ? .failed : (res.error == "FALLBACK_READDIR" ? .fallbackReadDir : .ok)
                 }
             }
 
@@ -662,6 +673,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 canaryOk: canaryOk,
                 canaryLatencyMs: canaryLatencyMs,
                 canaryError: canaryError,
+                canaryStatus: canaryStatus,
                 isQuarantined: isQuarantined
             )
         }
@@ -783,6 +795,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             canaryError: prepared.canaryError,
             avgReadLatMs: avgReadLatMs,
             avgWriteLatMs: avgWriteLatMs,
+            hasIntervalReadLatency: hasIntervalReadLatency,
+            hasIntervalWriteLatency: hasIntervalWriteLatency,
             inWakeGrace: inWakeGrace,
             hostThermalState: provider.currentHostThermalState(),
             driveState: driveState,
@@ -821,6 +835,11 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         }
 
         score = max(0, min(100, score))
+
+        // Persist exact per-rule active issue codes so hysteresis never leaks across unrelated rules
+        state.updateDriveState(key: driveKey) {
+            $0.activeIssueCodes = Set(issues.map(\.code))
+        }
 
         let overallSeverity: HealthSeverity = issues.reduce(.healthy) { current, issue in
             issue.severity.rank > current.rank ? issue.severity : current
@@ -932,6 +951,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         finalSnapshot.ataPendingSectors = hw.ataPendingSectors
         finalSnapshot.ataUncorrectableSectors = hw.ataUncorrectableSectors
         finalSnapshot.ataThresholdExceeded = hw.ataThresholdExceeded
+        finalSnapshot.canaryStatus = prepared.canaryStatus
 
         if allowNotifications {
             let planned = AlertCoordinator.shared.processAlertsAndDigestLocked(
@@ -1252,8 +1272,11 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             guard let self = self else { return }
 
             self.engineLock.lock()
+            let wasSkipped = summary.starts(with: "Skipped")
             self.state.updateDriveState(key: capturedDriveKey) {
-                $0.lastVerifyTimestamp = Date().timeIntervalSince1970
+                if !wasSkipped {
+                    $0.lastVerifyTimestamp = Date().timeIntervalSince1970
+                }
                 $0.lastVerifyOk = ok
                 $0.lastVerifyResult = summary
             }

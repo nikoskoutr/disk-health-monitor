@@ -14,6 +14,7 @@ struct DriveProbeTarget: Sendable {
     let driveKey: String
     let mountPath: String
     let isInternal: Bool
+    var isRotational: Bool = false
     let runCanary: Bool
     var requiredSubpaths: [String] = []
     var inspectApfs: Bool = false
@@ -28,8 +29,9 @@ struct DriveProbeResult: Sendable {
     let canaryResult: CanaryProbeResult?
     let timedOut: Bool
     let isQuarantined: Bool
-    /// True when the prober completed inspection cleanly and intentionally skipped canary (e.g. Dark Wake, sleep, or RO mount).
+    /// True when the prober completed inspection cleanly and intentionally skipped canary (e.g. Dark Wake, sleep, HDD, or RO mount).
     var canaryWasSkipped: Bool = false
+    var canaryStatus: CanaryStatus = .ok
 }
 
 /// Decoupled bounded parallel drive prober replacing monolithic serialized polling.
@@ -197,13 +199,28 @@ final class ParallelDriveProber: @unchecked Sendable {
                 }
 
                 var canaryRes: CanaryProbeResult? = nil
+                var resolvedCanaryStatus: CanaryStatus = .disabled
                 let mnt = fsMetrics.mountPoint.isEmpty ? target.mountPath : fsMetrics.mountPoint
-                // Sealed macOS root "/" has MNT_RDONLY, but CanaryProbeService safely redirects "/" to Data volume
-                let mountAllowsCanary = !fsMetrics.isReadOnly || mnt == "/"
-                let shouldRunCanary = target.runCanary && fsMetrics.isMounted && mountAllowsCanary && !isSystemSleeping
                 let deferredForDarkWake = isDarkWake && !target.isInternal
-                if shouldRunCanary && !deferredForDarkWake {
-                    canaryRes = telemetry.runCanaryProbe(targetMount: mnt, force: forceCanary, nowTs: nowTs)
+                if !target.runCanary {
+                    resolvedCanaryStatus = .disabled
+                } else if target.isRotational {
+                    // Avoid waking sleeping mechanical HDDs every 5 minutes with active F_FULLFSYNC writes
+                    resolvedCanaryStatus = .skippedRotational
+                } else if isSystemSleeping || deferredForDarkWake {
+                    resolvedCanaryStatus = .skippedSleep
+                } else if fsMetrics.isMounted {
+                    let res = telemetry.runCanaryProbe(targetMount: mnt, force: forceCanary, nowTs: nowTs)
+                    canaryRes = res
+                    if !res.ok {
+                        resolvedCanaryStatus = .failed
+                    } else if res.error == "FALLBACK_READDIR" {
+                        resolvedCanaryStatus = .fallbackReadDir
+                    } else {
+                        resolvedCanaryStatus = .ok
+                    }
+                } else {
+                    resolvedCanaryStatus = .skippedReadOnly
                 }
 
                 // Atomically check timeout under resultBox before mutating results or clearing quarantine
@@ -215,7 +232,8 @@ final class ParallelDriveProber: @unchecked Sendable {
                     canaryResult: canaryRes,
                     timedOut: false,
                     isQuarantined: false,
-                    canaryWasSkipped: canaryRes == nil
+                    canaryWasSkipped: canaryRes == nil,
+                    canaryStatus: resolvedCanaryStatus
                 ))
                 if !stored { return }
 

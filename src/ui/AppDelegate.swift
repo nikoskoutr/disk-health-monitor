@@ -89,10 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Initial check
         refreshHealth(forceCanary: true, refreshDiskCache: true)
 
-        // Auto-start Pre-Sleep External Drive Shield if enabled
-        if ConfigManager.shared.currentConfig.preSleepShieldEnabled {
-            PowerManagementService.shared.startPreSleepShield()
-        }
+        // Register IOPMrootDomain sleep listener whenever Pre-Sleep Shield or any .systemWillSleep rule is active
+        PowerManagementService.shared.syncSleepListener(config: ConfigManager.shared.currentConfig)
 
         // Auto-start Prometheus OpenMetrics Server if enabled
         if ConfigManager.shared.currentConfig.metricsServerEnabled {
@@ -497,6 +495,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mountDebounceWorkItem?.cancel()
         wakeWorkItem?.cancel()
         configRefreshWorkItem?.cancel()
+        // Avoid racing IOPMrootDomain handlePowerMessage when PowerManagementService already owns the sleep hold
+        guard !PowerManagementService.shared.isShieldRegistered else { return }
         powerStateQueue.async {
             DiskHealthMonitor.shared.noteSystemWillSleep()
         }

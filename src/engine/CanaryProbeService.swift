@@ -130,7 +130,14 @@ final class CanaryProbeService: @unchecked Sendable {
     private func performSingleCanaryPass(targetMount: String) -> CanaryProbeResult {
         let effectiveDir: String
         if targetMount == "/" {
-            effectiveDir = ConfigManager.shared.configDir
+            // Probe inside per-user Caches directory on the macOS Data volume (not configDir which may be relocated)
+            let userCacheDir = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Library/Caches/DiskHealthMonitor"
+            if (try? FileManager.default.createDirectory(atPath: userCacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) != nil,
+               access(userCacheDir, W_OK) == 0 {
+                effectiveDir = userCacheDir
+            } else {
+                effectiveDir = ConfigManager.shared.configDir
+            }
         } else {
             effectiveDir = targetMount
         }
@@ -197,7 +204,7 @@ final class CanaryProbeService: @unchecked Sendable {
                 }
                 let elapsedNs = DispatchTime.now().uptimeNanoseconds - readStart.uptimeNanoseconds
                 let elapsedMs = Double(elapsedNs) / 1_000_000.0
-                return CanaryProbeResult(ok: true, latencyMs: elapsedMs, error: "")
+                return CanaryProbeResult(ok: true, latencyMs: elapsedMs, error: "FALLBACK_READDIR")
             }
             let errStr = String(cString: strerror(openErrno))
             return CanaryProbeResult(ok: false, latencyMs: 0, error: "open write failed: \(errStr)")

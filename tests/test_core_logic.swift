@@ -1592,14 +1592,14 @@ struct CoreLogicTestRunner {
 
         // 32f. COMP-06: Rolling Thermal Spike Detection (TEMP_RAPID_RISE)
         let baseTs: TimeInterval = 10_000.0
-        let initialSamples: [(timestamp: TimeInterval, tempC: Int)] = [(timestamp: baseTs, tempC: 36)]
+        let initialSamples: [(timestamp: TimeInterval, tempC: Int)] = [(timestamp: baseTs, tempC: 40)]
         let (samplesAfterSpike, spikeIssue, spikePenalty) = DiskHealthMonitor.evaluateThermalSpike(
             samples: initialSamples,
-            currentTempC: 46,
+            currentTempC: 52,
             nowTs: baseTs + 60.0
         )
         assertTrue(samplesAfterSpike.count == 2, "Rolling window must retain recent samples within 180s")
-        assertTrue(spikeIssue?.code == "TEMP_RAPID_RISE", "+10°C rise in 60s to 46°C must trigger TEMP_RAPID_RISE")
+        assertTrue(spikeIssue?.code == "TEMP_RAPID_RISE", "+12°C rise in 60s to 52°C must trigger TEMP_RAPID_RISE")
         assertTrue(spikePenalty == 10, "TEMP_RAPID_RISE penalty must be 10")
 
         let (samplesAfterExpiry, _, _) = DiskHealthMonitor.evaluateThermalSpike(
@@ -1857,17 +1857,17 @@ struct CoreLogicTestRunner {
             assertTrue(snap34dWarn.overallSeverity == .warning, "64C >= 60C warning threshold must trigger warning severity")
             assertTrue(snap34dWarn.issues.contains { $0.code == "TEMP_WARNING" }, "Must report TEMP_WARNING issue")
 
-            // Thermal spike unit test: +10C rise in 20s (>= 8C rise and current >= 45C)
+            // Thermal spike unit test: +12C rise in 20s (>= 8C rise and current >= 50C)
             let nowTs = Date().timeIntervalSince1970
             let spikeSamples: [(timestamp: TimeInterval, tempC: Int)] = [
-                (timestamp: nowTs - 20, tempC: 38)
+                (timestamp: nowTs - 20, tempC: 40)
             ]
             let (updatedSamples, spikeIssue, spikePenalty) = ThermalAndSpikeRule.evaluateThermalSpike(
                 samples: spikeSamples,
-                currentTempC: 48,
+                currentTempC: 52,
                 nowTs: nowTs
             )
-            assertTrue(spikeIssue != nil, "Thermal spike of +10C reaching 48C must produce an issue")
+            assertTrue(spikeIssue != nil, "Thermal spike of +12C reaching 52C must produce an issue")
             assertTrue(spikeIssue?.code == "TEMP_RAPID_RISE", "Expected TEMP_RAPID_RISE issue, got \(String(describing: spikeIssue?.code))")
             assertTrue(spikePenalty == 10, "Expected scorePenalty 10 for rapid spike")
             assertTrue(updatedSamples.count == 2, "Samples window must be updated with current sample")
@@ -5301,6 +5301,92 @@ struct CoreLogicTestRunner {
             assertTrue(coldHw.temperatureValid && coldHw.temperatureCelsius == 0, "0°C with temperatureValid=true must be preserved")
 
             print("  [OK] M2-1 & M2-2 ATA SMART Rules, Temperature Validity & HDD Detection (73a-73c) verified")
+        }
+
+        // =========================================================================
+        // Swift Unit Test 74: M2-3 & M2-4 CanaryStatus, Per-Rule Hysteresis, RO Guard, Subprocess & Scanner
+        // =========================================================================
+        print("Swift Unit Test 74: M2-3 & M2-4 CanaryStatus, Per-Rule Hysteresis, RO Guard, Subprocess & Scanner...")
+        do {
+            let cfg74 = DiskHealthConfig() // tempWarn=58, usedWarn=85
+            var hw74 = DiskHardwareMetrics()
+            hw74.found = true
+            hw74.smartValid = true
+            hw74.temperatureValid = true
+            hw74.temperatureCelsius = 56 // Below 58, right at old polluted 56°C hysteresis threshold!
+
+            // 74a. Per-rule hysteresis: unrelated USB_LINK_DEGRADED must NOT lower temp or space warning thresholds
+            var unrelatedState = DriveBaselineState(bsdName: "disk74", serialNumber: "HYST74")
+            unrelatedState.lastOverallSeverity = HealthSeverity.warning.rawValue
+            unrelatedState.activeIssueCodes = ["USB_LINK_DEGRADED"]
+            let fs84 = FilesystemMountMetrics(isMounted: true, mountPoint: "/Volumes/Test74", filesystemType: "apfs", isReadOnly: false, totalBytes: 1_000_000_000_000, freeBytes: 160_000_000_000, usedBytes: 840_000_000_000, usedPercent: 84.0)
+            let ctxNoPollute = HealthEvaluationContext(
+                nowTs: 2000, config: cfg74, hardware: hw74, linkSpeedFormatted: "480 Mbps", interconnect: "USB",
+                mountToInspect: "/Volumes/Test74", filesystem: fs84, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 2.0, canaryError: "", avgReadLatMs: 1.0, avgWriteLatMs: 1.0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: unrelatedState, recentTemperatureSamples: [], driveKey: "HYST74"
+            )
+            assertTrue(DiskSpaceRule().evaluate(context: ctxNoPollute).issues.isEmpty, "Unrelated USB_LINK_DEGRADED must NOT lower DiskSpaceRule warning threshold to 83.5%")
+            assertTrue(ThermalAndSpikeRule().evaluate(context: ctxNoPollute).issues.isEmpty, "Unrelated USB_LINK_DEGRADED must NOT lower ThermalAndSpikeRule warning threshold to 56°C")
+
+            // When DISK_SPACE_WARNING / TEMP_WARNING IS active, per-rule hysteresis holds at 84% / 56°C
+            unrelatedState.activeIssueCodes = ["DISK_SPACE_WARNING", "TEMP_WARNING"]
+            let ctxRuleHyst = HealthEvaluationContext(
+                nowTs: 2030, config: cfg74, hardware: hw74, linkSpeedFormatted: "10 Gbps", interconnect: "USB",
+                mountToInspect: "/Volumes/Test74", filesystem: fs84, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 2.0, canaryError: "", avgReadLatMs: 1.0, avgWriteLatMs: 1.0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: unrelatedState, recentTemperatureSamples: [], driveKey: "HYST74"
+            )
+            assertTrue(DiskSpaceRule().evaluate(context: ctxRuleHyst).issues.contains(where: { $0.code == "DISK_SPACE_WARNING" }), "Active DISK_SPACE_WARNING must apply per-rule hysteresis")
+            assertTrue(ThermalAndSpikeRule().evaluate(context: ctxRuleHyst).issues.contains(where: { $0.code == "TEMP_WARNING" }), "Active TEMP_WARNING must apply per-rule hysteresis")
+
+            // 74b. Intentionally read-only external APFS mount (never writable) must NOT trigger CRITICAL VOLUME_READONLY
+            let roFs = FilesystemMountMetrics(isMounted: true, mountPoint: "/Volumes/TMBackup74", filesystemType: "apfs", isReadOnly: true, totalBytes: 1_000_000_000_000, freeBytes: 500_000_000_000, usedBytes: 500_000_000_000, usedPercent: 50.0)
+            var neverWritableState = DriveBaselineState(bsdName: "disk74", serialNumber: "RO74")
+            neverWritableState.wasWritable = nil
+            let ctxNeverRw = HealthEvaluationContext(
+                nowTs: 2000, config: cfg74, hardware: hw74, linkSpeedFormatted: "10 Gbps", interconnect: "USB",
+                mountToInspect: "/Volumes/TMBackup74", filesystem: roFs, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 0, canaryError: "", avgReadLatMs: 0, avgWriteLatMs: 0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: neverWritableState, recentTemperatureSamples: [], driveKey: "RO74"
+            )
+            assertTrue(VolumeMountAndReadOnlyRule().evaluate(context: ctxNeverRw).issues.isEmpty, "External volume never seen writable must not false-trigger VOLUME_READONLY")
+            neverWritableState.wasWritable = true
+            let ctxFlippedRo = HealthEvaluationContext(
+                nowTs: 2030, config: cfg74, hardware: hw74, linkSpeedFormatted: "10 Gbps", interconnect: "USB",
+                mountToInspect: "/Volumes/TMBackup74", filesystem: roFs, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 0, canaryError: "", avgReadLatMs: 0, avgWriteLatMs: 0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: neverWritableState, recentTemperatureSamples: [], driveKey: "RO74"
+            )
+            assertTrue(VolumeMountAndReadOnlyRule().evaluate(context: ctxFlippedRo).issues.contains(where: { $0.code == "VOLUME_READONLY" && $0.severity == .critical }), "Previously writable volume flipping RO must trigger CRITICAL VOLUME_READONLY")
+
+            // 74c. Cold-plug thermal spike floor (25C -> 46C is normal warmup, must NOT alert; 38C -> 52C must alert)
+            let coldSamples: [(timestamp: TimeInterval, tempC: Int)] = [(1900, 25)]
+            let (_, coldSpike, _) = ThermalAndSpikeRule.evaluateThermalSpike(samples: coldSamples, currentTempC: 46, nowTs: 1960, tempWarningCelsius: 58)
+            assertTrue(coldSpike == nil, "Cold-plug warmup 25C->46C must not false-trigger TEMP_RAPID_RISE")
+            let warmSamples: [(timestamp: TimeInterval, tempC: Int)] = [(1900, 38)]
+            let (_, warmSpike, _) = ThermalAndSpikeRule.evaluateThermalSpike(samples: warmSamples, currentTempC: 52, nowTs: 1960, tempWarningCelsius: 58)
+            assertTrue(warmSpike?.code == "TEMP_RAPID_RISE", "Rapid rise to 52C (+14C) must trigger TEMP_RAPID_RISE")
+
+            // 74d. SubprocessRunner reports 128 + signal for signal-terminated child
+            let sigRes = SubprocessRunner.run(executable: "/bin/sh", arguments: ["-c", "kill -TERM $$"], timeoutSeconds: 5.0)
+            assertTrue(sigRes.exitCode == 128 + SIGTERM && !sigRes.timedOut, "Signal-terminated child must return 128+SIGTERM (143), got \(sigRes.exitCode)")
+
+            // 74e. SurfaceScannerService full root scan includes /System/Volumes/Data
+            let fullRoots = SurfaceScannerService.resolveScanRoots(mountPoint: "/", mode: .full)
+            assertTrue(fullRoots.contains("/System/Volumes/Data"), "Full root scan must include /System/Volumes/Data")
+
+            // 74f. CanaryStatus enum & PowerManagementService sleep registration helper
+            assertTrue(CanaryStatus.skippedRotational.displayLabel.contains("HDD"), "CanaryStatus.skippedRotational must have descriptive HDD label")
+            var sleepRuleCfg = DiskHealthConfig()
+            sleepRuleCfg.preSleepShieldEnabled = false
+            sleepRuleCfg.enableActionRulesEngine = true
+            sleepRuleCfg.actionRules = [
+                ActionRule(name: "Sleep Rule", isEnabled: true, scope: .externalOnly, triggerMetric: .systemWillSleep, actionType: .sendNotification)
+            ]
+            assertTrue(PowerManagementService.shouldRegisterSleepListener(config: sleepRuleCfg), "Sleep listener must register whenever an enabled .systemWillSleep rule exists")
+
+            print("  [OK] M2-3 & M2-4 CanaryStatus, Per-Rule Hysteresis, RO Guard, Subprocess & Scanner (74a-74f) verified")
         }
 
         print("✅ All Swift Core Logic Unit Tests Passed!")

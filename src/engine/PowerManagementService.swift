@@ -43,6 +43,22 @@ public final class PowerManagementService {
 
     private init() {}
 
+    /// Returns true when macOS IOPMrootDomain sleep listener should be active
+    /// (either Pre-Sleep External Drive Shield is enabled OR an enabled `.systemWillSleep` automation rule exists).
+    static func shouldRegisterSleepListener(config: DiskHealthConfig) -> Bool {
+        if config.preSleepShieldEnabled { return true }
+        guard config.enableActionRulesEngine else { return false }
+        return config.actionRules.contains { $0.isEnabled && $0.triggerMetric == .systemWillSleep }
+    }
+
+    func syncSleepListener(config: DiskHealthConfig) {
+        if Self.shouldRegisterSleepListener(config: config) {
+            startPreSleepShield()
+        } else {
+            stopPreSleepShield()
+        }
+    }
+
     /// Registers for macOS kernel sleep/wake notifications to shield external storage (DA-02 / PWR-02).
     public func startPreSleepShield() {
         lock.lock()
@@ -63,8 +79,7 @@ public final class PowerManagementService {
         }
     }
 
-    /// Deregisters from macOS kernel sleep/wake notifications (DA-02 / PWR-02).
-    /// Destroys notification port and drains any in-flight serial callback before closing `rootPowerPort`.
+    /// Deregisters from macOS kernel sleep/wake notifications (DA-02 / PWR-02) without ever blocking the main thread.
     public func stopPreSleepShield() {
         lock.lock()
         guard rootPowerPort != 0 else {
@@ -85,12 +100,14 @@ public final class PowerManagementService {
         if let thePort = localNotifyPort {
             IONotificationPortDestroy(thePort)
         }
-        // Barrier-drain any in-flight handlePowerMessage on powerQueue before IOServiceClose
-        powerQueue.sync {}
-        if localPowerPort != 0 {
-            IOServiceClose(localPowerPort)
+        // Close kernel power port asynchronously on powerQueue after any in-flight handlePowerMessage finishes
+        // so UI toggles and applicationWillTerminate never stall the main thread for up to 20s.
+        powerQueue.async {
+            if localPowerPort != 0 {
+                IOServiceClose(localPowerPort)
+            }
+            ConfigManager.shared.log("Pre-Sleep External Drive Shield deregistered from macOS IOPMrootDomain.")
         }
-        ConfigManager.shared.log("Pre-Sleep External Drive Shield deregistered from macOS IOPMrootDomain.")
     }
 
     private let kIOMessageCanSystemSleepConst: natural_t = 0xe0000270
@@ -138,8 +155,9 @@ public final class PowerManagementService {
         var seen = Set<String>()
 
         func addCandidate(_ rawPath: String) {
-            let norm = (rawPath as NSString).standardizingPath
-            guard !norm.isEmpty, norm != "/", !norm.hasPrefix("/System"), !seen.contains(norm) else { return }
+            guard PathSafety.isExternalSafeVolumePath(rawPath) else { return }
+            let norm = PathSafety.canonicalMountKey(rawPath)
+            guard !seen.contains(norm) else { return }
             seen.insert(norm)
             mountCandidates.append(norm)
         }

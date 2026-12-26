@@ -25,6 +25,8 @@ struct HealthEvaluationContext: Sendable {
     let canaryError: String
     let avgReadLatMs: Double
     let avgWriteLatMs: Double
+    var hasIntervalReadLatency: Bool = true
+    var hasIntervalWriteLatency: Bool = true
     let inWakeGrace: Bool
     let hostThermalState: ProcessInfo.ThermalState
     var driveState: DriveBaselineState
@@ -99,26 +101,19 @@ struct VolumeMountAndReadOnlyRule: HealthRule {
             }
         } else if context.filesystem.isMounted {
             // Read-Only Mount (excluding sealed macOS root filesystem "/")
+            // Only flag VOLUME_READONLY when a previously writable volume transitioned to read-only,
+            // preventing false CRITICAL alerts on Time Machine backup volumes or locked SD cards.
             if context.filesystem.isReadOnly && context.filesystem.mountPoint != "/" {
                 let fsType = context.filesystem.filesystemType.lowercased()
                 let isNaturallyReadOnly = Self.naturallyReadOnlyFsTypes.contains(fsType)
-                if !isNaturallyReadOnly {
-                    let shouldFlag: Bool
-                    if !context.hardware.isInternal && context.driveState.wasWritable == nil {
-                        shouldFlag = (fsType == "apfs" || fsType == "hfs" || fsType == "exfat" || fsType == "msdos")
-                    } else {
-                        shouldFlag = true
-                    }
-
-                    if shouldFlag {
-                        outcome.issues.append(HealthIssue(
-                            code: "VOLUME_READONLY",
-                            severity: .critical,
-                            title: "Volume Mounted Read-Only",
-                            detail: "Volume \(context.filesystem.mountPoint) is mounted in read-only mode (filesystem journal fault or protection)."
-                        ))
-                        outcome.scorePenalty += 45
-                    }
+                if !isNaturallyReadOnly && context.driveState.wasWritable == true {
+                    outcome.issues.append(HealthIssue(
+                        code: "VOLUME_READONLY",
+                        severity: .critical,
+                        title: "Volume Mounted Read-Only",
+                        detail: "Volume \(context.filesystem.mountPoint) transitioned from read-write to read-only mode (filesystem journal fault or hardware protection)."
+                    ))
+                    outcome.scorePenalty += 45
                 }
             }
         }
@@ -212,8 +207,14 @@ struct DiskSpaceRule: HealthRule {
         let cfg = context.config
         let effectiveCriticalGB = totalGB > 0 ? min(cfg.minFreeSpaceCriticalGB, totalGB * 0.05) : cfg.minFreeSpaceCriticalGB
         let effectiveWarningGB = totalGB > 0 ? min(cfg.minFreeSpaceWarningGB, totalGB * 0.10) : cfg.minFreeSpaceWarningGB
-        let wasUnhealthy = context.driveState.lastOverallSeverity != HealthSeverity.healthy.rawValue
-        let effectiveWarnPercent = wasUnhealthy ? max(10.0, cfg.diskUsedWarningPercent - 1.5) : cfg.diskUsedWarningPercent
+        let wasSpaceUnhealthy: Bool
+        if !context.driveState.activeIssueCodes.isEmpty {
+            wasSpaceUnhealthy = context.driveState.activeIssueCodes.contains("DISK_SPACE_WARNING") ||
+                                context.driveState.activeIssueCodes.contains("DISK_SPACE_CRITICAL")
+        } else {
+            wasSpaceUnhealthy = context.driveState.lastOverallSeverity != HealthSeverity.healthy.rawValue
+        }
+        let effectiveWarnPercent = wasSpaceUnhealthy ? max(10.0, cfg.diskUsedWarningPercent - 1.5) : cfg.diskUsedWarningPercent
 
         if context.filesystem.usedPercent >= cfg.diskUsedCriticalPercent || freeGB < effectiveCriticalGB {
             outcome.issues.append(HealthIssue(
@@ -287,7 +288,12 @@ struct NVMeCriticalWarningRule: HealthRule {
 struct ThermalAndSpikeRule: HealthRule {
     let ruleId = "ThermalAndSpike"
 
-    static func evaluateThermalSpike(samples: [(timestamp: TimeInterval, tempC: Int)], currentTempC: Int, nowTs: TimeInterval) -> (updatedSamples: [(timestamp: TimeInterval, tempC: Int)], issue: HealthIssue?, scorePenalty: Int) {
+    static func evaluateThermalSpike(
+        samples: [(timestamp: TimeInterval, tempC: Int)],
+        currentTempC: Int,
+        nowTs: TimeInterval,
+        tempWarningCelsius: Int = 58
+    ) -> (updatedSamples: [(timestamp: TimeInterval, tempC: Int)], issue: HealthIssue?, scorePenalty: Int) {
         var window = samples.filter { (nowTs - $0.timestamp) <= 180.0 && $0.timestamp <= nowTs }
         if let last = window.last, (nowTs - last.timestamp) < 2.0 && last.tempC == currentTempC {
             // Avoid unbounded sample growth when evaluateHealth is invoked multiple times per second
@@ -299,7 +305,9 @@ struct ThermalAndSpikeRule: HealthRule {
         }
         let delta = currentTempC - minSample.tempC
         let dt = max(1.0, nowTs - minSample.timestamp)
-        if delta >= 8 && currentTempC >= 45 {
+        // Require a realistic warm floor (>= max(50C, warn - 8)) so normal cold-plug NVMe warmup (e.g. 25C->46C) does not false-trigger
+        let spikeTempFloor = max(50, tempWarningCelsius - 8)
+        if delta >= 8 && currentTempC >= spikeTempFloor {
             let ratePerMin = Double(delta) / (dt / 60.0)
             let issue = HealthIssue(
                 code: "TEMP_RAPID_RISE",
@@ -314,12 +322,18 @@ struct ThermalAndSpikeRule: HealthRule {
 
     func evaluate(context: HealthEvaluationContext) -> HealthRuleOutcome {
         var outcome = HealthRuleOutcome()
-        guard context.hardware.smartValid || context.hardware.temperatureCelsius > 0 else { return outcome }
+        guard context.hardware.smartValid || context.hardware.temperatureValid || context.hardware.temperatureCelsius > 0 else { return outcome }
 
         let tempC = Int(context.hardware.temperatureCelsius)
         let cfg = context.config
-        let wasUnhealthy = context.driveState.lastOverallSeverity != HealthSeverity.healthy.rawValue
-        let effectiveWarnTemp = wasUnhealthy ? (cfg.tempWarningCelsius - 2) : cfg.tempWarningCelsius
+        let wasTempUnhealthy: Bool
+        if !context.driveState.activeIssueCodes.isEmpty {
+            wasTempUnhealthy = context.driveState.activeIssueCodes.contains("TEMP_WARNING") ||
+                               context.driveState.activeIssueCodes.contains("TEMP_CRITICAL")
+        } else {
+            wasTempUnhealthy = context.driveState.lastOverallSeverity != HealthSeverity.healthy.rawValue
+        }
+        let effectiveWarnTemp = wasTempUnhealthy ? (cfg.tempWarningCelsius - 2) : cfg.tempWarningCelsius
 
         if tempC >= cfg.tempCriticalCelsius {
             outcome.issues.append(HealthIssue(
@@ -342,11 +356,12 @@ struct ThermalAndSpikeRule: HealthRule {
             outcome.scorePenalty += 15
         }
 
-        if !context.inWakeGrace && tempC > 0 {
+        if !context.inWakeGrace && (context.hardware.temperatureValid || tempC > 0) {
             let (updatedSamples, spikeIssue, spikePenalty) = ThermalAndSpikeRule.evaluateThermalSpike(
                 samples: context.recentTemperatureSamples,
                 currentTempC: tempC,
-                nowTs: context.nowTs
+                nowTs: context.nowTs,
+                tempWarningCelsius: cfg.tempWarningCelsius
             )
             outcome.updatedTemperatureSamples = updatedSamples
             if let spikeIssue = spikeIssue {
@@ -576,10 +591,10 @@ struct DriverStatsAndLatencyRule: HealthRule {
 
         let (latIssue, latPenalty) = DriverStatsAndLatencyRule.evaluateDriverLatency(
             statsValid: hw.statsValid,
-            operationsRead: hw.operationsRead,
-            operationsWritten: hw.operationsWritten,
-            avgReadLatMs: context.avgReadLatMs,
-            avgWriteLatMs: context.avgWriteLatMs
+            operationsRead: context.hasIntervalReadLatency ? hw.operationsRead : 0,
+            operationsWritten: context.hasIntervalWriteLatency ? hw.operationsWritten : 0,
+            avgReadLatMs: context.hasIntervalReadLatency ? context.avgReadLatMs : 0.0,
+            avgWriteLatMs: context.hasIntervalWriteLatency ? context.avgWriteLatMs : 0.0
         )
         if let issue = latIssue {
             outcome.issues.append(issue)

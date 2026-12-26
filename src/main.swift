@@ -469,13 +469,48 @@ func parseCommandLine() {
         }
 
         let interval = max(5.0, ConfigManager.shared.currentConfig.pollIntervalSeconds)
+        let pollInFlightLock = NSLock()
+        var pollInFlight = false
+        let allowMetricsAlerts = !args.contains("--no-alerts") && !SingleInstanceLock.isHeldByAnotherProcess()
         let pollTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         pollTimer.schedule(deadline: .now() + interval, repeating: interval, leeway: .seconds(1))
         pollTimer.setEventHandler {
-            _ = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: true, persistState: true)
+            pollInFlightLock.lock()
+            if pollInFlight {
+                pollInFlightLock.unlock()
+                return
+            }
+            pollInFlight = true
+            pollInFlightLock.unlock()
+            defer {
+                pollInFlightLock.lock()
+                pollInFlight = false
+                pollInFlightLock.unlock()
+            }
+            _ = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: allowMetricsAlerts, persistState: allowMetricsAlerts)
+            if allowMetricsAlerts {
+                _ = AlertCoordinator.shared.drainOutbox(maxDurationSeconds: 5.0)
+            }
         }
         metricsServerPollTimer = pollTimer
         pollTimer.resume()
+
+        // Install graceful SIGINT/SIGTERM handlers so NWListener and timer shut down cleanly
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        let shutdownHandler: () -> Void = {
+            pollTimer.cancel()
+            OpenMetricsServer.shared.stop()
+            DiskHealthMonitor.shared.waitForPendingNotifications(timeout: 3.0)
+            exit(0)
+        }
+        let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: DispatchQueue.global(qos: .userInitiated))
+        sigIntSrc.setEventHandler(handler: shutdownHandler)
+        sigIntSrc.resume()
+        let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global(qos: .userInitiated))
+        sigTermSrc.setEventHandler(handler: shutdownHandler)
+        sigTermSrc.resume()
+        _ = (sigIntSrc, sigTermSrc)
 
         print("================================================================================")
         print("  OPENMETRICS / PROMETHEUS HTTP EXPORTER RUNNING")

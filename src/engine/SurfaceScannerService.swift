@@ -68,9 +68,9 @@ final class SurfaceScannerService: @unchecked Sendable {
 
         var displayName: String {
             switch self {
-            case .quick: return "Quick Probe (64 MB)"
-            case .standard: return "Standard Scan (2 GB)"
-            case .full: return "Full Volume Scan"
+            case .quick: return "Quick File Read Check (64 MB)"
+            case .standard: return "Standard File Read Verification (2 GB)"
+            case .full: return "Full Volume File Read Verification"
             }
         }
 
@@ -135,6 +135,8 @@ final class SurfaceScannerService: @unchecked Sendable {
         let fractionCompleted: Double
         let estimatedRemainingSec: Double?
         let currentFile: String
+        var skippedPermissionFiles: Int = 0
+        var skippedDatalessFiles: Int = 0
 
         var formattedBytesScanned: String {
             ByteCountFormatter.string(fromByteCount: Int64(min(bytesScanned, UInt64(Int64.max))), countStyle: .file)
@@ -185,15 +187,33 @@ final class SurfaceScannerService: @unchecked Sendable {
         }
     }
 
+    /// Resolves the physical scan roots for a mount point. On macOS boot volume `/`,
+    /// standard/full scans include `/System/Volumes/Data` so user/application data is actually verified
+    /// rather than stopping at the ~10 GB read-only Signed System Volume.
+    static func resolveScanRoots(mountPoint: String, mode: SurfaceScanMode) -> [String] {
+        let norm = PathSafety.canonicalMountKey(mountPoint)
+        if norm == "/" {
+            switch mode {
+            case .quick:
+                return ["/System/Library/CoreServices"]
+            case .standard, .full:
+                if FileManager.default.fileExists(atPath: "/System/Volumes/Data") {
+                    return ["/System/Volumes/Data", "/"]
+                }
+                return ["/"]
+            }
+        }
+        return [mountPoint]
+    }
+
     /// Collects regular, same-filesystem candidate files without triggering dataless downloads or firmlink loops.
     private static func collectSafeScanCandidates(
-        rootPath: String,
+        rootPaths: [String],
         mode: SurfaceScanMode,
         maxBytesBudget: UInt64,
         maxFilesBudget: Int,
         isCancelled: () -> Bool
-    ) -> [(path: String, size: UInt64)] {
-        // Disable APFS dataless materialization on this thread, restoring prior policy on exit
+    ) -> (candidates: [(path: String, size: UInt64)], skippedPermissions: Int, skippedDataless: Int) {
         let previousIoPolicy = getiopolicy_np(kIOPolTypeVfsMaterializeDataless, kIOPolScopeThread)
         _ = setiopolicy_np(kIOPolTypeVfsMaterializeDataless, kIOPolScopeThread, kIOPolMaterializeOff)
         defer {
@@ -202,50 +222,79 @@ final class SurfaceScannerService: @unchecked Sendable {
             }
         }
 
-        var rootStat = stat()
-        guard lstat(rootPath, &rootStat) == 0 else { return [] }
-        let rootDev = rootStat.st_dev
-
         var candidates: [(path: String, size: UInt64)] = []
         var accumulatedBytes: UInt64 = 0
+        var skippedPermissions = 0
+        var skippedDataless = 0
+        // Collect a wider pool in quick/standard mode for stratified sampling across directory subtrees
+        let poolMultiplier = (mode == .full) ? 1 : 3
+        let poolFileCap = (mode == .full) ? maxFilesBudget : min(maxFilesBudget * poolMultiplier, 12_000)
 
-        guard let cPath = rootPath.cString(using: .utf8) else { return [] }
-        var paths: [UnsafeMutablePointer<CChar>?] = [strdup(cPath), nil]
-        defer { if let p = paths[0] { free(p) } }
-
-        // FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV guarantees we stay on rootDev and never cross /dev or firmlinks
-        guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return [] }
-        defer { fts_close(fts) }
-
-        while let ent = fts_read(fts) {
+        for rootPath in rootPaths {
             if isCancelled() { break }
-            let info = Int32(ent.pointee.fts_info)
+            var rootStat = stat()
+            guard lstat(rootPath, &rootStat) == 0 else { continue }
+            let rootDev = rootStat.st_dev
 
-            if info == FTS_D {
-                let pathStr = String(cString: ent.pointee.fts_path)
-                if pathStr == "/dev" || pathStr == "/net" || pathStr == "/home" || pathStr == "/System/Volumes" {
-                    fts_set(fts, ent, FTS_SKIP)
+            guard let cPath = rootPath.cString(using: .utf8) else { continue }
+            var paths: [UnsafeMutablePointer<CChar>?] = [strdup(cPath), nil]
+            defer { if let p = paths[0] { free(p) } }
+
+            guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { continue }
+            defer { fts_close(fts) }
+
+            while let ent = fts_read(fts) {
+                if isCancelled() { break }
+                let info = Int32(ent.pointee.fts_info)
+
+                if info == FTS_DNR || info == FTS_ERR || info == FTS_NS {
+                    if ent.pointee.fts_errno == EACCES || ent.pointee.fts_errno == EPERM {
+                        skippedPermissions += 1
+                    }
                     continue
                 }
-            }
 
-            guard info == FTS_F, let stPtr = ent.pointee.fts_statp else { continue }
-            let st = stPtr.pointee
-            guard st.st_dev == rootDev else { continue }
-            guard (st.st_mode & S_IFMT) == S_IFREG else { continue }
-            guard (st.st_flags & kSFDatalessFlag) == 0 else { continue }
-            guard st.st_size > 0 else { continue }
+                if info == FTS_D {
+                    let pathStr = String(cString: ent.pointee.fts_path)
+                    if pathStr == "/dev" || pathStr == "/net" || pathStr == "/home" || pathStr == "/System/Volumes" {
+                        fts_set(fts, ent, FTS_SKIP)
+                        continue
+                    }
+                }
 
-            let fileSize = UInt64(st.st_size)
-            candidates.append((String(cString: ent.pointee.fts_path), fileSize))
-            // Account for the bounded per-file read cap so a single multi-GB file does not halt quick/standard collection at 1 file
-            accumulatedBytes &+= min(fileSize, UInt64(mode.maxBytesPerFile))
+                guard info == FTS_F, let stPtr = ent.pointee.fts_statp else { continue }
+                let st = stPtr.pointee
+                guard st.st_dev == rootDev else { continue }
+                guard (st.st_mode & S_IFMT) == S_IFREG else { continue }
+                if (st.st_flags & kSFDatalessFlag) != 0 {
+                    skippedDataless += 1
+                    continue
+                }
+                guard st.st_size > 0 else { continue }
 
-            if candidates.count >= maxFilesBudget || accumulatedBytes >= maxBytesBudget {
-                break
+                let fileSize = UInt64(st.st_size)
+                candidates.append((String(cString: ent.pointee.fts_path), fileSize))
+                accumulatedBytes &+= min(fileSize, UInt64(mode.maxBytesPerFile))
+
+                if candidates.count >= poolFileCap || (mode == .full && accumulatedBytes >= maxBytesBudget) {
+                    break
+                }
             }
         }
-        return candidates
+
+        // Deterministic stride sampling in quick/standard modes so we don't always hit the same alphabetical prefix
+        if mode != .full && candidates.count > maxFilesBudget {
+            var sampled: [(path: String, size: UInt64)] = []
+            sampled.reserveCapacity(maxFilesBudget)
+            let step = Double(candidates.count) / Double(maxFilesBudget)
+            for i in 0..<maxFilesBudget {
+                let idx = min(candidates.count - 1, Int(Double(i) * step))
+                sampled.append(candidates[idx])
+            }
+            candidates = sampled
+        }
+
+        return (candidates, skippedPermissions, skippedDataless)
     }
 
     func runSurfaceReadScan(
@@ -258,21 +307,17 @@ final class SurfaceScannerService: @unchecked Sendable {
         progressHandler: ((SurfaceScanProgress) -> Void)? = nil
     ) -> (ok: Bool, filesScanned: Int, bytesScanned: UInt64, readErrors: Int, elapsedMs: Double, summary: String) {
         guard !mountPoint.isEmpty else {
-            return (false, 0, 0, 1, 0.0, "Surface scan aborted: Target volume is not mounted.")
+            return (false, 0, 0, 1, 0.0, "File read verification aborted: Target volume is not mounted.")
         }
 
-        let scanRoot: String
-        if mountPoint == "/" {
-            scanRoot = (mode == .quick) ? "/System/Library/CoreServices" : "/"
-        } else {
-            scanRoot = mountPoint
+        let scanRoots = Self.resolveScanRoots(mountPoint: mountPoint, mode: mode)
+        let scanRootLabel = scanRoots.joined(separator: ", ")
+
+        if ParallelDriveProber.shared.isMountQuarantined(mountPoint) {
+            return (false, 0, 0, 1, 0.0, "File read verification aborted: Storage controller on '\(mountPoint)' is unresponsive (quarantined).")
         }
 
-        if ParallelDriveProber.shared.isMountQuarantined(mountPoint) || (scanRoot != mountPoint && ParallelDriveProber.shared.isMountQuarantined(scanRoot)) {
-            return (false, 0, 0, 1, 0.0, "Surface scan aborted: Storage controller on '\(mountPoint)' is unresponsive (quarantined).")
-        }
-
-        return PowerManagementService.shared.withPreventIdleSleepAssertion(reason: "DiskHealthMonitor Surface Scan (\(mode.displayName))") {
+        return PowerManagementService.shared.withPreventIdleSleepAssertion(reason: "DiskHealthMonitor \(mode.displayName)") {
             let effectiveMaxBytes = maxBytesToScan ?? mode.maxBytes
             let effectiveMaxFiles = mode.maxFiles
             let maxPerFile = mode.maxBytesPerFile
@@ -299,27 +344,30 @@ final class SurfaceScannerService: @unchecked Sendable {
             let start = DispatchTime.now()
             var lastProgressReportNs = start.uptimeNanoseconds
 
-            // Collect safe file candidates using kernel dataless protection and FTS_XDEV
-            let candidates = Self.collectSafeScanCandidates(
-                rootPath: scanRoot,
+            let collected = Self.collectSafeScanCandidates(
+                rootPaths: scanRoots,
                 mode: mode,
                 maxBytesBudget: effectiveMaxBytes,
                 maxFilesBudget: effectiveMaxFiles,
                 isCancelled: isCancelledClosure
             )
+            let candidates = collected.candidates
+            var skippedPermissionFiles = collected.skippedPermissions
+            let skippedDatalessFiles = collected.skippedDataless
 
             if isCancelledClosure() {
                 let summary = String(
                     format: "CANCELLED [%@] after 0 files (0 B read, 0 I/O errors)",
                     mode.shortLabel
                 )
-                ConfigManager.shared.log("Surface read scan on '\(scanRoot)': \(summary)")
+                ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
                 return (true, 0, 0, 0, 0.0, summary)
             }
 
             if candidates.isEmpty {
-                let summary = "WARNING: Surface scan (\(mode.shortLabel)) completed with 0 readable files sampled on '\(scanRoot)' (insufficient regular files or read permissions)."
-                ConfigManager.shared.log("Surface read scan on '\(scanRoot)': \(summary)")
+                let permNote = skippedPermissionFiles > 0 ? " (\(skippedPermissionFiles) TCC/permission-restricted paths skipped — grant Full Disk Access to verify protected directories)" : ""
+                let summary = "WARNING: File read verification (\(mode.shortLabel)) sampled 0 readable files on '\(scanRootLabel)'\(permNote)."
+                ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
                 return (false, 0, 0, 0, 0.0, summary)
             }
 
@@ -367,7 +415,9 @@ final class SurfaceScannerService: @unchecked Sendable {
                     throughputMBps: mbps,
                     fractionCompleted: fraction,
                     estimatedRemainingSec: eta,
-                    currentFile: (currentPath as NSString).lastPathComponent
+                    currentFile: (currentPath as NSString).lastPathComponent,
+                    skippedPermissionFiles: skippedPermissionFiles,
+                    skippedDatalessFiles: skippedDatalessFiles
                 ))
             }
 
@@ -382,8 +432,13 @@ final class SurfaceScannerService: @unchecked Sendable {
 
                 let path = candidate.path
                 let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-                if fd < 0 { continue }
-                _ = fcntl(fd, F_NOCACHE, 1)
+                if fd < 0 {
+                    if errno == EACCES || errno == EPERM {
+                        skippedPermissionFiles += 1
+                    }
+                    continue
+                }
+                var usedNoCache = (fcntl(fd, F_NOCACHE, 1) == 0)
 
                 var st = stat()
                 guard fstat(fd, &st) == 0,
@@ -423,7 +478,12 @@ final class SurfaceScannerService: @unchecked Sendable {
                     let toRead = Int(toReadU64)
                     if toRead <= 0 { break }
 
-                    let n = pread(fd, buffer, toRead, offset)
+                    var n = pread(fd, buffer, toRead, offset)
+                    if n < 0 && errno == EINVAL && usedNoCache {
+                        _ = fcntl(fd, F_NOCACHE, 0)
+                        usedNoCache = false
+                        n = pread(fd, buffer, toRead, offset)
+                    }
                     if n > 0 {
                         let readU64 = UInt64(n)
                         fileBytesRead &+= readU64
@@ -481,6 +541,7 @@ final class SurfaceScannerService: @unchecked Sendable {
             let elapsedSec = max(0.001, elapsedMs / 1000.0)
             let avgMBps = (Double(bytesScanned) / (1024.0 * 1024.0)) / elapsedSec
 
+            let permNote = skippedPermissionFiles > 0 ? ", \(skippedPermissionFiles) permission-restricted skipped" : ""
             if wasCancelled {
                 if !currentDamagedExtents.isEmpty {
                     let normMount = (mountPoint as NSString).standardizingPath
@@ -491,16 +552,16 @@ final class SurfaceScannerService: @unchecked Sendable {
                     lock.unlock()
                 }
                 let summary = String(
-                    format: "CANCELLED [%@] after %d files (%@ read at %.1f MB/s in %.2f s, %d I/O errors)",
-                    mode.shortLabel, filesScanned, formatBytes(bytesScanned), avgMBps, elapsedSec, readErrors
+                    format: "CANCELLED [%@] after %d files (%@ read at %.1f MB/s in %.2f s, %d I/O errors%@)",
+                    mode.shortLabel, filesScanned, formatBytes(bytesScanned), avgMBps, elapsedSec, readErrors, permNote
                 )
-                ConfigManager.shared.log("Surface read scan on '\(scanRoot)': \(summary)")
+                ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
                 return (readErrors == 0, filesScanned, bytesScanned, readErrors, elapsedMs, summary)
             }
 
             if filesScanned == 0 {
-                let summary = "WARNING: Surface scan (\(mode.shortLabel)) completed with 0 readable files sampled on '\(scanRoot)' (insufficient regular files or read permissions)."
-                ConfigManager.shared.log("Surface read scan on '\(scanRoot)': \(summary)")
+                let summary = "WARNING: File read verification (\(mode.shortLabel)) sampled 0 readable files on '\(scanRootLabel)'\(permNote.isEmpty ? " (insufficient regular files or read permissions)" : permNote)."
+                ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
                 return (false, 0, 0, readErrors, elapsedMs, summary)
             }
 
@@ -519,9 +580,9 @@ final class SurfaceScannerService: @unchecked Sendable {
             let ok = (readErrors == 0)
             let timeStr = elapsedMs >= 1000.0 ? String(format: "%.2f s", elapsedSec) : String(format: "%.1f ms", elapsedMs)
             let summary = ok
-                ? String(format: "PASSED [%@] (%d files, %@ read directly from media at %.1f MB/s in %@, 0 I/O errors)", mode.shortLabel, filesScanned, formatBytes(bytesScanned), avgMBps, timeStr)
-                : String(format: "FAILED [%@] (%d physical read errors across %d files, %@ read)", mode.shortLabel, readErrors, filesScanned, formatBytes(bytesScanned))
-            ConfigManager.shared.log("Surface read scan on '\(scanRoot)': \(summary)")
+                ? String(format: "PASSED [%@] (%d files, %@ verified at %.1f MB/s in %@, 0 I/O errors%@)", mode.shortLabel, filesScanned, formatBytes(bytesScanned), avgMBps, timeStr, permNote)
+                : String(format: "FAILED [%@] (%d read errors across %d files, %@ verified%@)", mode.shortLabel, readErrors, filesScanned, formatBytes(bytesScanned), permNote)
+            ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
             return (ok, filesScanned, bytesScanned, readErrors, elapsedMs, summary)
         }
     }

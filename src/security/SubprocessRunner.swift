@@ -69,13 +69,21 @@ public enum SubprocessRunner {
             return SubprocessResult(exitCode: -1, stdout: "", stderr: "Failed to init spawn file actions: errno \(faInitRc)", timedOut: false)
         }
         // Keep STDIN_FILENO validly open on /dev/null under POSIX_SPAWN_CLOEXEC_DEFAULT
-        posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_adddup2(&fileActions, outPipe[1], STDOUT_FILENO)
-        posix_spawn_file_actions_adddup2(&fileActions, errPipe[1], STDERR_FILENO)
-        posix_spawn_file_actions_addclose(&fileActions, outPipe[0])
-        posix_spawn_file_actions_addclose(&fileActions, outPipe[1])
-        posix_spawn_file_actions_addclose(&fileActions, errPipe[0])
-        posix_spawn_file_actions_addclose(&fileActions, errPipe[1])
+        let faRcs = [
+            posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0),
+            posix_spawn_file_actions_adddup2(&fileActions, outPipe[1], STDOUT_FILENO),
+            posix_spawn_file_actions_adddup2(&fileActions, errPipe[1], STDERR_FILENO),
+            posix_spawn_file_actions_addclose(&fileActions, outPipe[0]),
+            posix_spawn_file_actions_addclose(&fileActions, outPipe[1]),
+            posix_spawn_file_actions_addclose(&fileActions, errPipe[0]),
+            posix_spawn_file_actions_addclose(&fileActions, errPipe[1])
+        ]
+        if let firstErr = faRcs.first(where: { $0 != 0 }) {
+            posix_spawn_file_actions_destroy(&fileActions)
+            close(outPipe[0]); close(outPipe[1])
+            close(errPipe[0]); close(errPipe[1])
+            return SubprocessResult(exitCode: -1, stdout: "", stderr: "Failed to configure spawn file actions: errno \(firstErr)", timedOut: false)
+        }
 
         var attr: posix_spawnattr_t?
         let attrInitRc = posix_spawnattr_init(&attr)
@@ -97,13 +105,41 @@ public enum SubprocessRunner {
         }
 
         let argvStrings = [executable] + arguments
-        let cArgs = argvStrings.map { strdup($0) } + [nil]
+        var cArgs: [UnsafeMutablePointer<CChar>?] = []
+        cArgs.reserveCapacity(argvStrings.count + 1)
+        for s in argvStrings {
+            guard let dup = strdup(s) else {
+                cArgs.forEach { if let p = $0 { free(p) } }
+                posix_spawn_file_actions_destroy(&fileActions)
+                posix_spawnattr_destroy(&attr)
+                close(outPipe[0]); close(outPipe[1])
+                close(errPipe[0]); close(errPipe[1])
+                return SubprocessResult(exitCode: -1, stdout: "", stderr: "Out of memory duplicating argv", timedOut: false)
+            }
+            cArgs.append(dup)
+        }
+        cArgs.append(nil)
+
         let defaultCleanEnv = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "LANG": "en_US.UTF-8"
         ]
         let envStrings = (environment ?? defaultCleanEnv).map { "\($0.key)=\($0.value)" }
-        let cEnv = envStrings.map { strdup($0) } + [nil]
+        var cEnv: [UnsafeMutablePointer<CChar>?] = []
+        cEnv.reserveCapacity(envStrings.count + 1)
+        for s in envStrings {
+            guard let dup = strdup(s) else {
+                cArgs.forEach { if let p = $0 { free(p) } }
+                cEnv.forEach { if let p = $0 { free(p) } }
+                posix_spawn_file_actions_destroy(&fileActions)
+                posix_spawnattr_destroy(&attr)
+                close(outPipe[0]); close(outPipe[1])
+                close(errPipe[0]); close(errPipe[1])
+                return SubprocessResult(exitCode: -1, stdout: "", stderr: "Out of memory duplicating envp", timedOut: false)
+            }
+            cEnv.append(dup)
+        }
+        cEnv.append(nil)
 
         defer {
             cArgs.forEach { if let p = $0 { free(p) } }
@@ -129,37 +165,32 @@ public enum SubprocessRunner {
         }
 
         // Drain stdout/stderr concurrently BEFORE waitpid to prevent 64KB pipe buffer deadlock.
-        // Uses non-blocking poll() bounded by a post-exit grace deadline so detached grandchildren
-        // that inherited pipe descriptors cannot hang SubprocessRunner.run indefinitely.
-        var outData = Data()
-        var outTruncated = false
-        var errData = Data()
-        var errTruncated = false
-        let drainStateLock = NSLock()
-        var drainCutoffUptime: TimeInterval? = nil
+        let outBuffer = LockedPipeOutput()
+        let errBuffer = LockedPipeOutput()
+        let drainCutoff = LockedDrainCutoff()
         let drainGroup = DispatchGroup()
 
-        let readCutoff: () -> TimeInterval? = {
-            drainStateLock.lock()
-            defer { drainStateLock.unlock() }
-            return drainCutoffUptime
-        }
+        let outFd = outPipe[0]
+        let errFd = errPipe[0]
 
         drainGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            (outData, outTruncated) = Self.drainFd(outPipe[0], cutoffProvider: readCutoff)
-            close(outPipe[0])
+            let (d, trunc) = Self.drainFd(outFd, cutoffProvider: { drainCutoff.get() })
+            outBuffer.set(data: d, truncated: trunc)
+            close(outFd)
             drainGroup.leave()
         }
 
         drainGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            (errData, errTruncated) = Self.drainFd(errPipe[0], cutoffProvider: readCutoff)
-            close(errPipe[0])
+            let (d, trunc) = Self.drainFd(errFd, cutoffProvider: { drainCutoff.get() })
+            errBuffer.set(data: d, truncated: trunc)
+            close(errFd)
             drainGroup.leave()
         }
 
         let exitSemaphore = DispatchSemaphore(value: 0)
+        let exitedFlag = LockedExitFlag()
         var timedOut = false
 
         // Monitor child exit without reaping it yet (keeps zombie so PID/PGID cannot be recycled)
@@ -169,21 +200,18 @@ public enum SubprocessRunner {
             queue: DispatchQueue.global(qos: .utility)
         )
         procSource.setEventHandler {
+            exitedFlag.markExited()
             exitSemaphore.signal()
         }
         procSource.resume()
 
         let waitResult = exitSemaphore.wait(timeout: .now() + safeTimeout)
 
-        if waitResult == .timedOut {
+        if waitResult == .timedOut && !exitedFlag.didExit() {
             timedOut = true
-            // Leader `pid` is still unreaped; PGID `-pid` is guaranteed valid and unrecycled
             kill(-pid, SIGTERM)
-
-            // Keep procSource active during the 200ms SIGTERM grace window so clean exits wake immediately
             _ = exitSemaphore.wait(timeout: .now() + 0.2)
-            // Unconditionally SIGKILL the entire process group BEFORE waitpid (while unreaped zombie `pid`
-            // still pins PGID `-pid`) so grandchildren that ignored SIGTERM are never orphaned.
+            // Unconditionally SIGKILL entire process group BEFORE waitpid while zombie `pid` pins PGID `-pid`
             kill(-pid, SIGKILL)
         }
         procSource.cancel()
@@ -192,10 +220,13 @@ public enum SubprocessRunner {
         var status: Int32 = 0
         while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
 
+        // If child actually exited cleanly right as timeout expired (before SIGTERM/SIGKILL took effect), honor clean exit
+        if timedOut && (status & 0x7f) == 0 {
+            timedOut = false
+        }
+
         // Bound remaining pipe drain to 0.25s post-exit in case a detached grandchild held stdout/stderr open
-        drainStateLock.lock()
-        drainCutoffUptime = ProcessInfo.processInfo.systemUptime + 0.25
-        drainStateLock.unlock()
+        drainCutoff.set(ProcessInfo.processInfo.systemUptime + 0.25)
         drainGroup.wait()
 
         let exitCode: Int32
@@ -204,9 +235,12 @@ public enum SubprocessRunner {
         } else if (status & 0x7f) == 0 {
             exitCode = (status >> 8) & 0xff
         } else {
-            exitCode = -1
+            let sig = status & 0x7f
+            exitCode = 128 + sig
         }
 
+        let (outData, outTruncated) = outBuffer.get()
+        let (errData, errTruncated) = errBuffer.get()
         var outString = String(decoding: outData, as: UTF8.self)
         if outTruncated {
             outString += "\n... [output truncated at 1 MiB]"
@@ -222,6 +256,40 @@ public enum SubprocessRunner {
             stderr: errString,
             timedOut: timedOut
         )
+    }
+
+    private final class LockedPipeOutput: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        private var truncated = false
+        func set(data: Data, truncated: Bool) {
+            lock.lock(); self.data = data; self.truncated = truncated; lock.unlock()
+        }
+        func get() -> (Data, Bool) {
+            lock.lock(); defer { lock.unlock() }; return (data, truncated)
+        }
+    }
+
+    private final class LockedDrainCutoff: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cutoff: TimeInterval? = nil
+        func set(_ val: TimeInterval) {
+            lock.lock(); cutoff = val; lock.unlock()
+        }
+        func get() -> TimeInterval? {
+            lock.lock(); defer { lock.unlock() }; return cutoff
+        }
+    }
+
+    private final class LockedExitFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var exited = false
+        func markExited() {
+            lock.lock(); exited = true; lock.unlock()
+        }
+        func didExit() -> Bool {
+            lock.lock(); defer { lock.unlock() }; return exited
+        }
     }
 
     public static let maxOutputBytes: Int = 1_048_576 // 1 MiB cap per stream
