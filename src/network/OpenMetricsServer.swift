@@ -273,7 +273,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
             finished = true
             stateLock.unlock()
             if shouldClose {
-                if !graceful {
+                if graceful {
                     connection.cancel()
                 } else {
                     connection.forceCancel()

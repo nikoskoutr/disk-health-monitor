@@ -2496,8 +2496,106 @@ func runHealthRulesTests() {
 
             print("  [OK] M2-3 & M2-4 CanaryStatus, Per-Rule Hysteresis, RO Guard, Subprocess & Scanner (74a-74f) verified")
         }
+    }
 
+    // ====================================================================
+    // Test 79: Whole-Branch Review Regression Suite (Crit #1-#4, Imp #5-#13, Minor #14)
+    // ====================================================================
+    do {
+        print("Swift Unit Test 79: Whole-Branch Review Regression Suite...")
 
+        // 79a. Crit #2: Healthy SATA/ATA drive (smartSourceType == 2, availableSpare == 0) must NOT fire SPARE_CRITICAL
+        var ataOkHw = makeMockDiskHardwareMetrics(
+            found: true, bsdName: "disk19", serialNumber: "ATA_HEALTHY_79",
+            interconnectType: "SATA", protocolType: "SATA", isInternal: false, isRemovable: true,
+            smartValid: true, criticalWarning: 0, temperatureCelsius: 36,
+            availableSpare: 0, availableSpareThreshold: 0, percentageUsed: 0
+        )
+        ataOkHw.smartSourceType = 2
+        ataOkHw.temperatureValid = true
+        let ataOkCtx = HealthEvaluationContext(
+            nowTs: 1_760_000_000,
+            config: DiskHealthConfig(),
+            hardware: ataOkHw,
+            linkSpeedFormatted: "6 Gbps",
+            interconnect: "SATA",
+            mountToInspect: "/Volumes/SATA79",
+            filesystem: FilesystemMountMetrics(isMounted: true, mountPoint: "/Volumes/SATA79", filesystemType: "apfs", isReadOnly: false, totalBytes: 1_000_000_000_000, freeBytes: 500_000_000_000, purgeableBytes: 0, usedBytes: 500_000_000_000, usedPercent: 50.0),
+            subpathsStatus: [:],
+            canaryOk: true,
+            canaryLatencyMs: 1.0,
+            canaryError: "",
+            avgReadLatMs: 1.0,
+            avgWriteLatMs: 1.0,
+            inWakeGrace: false,
+            hostThermalState: .nominal,
+            driveState: DriveBaselineState(),
+            recentTemperatureSamples: []
+        )
+        let ataEnduranceOut = EnduranceAndSpareRule().evaluate(context: ataOkCtx)
+        assertTrue(ataEnduranceOut.issues.isEmpty, "Healthy SATA/ATA drive (smartSourceType==2) with availableSpare==0 must NOT fire SPARE_CRITICAL")
+
+        // 79b. Imp #10: Failing ATA drive (ATA_SMART_FAILED / ATA_PENDING_UNCORRECTABLE) escalates TM_BACKUP_STALE to CRITICAL
+        let staleTm79 = TimeMachineStatus(isConfigured: true, destinationNames: ["TM"], latestBackupTimestamp: 1000, ageHours: 100, lastCheckedTimestamp: 1000 + 100 * 3600)
+        let ataFailSnap = DiskHealthSnapshot(
+            timestamp: 1_760_000_000, formattedTime: "2026-04-01", formattedShortTime: "12:00",
+            overallSeverity: .critical, healthScore: 40,
+            issues: [HealthIssue(code: "ATA_PENDING_UNCORRECTABLE", severity: .critical, title: "Pending/Uncorrectable", detail: "1 pending")],
+            hardwareFound: true, vendorName: "WD", productName: "Red", productRevision: "",
+            bsdName: "disk19", serialNumber: "ATA_FAIL_79", usbSerialNumber: "ATA_FAIL_79",
+            interconnectType: "SATA", protocolType: "SATA", isInternal: false, isRemovable: true,
+            linkSpeedBps: 6_000_000_000, linkSpeedFormatted: "6 Gbps", isMounted: true, mountPoint: "/Volumes/WD",
+            filesystemType: "apfs", isReadOnly: false, totalBytes: 1_000_000_000_000, freeBytes: 500_000_000_000,
+            usedBytes: 500_000_000_000, usedPercent: 50.0, subpathsStatus: [:],
+            canaryOk: true, canaryLatencyMs: 1.0, canaryError: "",
+            smartValid: true, criticalWarning: 0, temperatureCelsius: 38, peakTemperatureCelsius: 38,
+            availableSpare: 0, availableSpareThreshold: 0, percentageUsed: 0, lifeRemainingPercent: 100,
+            totalTerabytesRead: 0, totalTerabytesWritten: 0, powerCycles: 10, powerOnHours: 1000,
+            unsafeShutdowns: 0, mediaErrors: 0, errorInfoLogEntries: 0, statsValid: true,
+            sessionBytesRead: 0, sessionBytesWritten: 0, operationsRead: 100, operationsWritten: 100,
+            errorsRead: 0, errorsWritten: 0, retriesRead: 0, retriesWritten: 0,
+            avgReadLatencyMs: 1, avgWriteLatencyMs: 1, readThroughputMBps: 0, writeThroughputMBps: 0,
+            lastVerifyResult: "Verified OK", lastVerifyOk: true
+        )
+        let ataTmFleet = FleetHealthRulePipeline.evaluateFleetIssues(disks: [ataFailSnap], hostThermalState: .nominal, timeMachineStatus: staleTm79, config: DiskHealthConfig())
+        assertTrue(ataTmFleet.contains(where: { $0.code == "TM_BACKUP_STALE" && $0.severity == .critical }), "ATA_PENDING_UNCORRECTABLE must escalate stale Time Machine to CRITICAL")
+
+        // 79c. Crit #1: Transactional unsnoozeAlert survives state.json reload without merge resurrection
+        monitor.snoozeAlert(driveKey: "REV79_DRV", issueCode: "DISK_SPACE_WARNING", durationSeconds: 3600)
+        assertTrue(monitor.persistentState.snoozedAlerts["REV79_DRV:DISK_SPACE_WARNING"] != nil, "Snooze must be persisted before unsnooze")
+        monitor.unsnoozeAlert(driveKey: "REV79_DRV", issueCode: "DISK_SPACE_WARNING")
+        let reloadedAfterUnsnooze = PersistentStateStore.loadState()
+        assertTrue(reloadedAfterUnsnooze.snoozedAlerts["REV79_DRV:DISK_SPACE_WARNING"] == nil, "unsnoozeAlert must delete snooze on disk without merge resurrection")
+
+        // 79d. Crit #4: AtomicFileWriter does not mutate existing parent directory permissions by default
+        let sharedDir79 = "\(ConfigManager.shared.configDir)/shared_parent_79"
+        try? FileManager.default.removeItem(atPath: sharedDir79)
+        try? FileManager.default.createDirectory(atPath: sharedDir79, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sharedDir79)
+        let written79 = AtomicFileWriter.writeRestricted(data: Data("ok".utf8), toPath: "\(sharedDir79)/out.txt", permissions: 0o600)
+        assertTrue(written79, "AtomicFileWriter must succeed into existing 0755 parent directory")
+        let parentPerms = (try? FileManager.default.attributesOfItem(atPath: sharedDir79)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        assertTrue(parentPerms == 0o755, "AtomicFileWriter must preserve existing 0755 parent dir perms when enforceParentDirPermissions=false, got \(String(parentPerms, radix: 8))")
+        try? FileManager.default.removeItem(atPath: sharedDir79)
+
+        // 79e. Crit #3: SecretStore in Keychain-only mode never leaks plaintext to .secrets.json on errSecInteractionNotAllowed
+        SecretStore.shared.resetForTesting()
+        SecretStore.shared.useKeychainOptIn = true
+        SecretStore.shared.simulatedKeychainStatusForTesting = errSecInteractionNotAllowed
+        let lockedSetOk = SecretStore.shared.setSecret("SUPER_SECRET_79", forKey: "telegramBotToken", allowInteractiveKeychain: false)
+        assertTrue(!lockedSetOk, "setSecret in Keychain-only mode must fail closed when Keychain is locked")
+        assertTrue(SecretStore.shared.isKeychainLockedWarning, "Locked Keychain write must set isKeychainLockedWarning")
+        let rawSecrets79 = (try? String(contentsOfFile: SecretStore.shared.fallbackSecretsPath, encoding: .utf8)) ?? ""
+        assertTrue(!rawSecrets79.contains("SUPER_SECRET_79"), "Keychain-only mode must NEVER leak plaintext secret into .secrets.json")
+        SecretStore.shared.resetForTesting()
+
+        // 79f. Minor #14: Rotational HDD latency uses 150/400 ms thresholds instead of SSD 50/200 ms
+        let (hdd100Issue, _) = DriverStatsAndLatencyRule.evaluateDriverLatency(statsValid: true, operationsRead: 200, operationsWritten: 200, avgReadLatMs: 100.0, avgWriteLatMs: 100.0, isRotational: true)
+        assertTrue(hdd100Issue == nil, "Rotational HDD with 100ms latency must NOT alert (threshold 150ms)")
+        let (hdd200Issue, _) = DriverStatsAndLatencyRule.evaluateDriverLatency(statsValid: true, operationsRead: 200, operationsWritten: 200, avgReadLatMs: 200.0, avgWriteLatMs: 100.0, isRotational: true)
+        assertTrue(hdd200Issue?.code == "IO_LATENCY_WARNING", "Rotational HDD with 200ms latency must trigger IO_LATENCY_WARNING (150-400ms)")
+
+        print("  [OK] Whole-Branch Review Regression Suite (79a-79f) verified")
     }
 
 }

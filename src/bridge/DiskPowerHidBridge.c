@@ -33,57 +33,59 @@ static void resolveDarkWakeSymbolsOnce(void) {
 int DiskIsDarkWakeActive(void) {
     pthread_once(&sDarkWakeResolveOnce, resolveDarkWakeSymbolsOnce);
 
-    // 1. Inspect IOPMrootDomain "Wake Type" for explicit DarkWake / Maintenance power state
-    io_service_t rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
-    if (rootDomain != 0) {
-        CFTypeRef wakeTypeRef = IORegistryEntryCreateCFProperty(rootDomain, CFSTR("Wake Type"), kCFAllocatorDefault, 0);
-        if (wakeTypeRef) {
-            bool isExplicitDarkWake = false;
-            if (CFGetTypeID(wakeTypeRef) == CFStringGetTypeID()) {
-                char wtBuf[128] = {0};
-                if (CFStringGetCString((CFStringRef)wakeTypeRef, wtBuf, sizeof(wtBuf), kCFStringEncodingUTF8)) {
-                    if (strstr(wtBuf, "DarkWake") != NULL || strstr(wtBuf, "Maintenance") != NULL) {
-                        isExplicitDarkWake = true;
-                    }
-                }
-            }
-            CFRelease(wakeTypeRef);
-            if (isExplicitDarkWake) {
-                IOObjectRelease(rootDomain);
-                return 1;
-            }
-        }
-        IOObjectRelease(rootDomain);
-    }
-
-    // 2. Inspect IODisplayWrangler IOPowerManagement CurrentPowerState (< 4 indicates display asleep)
+    // 1. Check live display power state FIRST: if the display is awake (CurrentPowerState >= 4),
+    //    we are definitely NOT in Dark Wake even if IOPMrootDomain retains a stale "DarkWake to FullWake" Wake Type.
     io_service_t wrangler = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IODisplayWrangler"));
     if (wrangler != 0) {
         CFTypeRef pmRef = IORegistryEntryCreateCFProperty(wrangler, CFSTR("IOPowerManagement"), kCFAllocatorDefault, 0);
         IOObjectRelease(wrangler);
         if (pmRef) {
-            int asleep = 0;
+            int32_t pwrState = -1;
             if (CFGetTypeID(pmRef) == CFDictionaryGetTypeID()) {
                 CFTypeRef stateRef = CFDictionaryGetValue((CFDictionaryRef)pmRef, CFSTR("CurrentPowerState"));
                 if (stateRef && CFGetTypeID(stateRef) == CFNumberGetTypeID()) {
-                    int32_t pwrState = 4;
-                    if (CFNumberGetValue((CFNumberRef)stateRef, kCFNumberSInt32Type, &pwrState)) {
-                        if (pwrState < 4) asleep = 1;
-                    }
+                    (void)CFNumberGetValue((CFNumberRef)stateRef, kCFNumberSInt32Type, &pwrState);
                 }
             }
             CFRelease(pmRef);
-            return asleep;
+            if (pwrState >= 4) {
+                return 0; // Display actively awake -> Full Wake
+            }
+            if (pwrState >= 0 && pwrState < 4) {
+                return 1; // Display asleep -> Dark Wake / sleep
+            }
         }
     }
 
-    // 3. Fallback to CoreGraphics display sleep query (unaffected by Fast User Switching)
+    // 2. Check CoreGraphics display sleep query (unaffected by Fast User Switching)
     if (sCgMainDisplayIdFn && sCgDisplayIsAsleepFn) {
         uint32_t mainId = sCgMainDisplayIdFn();
-        if (mainId != 0 && sCgDisplayIsAsleepFn(mainId) != 0) {
-            return 1;
+        if (mainId != 0) {
+            return (sCgDisplayIsAsleepFn(mainId) != 0) ? 1 : 0;
         }
     }
+
+    // 3. Headless fallback (no display wrangler / no main display): inspect IOPMrootDomain "Wake Type"
+    io_service_t rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
+    if (rootDomain != 0) {
+        CFTypeRef wakeTypeRef = IORegistryEntryCreateCFProperty(rootDomain, CFSTR("Wake Type"), kCFAllocatorDefault, 0);
+        IOObjectRelease(rootDomain);
+        if (wakeTypeRef) {
+            bool isExplicitDarkWake = false;
+            if (CFGetTypeID(wakeTypeRef) == CFStringGetTypeID()) {
+                char wtBuf[128] = {0};
+                if (CFStringGetCString((CFStringRef)wakeTypeRef, wtBuf, sizeof(wtBuf), kCFStringEncodingUTF8)) {
+                    if (strstr(wtBuf, "FullWake") == NULL &&
+                        (strstr(wtBuf, "DarkWake") != NULL || strstr(wtBuf, "Maintenance") != NULL)) {
+                        isExplicitDarkWake = true;
+                    }
+                }
+            }
+            CFRelease(wakeTypeRef);
+            return isExplicitDarkWake ? 1 : 0;
+        }
+    }
+
     return 0;
 }
 

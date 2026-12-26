@@ -53,7 +53,10 @@ final class DiskArbitrationMonitor: @unchecked Sendable {
         session = nil
         lock.unlock()
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        DAUnregisterCallback(sess, unsafeBitCast(daUnmountOrEjectApprovalCallback as DADiskUnmountApprovalCallback, to: UnsafeMutableRawPointer.self), selfPtr)
+        let cbPtr = unsafeBitCast(daUnmountOrEjectApprovalCallback as DADiskUnmountApprovalCallback, to: UnsafeMutableRawPointer.self)
+        // Unregister twice: once for unmount approval and once for eject approval
+        DAUnregisterCallback(sess, cbPtr, selfPtr)
+        DAUnregisterCallback(sess, cbPtr, selfPtr)
         DASessionSetDispatchQueue(sess, nil)
     }
 
@@ -63,7 +66,10 @@ final class DiskArbitrationMonitor: @unchecked Sendable {
         if !normMount.isEmpty { cleanUnmountByMount[normMount] = timestamp }
         if !bsdName.isEmpty { cleanUnmountByBsd[bsdName] = timestamp }
         lock.unlock()
-        DiskHealthMonitor.shared.recordCleanUnmount(bsdName: bsdName, mountPoint: normMount, timestamp: timestamp)
+        // Dispatch state persistence asynchronously so DiskArbitration approval callbacks never block on engineLock/state.lock
+        DispatchQueue.global(qos: .utility).async {
+            DiskHealthMonitor.shared.recordCleanUnmount(bsdName: bsdName, mountPoint: normMount, timestamp: timestamp)
+        }
     }
 
     func lastCleanUnmountTimestamp(bsdName: String, mountPoint: String) -> TimeInterval? {

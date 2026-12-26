@@ -299,7 +299,14 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
     private let configLock = NSRecursiveLock()
     private var persistedConfig: DiskHealthConfig
     private var _config: DiskHealthConfig
+    private var _hasExplicitSingleTargetOverride: Bool = false
     private(set) var dotEnvTelegramToken: String? = nil
+
+    var hasExplicitSingleTargetOverride: Bool {
+        configLock.lock()
+        defer { configLock.unlock() }
+        return _hasExplicitSingleTargetOverride
+    }
     private(set) var dotEnvChatId: String? = nil
     private(set) var dotEnvWebhookUrl: String? = nil
 
@@ -677,6 +684,11 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         if volumePath != nil || deviceQuery != nil {
             next.monitorAllDisks = false
             next.monitoredTargets = []
+            next.selectedTargets = []
+            next.targetMode = .selected
+            self._hasExplicitSingleTargetOverride = true
+        } else {
+            self._hasExplicitSingleTargetOverride = false
         }
         self._config = next
         configLock.unlock()
@@ -687,6 +699,10 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         configLock.lock()
         var next = self._config
         next.monitorAllDisks = all
+        next.targetMode = all ? .all : (next.monitoredTargets.isEmpty ? .auto : .selected)
+        if all {
+            self._hasExplicitSingleTargetOverride = false
+        }
         self._config = next
         configLock.unlock()
         notifyObjectWillChangeOnMain()

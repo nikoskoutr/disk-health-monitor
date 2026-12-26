@@ -483,7 +483,7 @@ final class DiagnosticExporter: @unchecked Sendable {
                 <tr>
                   <td><b>\(esc(d.vendorName)) \(esc(d.productName))</b></td>
                   <td><code>\(esc(d.bsdName))</code></td>
-                  <td><code>\(esc(d.mountPoint.isEmpty ? "Unmounted" : d.mountPoint))</code></td>
+                  <td><code>\(esc(d.mountPoint.isEmpty ? "Unmounted" : maskPath(d.mountPoint)))</code></td>
                   <td>\(d.hasTemperature ? "\(d.temperatureCelsius)°C" : "N/A")</td>
                   <td>\(d.smartValid ? "\(d.lifeRemainingPercent)% Left" : "N/A")</td>
                   <td>\(d.smartValid ? String(format: "%.2f TBW", d.totalTerabytesWritten) : "N/A")</td>
@@ -510,10 +510,10 @@ final class DiagnosticExporter: @unchecked Sendable {
 
         var issuesRows = ""
         if snap.issues.isEmpty {
-            issuesRows = "<tr><td colspan='3' style='color:#10b981;font-weight:600;'>✅ All 15 hardware, thermal, and filesystem health checks passed.</td></tr>"
+            issuesRows = "<tr><td colspan='3' style='color:#10b981;font-weight:600;'>✅ All 16 hardware, thermal, and filesystem health checks passed.</td></tr>"
         } else {
             for issue in snap.issues {
-                issuesRows += "<tr><td><b>\(esc(issue.severity.rawValue))</b></td><td><code>\(esc(issue.code))</code></td><td><b>\(esc(issue.title))</b>: \(esc(issue.detail))</td></tr>"
+                issuesRows += "<tr><td><b>\(esc(issue.severity.rawValue))</b></td><td><code>\(esc(issue.code))</code></td><td><b>\(esc(issue.title))</b>: \(esc(maskPath(issue.detail)))</td></tr>"
             }
         }
 

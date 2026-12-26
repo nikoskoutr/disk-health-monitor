@@ -129,6 +129,15 @@ enum PersistentStateStore {
             if let incTs = merged.lastAlertTimestampByCode[k] {
                 merged.lastAlertTimestampByCode[k] = max(diskTs, incTs)
             } else {
+                // Do not resurrect alert cooldowns intentionally purged by a newer recovery on this drive
+                if let colonIdx = k.firstIndex(of: ":"), !k.hasSuffix(":DAILY_DIGEST") {
+                    let drvKey = String(k[..<colonIdx])
+                    let incRecTs = incoming.drives[drvKey]?.lastRecoveryTimestamp ?? 0
+                    let diskRecTs = onDisk.drives[drvKey]?.lastRecoveryTimestamp ?? 0
+                    if incRecTs > diskRecTs && diskTs <= incRecTs {
+                        continue
+                    }
+                }
                 merged.lastAlertTimestampByCode[k] = diskTs
             }
         }
@@ -178,6 +187,33 @@ enum PersistentStateStore {
             merged.recentActionExecutions = combined
         }
         return merged
+    }
+
+    /// Atomically reloads `state.json` under `state.lock`, merges with `currentState`, applies targeted
+    /// mutations/deletions directly to the reloaded state (so intentional deletions are never resurrected),
+    /// writes `0600` atomically, and returns the updated state.
+    @discardableResult
+    static func updateState(
+        currentState: DiskPersistentState,
+        lastSavedState: inout DiskPersistentState?,
+        _ mutator: (inout DiskPersistentState) -> Void
+    ) -> DiskPersistentState {
+        let path = ConfigManager.shared.stateFilePath
+        var finalState = currentState
+        withStateFileLock {
+            var base = currentState
+            if let diskData = try? Data(contentsOf: URL(fileURLWithPath: path)),
+               let onDisk = try? JSONDecoder().decode(DiskPersistentState.self, from: diskData) {
+                base = mergeStates(onDisk: onDisk, incoming: currentState)
+            }
+            mutator(&base)
+            if let data = try? prettyJSONEncoder.encode(base),
+               AtomicFileWriter.writeRestricted(data: data, toPath: path, permissions: 0o600) {
+                lastSavedState = base
+            }
+            finalState = base
+        }
+        return finalState
     }
 
     /// Saves `state` to `state.json` under `flock` on `state.lock` using reload-and-merge

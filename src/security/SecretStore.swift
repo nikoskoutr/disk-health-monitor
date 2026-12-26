@@ -16,14 +16,20 @@ import Darwin
 /// Atomic file replacement utility enforcing POSIX 0600 permissions and O_NOFOLLOW symlink safety.
 enum AtomicFileWriter {
     @discardableResult
-    static func writeRestricted(data: Data, toPath path: String, permissions: mode_t = 0o600) -> Bool {
+    static func writeRestricted(
+        data: Data,
+        toPath path: String,
+        permissions: mode_t = 0o600,
+        enforceParentDirPermissions: Bool = false
+    ) -> Bool {
         let fm = FileManager.default
         let parentDir = (path as NSString).deletingLastPathComponent
         if !parentDir.isEmpty {
             if !fm.fileExists(atPath: parentDir) {
                 try? fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            } else if enforceParentDirPermissions {
+                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir)
             }
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir)
         }
 
         let tmpPath = "\(path).tmp.\(getpid()).\(UUID().uuidString)"
@@ -248,14 +254,14 @@ final class SecretStore: @unchecked Sendable {
         let customOverride = isCustomConfigDirOverride
         lock.unlock()
 
-        if optIn && allowInteractiveKeychain {
+        if optIn {
             let status: OSStatus
             if let sim = simulated {
                 status = sim
             } else if customOverride {
                 status = errSecSuccess
             } else {
-                status = writeSecretToKeychainRaw(value, forKey: key)
+                status = writeSecretToKeychainRaw(value, forKey: key, allowInteractive: allowInteractiveKeychain)
             }
 
             lock.lock()
@@ -270,13 +276,12 @@ final class SecretStore: @unchecked Sendable {
                 }
                 return true
             } else {
+                // Fail closed in Keychain-only mode: never leak plaintext into .secrets.json while optIn == true
                 _ = handleKeychainFailureStatusLocked(status)
-                // Fall through to save locally so user credentials are never lost on denial
-                guard var secrets = loadFallbackSecrets(forMutation: true) else { return false }
-                secrets[key] = value
-                let saved = saveFallbackSecrets(secrets)
-                if saved { sessionKeychainCache[key] = value }
-                return saved
+                if status == errSecInteractionNotAllowed {
+                    _isKeychainLockedWarning = true
+                }
+                return false
             }
         }
 
@@ -533,15 +538,20 @@ final class SecretStore: @unchecked Sendable {
 
     // MARK: - Private Keychain Helpers
 
-    private func writeSecretToKeychainRaw(_ value: String, forKey key: String) -> OSStatus {
+    private func writeSecretToKeychainRaw(_ value: String, forKey key: String, allowInteractive: Bool = true) -> OSStatus {
         guard let data = value.data(using: .utf8) else {
             return errSecParam
         }
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: key
         ]
+        if !allowInteractive {
+            let ctx = LAContext()
+            ctx.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = ctx
+        }
         let status = SecItemCopyMatching(query as CFDictionary, nil)
         if status == errSecSuccess {
             let updateAttrs: [String: Any] = [kSecValueData as String: data]

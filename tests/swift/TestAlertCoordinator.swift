@@ -440,7 +440,7 @@ func runAlertCoordinatorTests() {
             try FileManager.default.createDirectory(atPath: looseDir72, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
             defer { try? FileManager.default.removeItem(atPath: looseDir72) }
             let targetFile72 = (looseDir72 as NSString).appendingPathComponent("sec.json")
-            assertTrue(AtomicFileWriter.writeRestricted(data: Data("{}".utf8), toPath: targetFile72, permissions: 0o600), "AtomicFileWriter must succeed")
+            assertTrue(AtomicFileWriter.writeRestricted(data: Data("{}".utf8), toPath: targetFile72, permissions: 0o600, enforceParentDirPermissions: true), "AtomicFileWriter must succeed")
             let dirPerms = (try? FileManager.default.attributesOfItem(atPath: looseDir72)[.posixPermissions] as? NSNumber)?.intValue ?? 0
             assertTrue((dirPerms & 0o777) == 0o700, "AtomicFileWriter must tighten existing parentDir permissions to 0700, got \(String(dirPerms, radix: 8))")
 

@@ -100,6 +100,9 @@ final class ActionRuleEngine: @unchecked Sendable {
         if m == "/" || m == "/System" || m.hasPrefix("/System/Volumes") || m.hasPrefix("/private/") {
             return true
         }
+        if !m.isEmpty && PathSafety.isBootOrSystemVolumePath(m) {
+            return true
+        }
         return false
     }
 
@@ -548,6 +551,9 @@ final class ActionRuleEngine: @unchecked Sendable {
             guard !target.isEmpty else {
                 return (.failed, "Cannot eject: no BSD device name or mount point available.")
             }
+            if target.hasPrefix("/") && !target.hasPrefix("/dev/") && !PathSafety.isExternalSafeVolumePath(target) {
+                return (.blockedBySafetyGuard, "Blocked eject of non-external/protected path '\(target)'.")
+            }
             let res = Self.runSandboxedCommand(
                 executablePath: "/usr/sbin/diskutil",
                 arguments: ["eject", target],
@@ -558,6 +564,9 @@ final class ActionRuleEngine: @unchecked Sendable {
         case .remountReadOnly:
             guard snapshot.isMounted && !snapshot.mountPoint.isEmpty else {
                 return (.failed, "Cannot remount read-only: volume is not currently mounted.")
+            }
+            guard PathSafety.isExternalSafeVolumePath(snapshot.mountPoint) else {
+                return (.blockedBySafetyGuard, "Blocked read-only remount of protected/non-external volume '\(snapshot.mountPoint)'.")
             }
             let res = Self.runSandboxedCommand(
                 executablePath: "/sbin/mount",

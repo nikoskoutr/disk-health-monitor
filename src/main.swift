@@ -821,7 +821,7 @@ func parseCommandLine() {
         let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global(qos: .userInitiated))
         sigTermSrc.setEventHandler(handler: shutdownHandler)
         sigTermSrc.resume()
-        _ = (sigIntSrc, sigTermSrc)
+        metricsServerSignalSources = [sigIntSrc, sigTermSrc]
 
         let displayHost = OpenMetricsServer.isLoopbackBindAddress(bindAddr) ? "127.0.0.1" : bindAddr
         print("================================================================================")
@@ -1248,6 +1248,7 @@ func resolveAppBundleExecutableURL() -> (bundleURL: URL, executableURL: URL)? {
 }
 
 private var metricsServerPollTimer: DispatchSourceTimer?
+private var metricsServerSignalSources: [DispatchSourceSignal] = []
 
 func makeDetachedGuiEnvironment(from env: [String: String]) -> [String: String] {
     var clean: [String: String] = [:]

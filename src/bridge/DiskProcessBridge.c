@@ -134,15 +134,17 @@ static bool pathMatchesMount(const char *filePath, const char *normMount, size_t
         (filePath[mountLen] == '/' || filePath[mountLen] == '\0')) {
         return true;
     }
-    // Handle APFS firmlinked system/user paths when inspecting /System/Volumes/Data
+    // Handle APFS firmlinked system/user paths (including exact directory CWD) when inspecting /System/Volumes/Data
     if (strcmp(normMount, "/System/Volumes/Data") == 0) {
-        if (strncmp(filePath, "/Users/", 7) == 0 ||
-            strncmp(filePath, "/Applications/", 14) == 0 ||
-            strncmp(filePath, "/Library/", 9) == 0 ||
-            strncmp(filePath, "/opt/", 5) == 0 ||
-            strncmp(filePath, "/usr/local/", 11) == 0 ||
-            strncmp(filePath, "/private/var/", 13) == 0) {
-            return true;
+        static const char *const kDataPrefixes[] = {
+            "/Users", "/Applications", "/Library", "/opt", "/usr/local", "/private/var"
+        };
+        for (size_t i = 0; i < sizeof(kDataPrefixes) / sizeof(kDataPrefixes[0]); i++) {
+            size_t pLen = strlen(kDataPrefixes[i]);
+            if (strncmp(filePath, kDataPrefixes[i], pLen) == 0 &&
+                (filePath[pLen] == '/' || filePath[pLen] == '\0')) {
+                return true;
+            }
         }
     }
     return false;

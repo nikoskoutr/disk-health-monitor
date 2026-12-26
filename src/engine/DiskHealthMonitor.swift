@@ -339,19 +339,25 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
     func unsnoozeAlert(driveKey: String, issueCode: String) {
         let code = issueCode.isEmpty ? "*" : issueCode
+        let key = "\(driveKey):\(code)"
         engineLock.lock()
-        state.snoozedAlerts.removeValue(forKey: "\(driveKey):\(code)")
-        saveStateLocked(force: true)
+        self.state = PersistentStateStore.updateState(currentState: self.state, lastSavedState: &self.lastSavedState) { st in
+            st.snoozedAlerts.removeValue(forKey: key)
+        }
         engineLock.unlock()
     }
 
     func acknowledgeFault(driveKey: String, issueCode: String, count: UInt64) {
         guard !driveKey.isEmpty, !issueCode.isEmpty else { return }
+        let key = "\(driveKey):\(issueCode)"
         engineLock.lock()
-        state.acknowledgedFaults["\(driveKey):\(issueCode)"] = count
-        saveStateLocked(force: true)
+        self.state = PersistentStateStore.updateState(currentState: self.state, lastSavedState: &self.lastSavedState) { st in
+            st.acknowledgedFaults[key] = count
+            // Clear cooldown for this fault so any subsequent count increment re-alerts immediately
+            st.lastAlertTimestampByCode.removeValue(forKey: key)
+        }
         engineLock.unlock()
-        ConfigManager.shared.log("Acknowledged permanent fault \(driveKey):\(issueCode) at count \(count) (stays WARNING until count increases).")
+        ConfigManager.shared.log("Acknowledged permanent fault \(key) at count \(count) (stays WARNING until count increases).")
     }
 
     /// Synthesizes a disconnected snapshot for a known expected/pinned drive missing from IOKit enumeration.
@@ -604,7 +610,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         var inputs: [PreparedTargetInput] = []
 
-        if cfg.monitorAllDisks {
+        let isAllMode = cfg.monitorAllDisks || cfg.targetMode == .all
+        let effectiveSelectedTargets = !cfg.monitoredTargets.isEmpty ? cfg.monitoredTargets : cfg.selectedTargets
+
+        if isAllMode {
             let all = provider.listAllDevices(maxCount: 32)
             var serialCounts: [String: Int] = [:]
             for dev in all where dev.found && !DiskHealthMonitor.isVirtualDiskMetrics(dev) {
@@ -668,8 +677,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                     nowTs: nowTs
                 ))
             }
-        } else if !cfg.monitoredTargets.isEmpty {
-            for target in cfg.monitoredTargets {
+        } else if !effectiveSelectedTargets.isEmpty {
+            for target in effectiveSelectedTargets {
                 let isMount = target.hasPrefix("/")
                 inputs.append(prepareInput(
                     targetMount: isMount ? target : "",
@@ -774,16 +783,17 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 apfsContainer = nil
             }
 
+            let effDriveCfg = cfg.effectiveThresholds(forDriveKey: inp.driveKeyHint, hardware: inp.hardware)
             var canaryOk = false
             var canaryLatencyMs = 0.0
             var canaryError = fsMetrics.isMounted ? "Canary disabled" : "Volume not mounted"
-            var canaryStatus: CanaryStatus = cfg.enableActiveCanary ? .skippedReadOnly : .disabled
+            var canaryStatus: CanaryStatus = effDriveCfg.enableActiveCanary ? .skippedReadOnly : .disabled
             if isQuarantined {
                 canaryOk = false
                 canaryLatencyMs = 3000.0
                 canaryError = probe?.canaryResult?.error ?? "CONTROLLER_UNRESPONSIVE_CIRCUIT_OPEN"
                 canaryStatus = .failed
-            } else if fsMetrics.isMounted && cfg.enableActiveCanary {
+            } else if fsMetrics.isMounted && effDriveCfg.enableActiveCanary {
                 if isSystemSleeping {
                     canaryOk = true
                     canaryError = "Suppressed while system is sleeping"
@@ -1218,8 +1228,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             )
         }
 
-        // Synthesize offline alerts for missing expected/pinned drives in fleet mode
-        if cfg.monitorAllDisks || cfg.targetMode == .all || !cfg.driveProfiles.isEmpty {
+        // Synthesize offline alerts for missing expected/pinned drives in fleet mode (skip during explicit single-target CLI overrides)
+        if !ConfigManager.shared.hasExplicitSingleTargetOverride &&
+           (cfg.monitorAllDisks || cfg.targetMode == .all || !cfg.driveProfiles.isEmpty) {
             let activeKeys = Set(snapshots.map(\.driveKey))
             let sleepingNow = self.isSystemSleeping
             let inWakeGrace = sleepingNow || (lastWakeTime > 0 && (nowTs - lastWakeTime < 8.0))
@@ -1641,11 +1652,12 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         return record
     }
 
-    /// Clears the rule execution audit log in `state.json`.
+    /// Clears the rule execution audit log in `state.json` transactionally so merge never resurrects cleared rows.
     func clearActionAuditLog() {
         engineLock.lock()
-        self.state.recentActionExecutions.removeAll()
-        saveStateLocked(force: true)
+        self.state = PersistentStateStore.updateState(currentState: self.state, lastSavedState: &self.lastSavedState) { st in
+            st.recentActionExecutions.removeAll()
+        }
         engineLock.unlock()
         if Thread.isMainThread {
             self.publishedActionLog = []
@@ -1733,11 +1745,15 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 defer { snapshotLock.unlock() }
                 return latestMultiSnapshotInternal?.disks ?? []
             }()
-            for disk in disksSnapshot where (disk.mountPoint as NSString).standardizingPath == normMount {
-                state.updateDriveState(key: disk.driveKey) { $0.damagedExtents = [] }
-                state.acknowledgedFaults.removeValue(forKey: "\(disk.driveKey):SURFACE_READ_ERRORS")
+            let clearedKeys = disksSnapshot
+                .filter { ($0.mountPoint as NSString).standardizingPath == normMount }
+                .map(\.driveKey)
+            self.state = PersistentStateStore.updateState(currentState: self.state, lastSavedState: &self.lastSavedState) { st in
+                for key in clearedKeys {
+                    st.updateDriveState(key: key) { $0.damagedExtents = [] }
+                    st.acknowledgedFaults.removeValue(forKey: "\(key):SURFACE_READ_ERRORS")
+                }
             }
-            saveStateLocked(force: true)
             engineLock.unlock()
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 _ = self?.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: true)

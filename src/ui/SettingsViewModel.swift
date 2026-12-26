@@ -230,29 +230,15 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    /// Manually throttles a user-space process via Darwin PRIO_DARWIN_BG / renice off the main thread.
+    /// Manually throttles a user-space process via ProcessIoInspector (honest PRIO_DARWIN_BG vs nice fallback).
     func throttleProcessAction(pid: Int32, name: String) {
         throttleStatusMessage = "Throttling \(name) (PID \(pid))..."
         throttleStatusIsError = false
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard DiskIsSafeUserSpaceProcess(pid) else {
-                DispatchQueue.main.async {
-                    self?.throttleStatusIsError = true
-                    self?.throttleStatusMessage = "Blocked: \(name) (PID \(pid)) is a protected system/root process."
-                }
-                return
-            }
-            var appliedMode: Int32 = 0
-            let rc = DiskThrottleProcess(pid, true, &appliedMode)
-            let ok = (rc == 0)
+            let (ok, message) = ProcessIoInspector.shared.throttleProcess(pid: pid, processName: name)
             DispatchQueue.main.async {
                 self?.throttleStatusIsError = !ok
-                if ok {
-                    let modeText = (appliedMode == 2) ? "CPU renice (+15 fallback; unprivileged cross-PID I/O limit)" : "Darwin PRIO_DARWIN_BG background I/O"
-                    self?.throttleStatusMessage = "Applied \(modeText) throttling to \(name) (PID \(pid))."
-                } else {
-                    self?.throttleStatusMessage = "Could not throttle \(name) (PID \(pid)) — insufficient permissions or process exited."
-                }
+                self?.throttleStatusMessage = message
             }
         }
     }
@@ -369,6 +355,10 @@ final class SettingsViewModel: ObservableObject {
         let scriptVal = self.alertScriptPathText
         let tokVal = self.botToken
         let hookVal = self.webhookUrl
+        let subpathsParsed = self.requiredSubpathsText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
 
         debounceLock.lock()
         let hadSlider = (pendingSliderWorkItem != nil)
@@ -386,9 +376,12 @@ final class SettingsViewModel: ObservableObject {
         let hadWebhook = (webhookSaveWorkItem != nil)
         webhookSaveWorkItem?.cancel()
         webhookSaveWorkItem = nil
+        let hadSubpaths = (requiredSubpathsSaveWorkItem != nil)
+        requiredSubpathsSaveWorkItem?.cancel()
+        requiredSubpathsSaveWorkItem = nil
         debounceLock.unlock()
 
-        guard hadSlider || hadChat || hadScript || hadToken || hadWebhook else { return }
+        guard hadSlider || hadChat || hadScript || hadToken || hadWebhook || hadSubpaths else { return }
         configCommitQueue.async {
             if hadSlider {
                 ConfigManager.shared.persistCurrentConfig()
@@ -398,6 +391,9 @@ final class SettingsViewModel: ObservableObject {
             }
             if hadScript {
                 ConfigManager.shared.updateConfig { $0.alertScriptPath = scriptVal }
+            }
+            if hadSubpaths {
+                ConfigManager.shared.updateConfig { $0.requiredSubpaths = subpathsParsed }
             }
             if hadToken {
                 self.persistBotTokenSerialized(tokVal)
@@ -676,6 +672,7 @@ final class SettingsViewModel: ObservableObject {
     func runSurfaceScanAction() {
         guard !isRunningSurfaceScan else { return }
         let mode = selectedSurfaceScanMode
+        let targetMount = DiskHealthMonitor.shared.publishedSnapshot?.mountPoint
         let token = DiskHealthMonitor.SurfaceScanCancellationToken()
         surfaceScanCancelToken = token
         isRunningSurfaceScan = true
@@ -683,6 +680,7 @@ final class SettingsViewModel: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async {
             let res = DiskHealthMonitor.shared.runSurfaceReadScan(
+                targetMount: targetMount,
                 mode: mode,
                 cancellationToken: token
             ) { prog in
@@ -824,11 +822,7 @@ final class SettingsViewModel: ObservableObject {
                     } else {
                         OpenMetricsServer.shared.stop()
                     }
-                    if cfg.preSleepShieldEnabled {
-                        PowerManagementService.shared.startPreSleepShield()
-                    } else {
-                        PowerManagementService.shared.stopPreSleepShield()
-                    }
+                    PowerManagementService.shared.syncSleepListener(config: cfg)
                 }
                 DispatchQueue.main.async {
                     guard let self else { return }

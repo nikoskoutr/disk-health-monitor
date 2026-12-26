@@ -114,7 +114,7 @@ final class ParallelDriveProber: @unchecked Sendable {
         let isDarkWake = telemetry.isDarkWakeActive()
         let wallNow = Date().timeIntervalSince1970
 
-        var pendingGroups: [(DriveProbeTarget, DispatchGroup, LockedFlag)] = []
+        var pendingGroups: [(DriveProbeTarget, DispatchGroup, LockedFlag, LockedFlag, LockedFlag)] = []
         pendingGroups.reserveCapacity(targets.count)
 
         for target in targets {
@@ -161,9 +161,10 @@ final class ParallelDriveProber: @unchecked Sendable {
 
             let group = DispatchGroup()
             let didTimeOut = LockedFlag()
+            let acquiredSlot = LockedFlag()
             let releasedSlot = LockedFlag()
             group.enter()
-            pendingGroups.append((target, group, didTimeOut))
+            pendingGroups.append((target, group, didTimeOut, acquiredSlot, releasedSlot))
 
             let workBlock: @Sendable () -> Void = { [weak self] in
                 defer {
@@ -175,7 +176,7 @@ final class ParallelDriveProber: @unchecked Sendable {
                         }
                         self?.lock.unlock()
                     }
-                    if !neverQuarantine && !releasedSlot.getAndSet(true) {
+                    if !neverQuarantine && acquiredSlot.get() && !releasedSlot.getAndSet(true) {
                         self?.healthyExternalSemaphore.signal()
                     }
                     group.leave()
@@ -267,13 +268,14 @@ final class ParallelDriveProber: @unchecked Sendable {
                         group.leave()
                         return
                     }
+                    _ = acquiredSlot.getAndSet(true)
                     workBlock()
                 }
             }
         }
 
         let overallDeadline = DispatchTime.now() + timeoutSeconds
-        for (target, group, didTimeOut) in pendingGroups {
+        for (target, group, didTimeOut, acquiredSlot, releasedSlot) in pendingGroups {
             let waitRes = group.wait(timeout: overallDeadline)
             if waitRes == .timedOut {
                 let mountKey = PathSafety.canonicalMountKey(target.mountPath)
@@ -304,8 +306,10 @@ final class ParallelDriveProber: @unchecked Sendable {
                     leakedWorkerCount += 1
                     let leakedNow = leakedWorkerCount
                     lock.unlock()
-                    // Release semaphore slot so a D-state hung USB worker cannot starve healthy external probes
-                    healthyExternalSemaphore.signal()
+                    // Release semaphore slot at most once so a D-state hung USB worker cannot starve healthy external probes or leak semaphore count
+                    if acquiredSlot.get() && !releasedSlot.getAndSet(true) {
+                        healthyExternalSemaphore.signal()
+                    }
                     ConfigManager.shared.log("CIRCUIT BREAKER (CONC-03): Drive '\(target.driveKey)' at '\(mountKey)' hung during I/O probe (> \(String(format: "%.1f", timeoutSeconds))s). Quarantined for \(Int(Self.quarantineTtlSeconds))s (leaked D-state workers: \(leakedNow)/\(Self.maxLeakedWorkersCeiling)).")
                 }
             }

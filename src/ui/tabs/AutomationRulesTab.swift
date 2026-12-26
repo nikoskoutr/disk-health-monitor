@@ -388,11 +388,13 @@ struct AutomationRulesTab: View {
                                 Toggle("", isOn: Binding(
                                     get: { rule.isEnabled },
                                     set: { val in
-                                        configMgr.updateConfig { cfg in
-                                            if let idx = cfg.actionRules.firstIndex(where: { $0.id == rule.id }) {
+                                        let ruleId = rule.id
+                                        viewModel.commitConfigAsync { cfg in
+                                            if let idx = cfg.actionRules.firstIndex(where: { $0.id == ruleId }) {
                                                 cfg.actionRules[idx].isEnabled = val
                                             }
                                         }
+                                        PowerManagementService.shared.syncSleepListener(config: ConfigManager.shared.currentConfig)
                                     }
                                 ))
                                 .labelsHidden()
@@ -655,13 +657,15 @@ struct AutomationRulesTab: View {
         cleaned.name = cleaned.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.name.isEmpty else { return }
 
+        let existingId = viewModel.editingAutomationRuleId
         viewModel.commitConfigAsync { cfg in
-            if let existingId = viewModel.editingAutomationRuleId,
+            if let existingId = existingId,
                let idx = cfg.actionRules.firstIndex(where: { $0.id == existingId }) {
                 cfg.actionRules[idx] = cleaned
             } else {
                 cfg.actionRules.append(cleaned)
             }
+            PowerManagementService.shared.syncSleepListener(config: cfg)
         }
         viewModel.isEditingAutomationRule = false
         viewModel.editingAutomationRuleId = nil
@@ -673,6 +677,7 @@ struct AutomationRulesTab: View {
         copy.isEnabled = true
         viewModel.commitConfigAsync { cfg in
             cfg.actionRules.append(copy)
+            PowerManagementService.shared.syncSleepListener(config: cfg)
         }
     }
 

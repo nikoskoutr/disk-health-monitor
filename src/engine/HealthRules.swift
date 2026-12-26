@@ -268,7 +268,7 @@ struct NVMeCriticalWarningRule: HealthRule {
 
     func evaluate(context: HealthEvaluationContext) -> HealthRuleOutcome {
         var outcome = HealthRuleOutcome()
-        guard context.hardware.smartValid else { return outcome }
+        guard context.hardware.smartValid, context.hardware.smartSourceType != 2 else { return outcome }
 
         if context.hardware.criticalWarning != 0 {
             outcome.issues.append(HealthIssue(
@@ -380,7 +380,9 @@ struct EnduranceAndSpareRule: HealthRule {
 
     func evaluate(context: HealthEvaluationContext) -> HealthRuleOutcome {
         var outcome = HealthRuleOutcome()
-        guard context.hardware.smartValid else { return outcome }
+        // NVMe Available Spare & Percentage Used are NVMe-specific Log Page 02h fields;
+        // SATA/ATA drives (smartSourceType == 2) report 0 here and must not falsely trigger SPARE_CRITICAL.
+        guard context.hardware.smartValid, context.hardware.smartSourceType != 2 else { return outcome }
 
         let hw = context.hardware
         let spareThresh = Int(hw.availableSpareThreshold)
@@ -538,25 +540,34 @@ struct SMARTIntegrityAndShutdownRule: HealthRule {
 struct DriverStatsAndLatencyRule: HealthRule {
     let ruleId = "DriverStatsAndLatency"
 
-    static func evaluateDriverLatency(statsValid: Bool, operationsRead: UInt64, operationsWritten: UInt64, avgReadLatMs: Double, avgWriteLatMs: Double) -> (issue: HealthIssue?, scorePenalty: Int) {
+    static func evaluateDriverLatency(
+        statsValid: Bool,
+        operationsRead: UInt64,
+        operationsWritten: UInt64,
+        avgReadLatMs: Double,
+        avgWriteLatMs: Double,
+        isRotational: Bool = false
+    ) -> (issue: HealthIssue?, scorePenalty: Int) {
         guard statsValid else { return (nil, 0) }
+        let warnMs = isRotational ? 150.0 : 50.0
+        let critMs = isRotational ? 400.0 : 200.0
         let maxAvgLatMs = max(
             operationsRead >= 100 ? avgReadLatMs : 0.0,
             operationsWritten >= 100 ? avgWriteLatMs : 0.0
         )
-        if maxAvgLatMs > 200.0 {
+        if maxAvgLatMs > critMs {
             return (HealthIssue(
                 code: "IO_LATENCY_CRITICAL",
                 severity: .critical,
                 title: "Critical Storage I/O Latency",
-                detail: String(format: "Average driver latency is %.1f ms R / %.1f ms W (> 200 ms).", avgReadLatMs, avgWriteLatMs)
+                detail: String(format: "Average driver latency is %.1f ms R / %.1f ms W (> %.0f ms).", avgReadLatMs, avgWriteLatMs, critMs)
             ), 25)
-        } else if maxAvgLatMs > 50.0 {
+        } else if maxAvgLatMs > warnMs {
             return (HealthIssue(
                 code: "IO_LATENCY_WARNING",
                 severity: .warning,
                 title: "Elevated Storage I/O Latency",
-                detail: String(format: "Average driver latency is %.1f ms R / %.1f ms W (> 50 ms).", avgReadLatMs, avgWriteLatMs)
+                detail: String(format: "Average driver latency is %.1f ms R / %.1f ms W (> %.0f ms).", avgReadLatMs, avgWriteLatMs, warnMs)
             ), 10)
         }
         return (nil, 0)
@@ -594,7 +605,8 @@ struct DriverStatsAndLatencyRule: HealthRule {
             operationsRead: context.hasIntervalReadLatency ? hw.operationsRead : 0,
             operationsWritten: context.hasIntervalWriteLatency ? hw.operationsWritten : 0,
             avgReadLatMs: context.hasIntervalReadLatency ? context.avgReadLatMs : 0.0,
-            avgWriteLatMs: context.hasIntervalWriteLatency ? context.avgWriteLatMs : 0.0
+            avgWriteLatMs: context.hasIntervalWriteLatency ? context.avgWriteLatMs : 0.0,
+            isRotational: hw.isRotational
         )
         if let issue = latIssue {
             outcome.issues.append(issue)
@@ -789,7 +801,9 @@ struct FleetHealthRulePipeline: Sendable {
         "SPARE_CRITICAL",
         "MEDIA_ERRORS",
         "SURFACE_READ_ERRORS",
+        "ATA_SMART_FAILED",
         "ATA_REALLOCATED_SECTORS",
+        "ATA_PENDING_UNCORRECTABLE",
         "ATA_PENDING_SECTORS",
         "ATA_UNCORRECTABLE_SECTORS",
         "ATA_SMART_THRESHOLD_EXCEEDED"
