@@ -191,16 +191,20 @@ enum PersistentStateStore {
                     d.bsdName = snap.bsdName
                     d.serialNumber = snap.serialNumber
                     d.peakTemperatureCelsius = snap.temperatureCelsius
-                    d.baselineUnsafeShutdowns = snap.unsafeShutdowns
-                    d.baselineMediaErrors = snap.mediaErrors
-                    d.baselineErrorLogEntries = snap.errorInfoLogEntries
-                    d.baselineIoReadErrors = snap.errorsRead
-                    d.baselineIoWriteErrors = snap.errorsWritten
-                    d.baselineIoReadRetries = snap.retriesRead
-                    d.baselineIoWriteRetries = snap.retriesWritten
-                    d.baselineBusErrors = snap.busErrorCount
-                    d.baselineBusResets = snap.busResetCount
+                    d.baselineUnsafeShutdowns = snap.smartValid ? snap.unsafeShutdowns : nil
+                    d.baselineMediaErrors = snap.smartValid ? snap.mediaErrors : nil
+                    d.baselineErrorLogEntries = snap.smartValid ? snap.errorInfoLogEntries : nil
+                    d.baselineIoReadErrors = snap.statsValid ? snap.errorsRead : nil
+                    d.baselineIoWriteErrors = snap.statsValid ? snap.errorsWritten : nil
+                    d.baselineIoReadRetries = snap.statsValid ? snap.retriesRead : nil
+                    d.baselineIoWriteRetries = snap.statsValid ? snap.retriesWritten : nil
+                    d.baselineBusErrors = snap.hardwareFound ? snap.busErrorCount : nil
+                    d.baselineBusResets = snap.hardwareFound ? snap.busResetCount : nil
+                    d.damagedExtents = []
+                    d.lastAlertedMediaErrors = nil
                 }
+                state.acknowledgedFaults.removeValue(forKey: "\(snap.driveKey):MEDIA_ERRORS")
+                state.acknowledgedFaults.removeValue(forKey: "\(snap.driveKey):SURFACE_READ_ERRORS")
             }
         }
         for k in Array(state.drives.keys) {

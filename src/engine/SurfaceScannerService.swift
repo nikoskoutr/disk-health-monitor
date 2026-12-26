@@ -39,6 +39,25 @@ final class SurfaceScannerService: @unchecked Sendable {
         return damagedExtentsByMount[mountPath] ?? []
     }
 
+    func setDamagedExtents(_ extents: [DamagedPhysicalExtent], forMount mountPath: String) {
+        guard !mountPath.isEmpty else { return }
+        let capped = Array(extents.prefix(256))
+        let norm = (mountPath as NSString).standardizingPath
+        lock.lock()
+        if capped.isEmpty {
+            damagedExtentsByMount.removeValue(forKey: norm)
+            damagedExtentsByMount.removeValue(forKey: mountPath)
+        } else {
+            damagedExtentsByMount[norm] = capped
+            damagedExtentsByMount[mountPath] = capped
+        }
+        lock.unlock()
+    }
+
+    func clearDamagedExtents(forMount mountPath: String) {
+        setDamagedExtents([], forMount: mountPath)
+    }
+
     /// Operational tiers for non-destructive surface scanning.
     enum SurfaceScanMode: String, CaseIterable, Identifiable, Hashable, Sendable {
         case quick = "quick"
@@ -463,6 +482,14 @@ final class SurfaceScannerService: @unchecked Sendable {
             let avgMBps = (Double(bytesScanned) / (1024.0 * 1024.0)) / elapsedSec
 
             if wasCancelled {
+                if !currentDamagedExtents.isEmpty {
+                    let normMount = (mountPoint as NSString).standardizingPath
+                    lock.lock()
+                    let merged = Self.mergeDamagedExtents(existing: self.damagedExtentsByMount[normMount] ?? [], incoming: currentDamagedExtents)
+                    self.damagedExtentsByMount[normMount] = merged
+                    self.damagedExtentsByMount[mountPoint] = merged
+                    lock.unlock()
+                }
                 let summary = String(
                     format: "CANCELLED [%@] after %d files (%@ read at %.1f MB/s in %.2f s, %d I/O errors)",
                     mode.shortLabel, filesScanned, formatBytes(bytesScanned), avgMBps, elapsedSec, readErrors
@@ -479,8 +506,14 @@ final class SurfaceScannerService: @unchecked Sendable {
 
             lock.lock()
             let normMount = (mountPoint as NSString).standardizingPath
-            self.damagedExtentsByMount[normMount] = currentDamagedExtents
-            self.damagedExtentsByMount[mountPoint] = currentDamagedExtents
+            if readErrors == 0 && mode == .full {
+                self.damagedExtentsByMount.removeValue(forKey: normMount)
+                self.damagedExtentsByMount.removeValue(forKey: mountPoint)
+            } else if !currentDamagedExtents.isEmpty {
+                let merged = Self.mergeDamagedExtents(existing: self.damagedExtentsByMount[normMount] ?? [], incoming: currentDamagedExtents)
+                self.damagedExtentsByMount[normMount] = merged
+                self.damagedExtentsByMount[mountPoint] = merged
+            }
             lock.unlock()
 
             let ok = (readErrors == 0)
@@ -491,6 +524,18 @@ final class SurfaceScannerService: @unchecked Sendable {
             ConfigManager.shared.log("Surface read scan on '\(scanRoot)': \(summary)")
             return (ok, filesScanned, bytesScanned, readErrors, elapsedMs, summary)
         }
+    }
+
+    static func mergeDamagedExtents(existing: [DamagedPhysicalExtent], incoming: [DamagedPhysicalExtent]) -> [DamagedPhysicalExtent] {
+        var seen = Set<String>()
+        var merged: [DamagedPhysicalExtent] = []
+        for item in existing + incoming {
+            if seen.insert(item.id).inserted {
+                merged.append(item)
+                if merged.count >= 256 { break }
+            }
+        }
+        return merged
     }
 }
 

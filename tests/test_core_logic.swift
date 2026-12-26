@@ -694,9 +694,17 @@ struct CoreLogicTestRunner {
 
         let currentKey = !preResetSnap.serialNumber.isEmpty ? preResetSnap.serialNumber : (!preResetSnap.bsdName.isEmpty ? preResetSnap.bsdName : (preResetSnap.mountPoint.isEmpty ? "default" : preResetSnap.mountPoint))
         let activeDriveState = monitor.persistentState.getDriveState(key: currentKey, bsdName: preResetSnap.bsdName, serial: preResetSnap.serialNumber)
-        assertTrue(activeDriveState.baselineMediaErrors == preResetSnap.mediaErrors, "baselineMediaErrors must be anchored to current snapshot")
-        assertTrue(activeDriveState.baselineIoReadErrors == preResetSnap.errorsRead, "baselineIoReadErrors must be anchored to current snapshot")
-        assertTrue(activeDriveState.baselineIoWriteErrors == preResetSnap.errorsWritten, "baselineIoWriteErrors must be anchored to current snapshot")
+        if preResetSnap.smartValid {
+            assertTrue(activeDriveState.baselineMediaErrors == preResetSnap.mediaErrors, "baselineMediaErrors must be anchored to current snapshot when SMART valid")
+        } else {
+            assertTrue(activeDriveState.baselineMediaErrors == nil, "baselineMediaErrors must be nil when SMART is unavailable")
+        }
+        if preResetSnap.statsValid {
+            assertTrue(activeDriveState.baselineIoReadErrors == preResetSnap.errorsRead, "baselineIoReadErrors must be anchored to current snapshot when stats valid")
+            assertTrue(activeDriveState.baselineIoWriteErrors == preResetSnap.errorsWritten, "baselineIoWriteErrors must be anchored to current snapshot when stats valid")
+        } else {
+            assertTrue(activeDriveState.baselineIoReadErrors == nil && activeDriveState.baselineIoWriteErrors == nil, "driver error baselines must be nil when stats unavailable")
+        }
 
         // Test rule evaluation logic: historical errors must NOT lock-out alert clearance when baseline == current errors
         var simulatedState = DiskPersistentState()
@@ -4265,7 +4273,7 @@ struct CoreLogicTestRunner {
             let qOutcome = qRule.evaluate(context: qCtx)
             assertTrue(qOutcome.scorePenalty == 55, "Expected -55 score penalty for unresponsive controller, got \(qOutcome.scorePenalty)")
             assertTrue(qOutcome.issues.contains(where: { $0.code == "IO_CONTROLLER_UNRESPONSIVE" }), "Expected IO_CONTROLLER_UNRESPONSIVE issue")
-            assertTrue(StandardHealthRulePipeline.defaultRules.count == 15, "Standard pipeline must contain exactly 15 rules")
+            assertTrue(StandardHealthRulePipeline.defaultRules.count >= 16, "Standard pipeline must contain at least 16 rules including ControllerQuarantineRule and DamagedExtentsRule")
 
             // 67b. OpenMetrics / Prometheus Exporter v3.2 Telemetry
             let promMetrics = OpenMetricsServer.shared.generatePrometheusMetrics()
@@ -4855,6 +4863,136 @@ struct CoreLogicTestRunner {
             print("  [OK] End-to-End Code Review Hardening Regressions (69a-69h) verified")
         } catch {
             assertTrue(false, "Test 69 threw unexpected error: \(error)")
+        }
+
+        // =========================================================================
+        // Swift Unit Test 70: M1-1 Permanent Fault Semantics (MEDIA_ERRORS & DamagedExtentsRule)
+        // =========================================================================
+        print("Swift Unit Test 70: M1-1 Permanent Fault Semantics (MEDIA_ERRORS & DamagedExtentsRule)...")
+        do {
+            // 70a. AlertCoordinator must NOT advance baselineMediaErrors to silence permanent MEDIA_ERRORS
+            var state70 = DiskPersistentState()
+            let now70 = Date().timeIntervalSince1970
+            let key70 = "MEDIA_PERM_70"
+            state70.dailySummaryEnabled = false
+            var hw70 = DiskHardwareMetrics()
+            hw70.found = true
+            hw70.smartValid = true
+            hw70.mediaErrors = 2
+            hw70.temperatureCelsius = 35
+            _ = "disk70".withCString { strlcpy(&hw70.bsdName.0, $0, 32) }
+            _ = key70.withCString { strlcpy(&hw70.serialNumber.0, $0, 64) }
+
+            let cfg70 = DiskHealthConfig()
+            let fs70 = FilesystemMountMetrics(isMounted: true, mountPoint: "/Volumes/Test70", filesystemType: "apfs", totalBytes: 1_000_000_000_000, freeBytes: 500_000_000_000, usedBytes: 500_000_000_000, usedPercent: 50.0)
+            let rule70 = SMARTIntegrityAndShutdownRule()
+
+            let ctxBeforeAlert = HealthEvaluationContext(
+                nowTs: now70, config: cfg70, hardware: hw70, linkSpeedFormatted: "10 Gbps", interconnect: "USB",
+                mountToInspect: "/Volumes/Test70", filesystem: fs70, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 2.0, canaryError: "", avgReadLatMs: 1.0, avgWriteLatMs: 1.0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: state70.getDriveState(key: key70), recentTemperatureSamples: [],
+                driveKey: key70, damagedExtents: [], acknowledgedFaults: state70.acknowledgedFaults
+            )
+            let outBefore = rule70.evaluate(context: ctxBeforeAlert)
+            assertTrue(outBefore.issues.contains(where: { $0.code == "MEDIA_ERRORS" && $0.severity == .critical }), "Unacknowledged media errors must be CRITICAL")
+
+            let mediaSnap = try JSONDecoder().decode(
+                DiskHealthSnapshot.self,
+                from: """
+                {"timestamp":\(now70),"driveKey":"\(key70)","productName":"TestSSD","bsdName":"disk70","serialNumber":"\(key70)","smartValid":true,"mediaErrors":2,"temperatureCelsius":35,"overallSeverity":"CRITICAL","healthScore":55,"issues":[{"code":"MEDIA_ERRORS","severity":"CRITICAL","title":"NVMe Media / Data Integrity Errors","detail":"2 errors"}]}
+                """.data(using: .utf8)!
+            )
+            var alertCfg70 = DiskHealthConfig()
+            alertCfg70.enableNativeNotifications = false
+            alertCfg70.telegramBotToken = ""
+            alertCfg70.webhookUrl = ""
+            alertCfg70.alertScriptPath = ""
+            _ = AlertCoordinator.shared.processAlertsAndDigestLocked(
+                snapshot: mediaSnap, rawMetrics: hw70, driveKey: key70, state: &state70, config: alertCfg70
+            )
+            assertTrue((state70.getDriveState(key: key70).baselineMediaErrors ?? 0) == 0, "AlertCoordinator must NOT advance baselineMediaErrors on alert")
+            assertTrue(state70.getDriveState(key: key70).lastAlertedMediaErrors == 2, "AlertCoordinator must record lastAlertedMediaErrors == 2")
+
+            // Next poll with same mediaErrors == 2 must STILL be CRITICAL (never self-heal to HEALTHY)
+            let ctxAfterAlert = HealthEvaluationContext(
+                nowTs: now70 + 30.0, config: cfg70, hardware: hw70, linkSpeedFormatted: "10 Gbps", interconnect: "USB",
+                mountToInspect: "/Volumes/Test70", filesystem: fs70, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 2.0, canaryError: "", avgReadLatMs: 1.0, avgWriteLatMs: 1.0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: state70.getDriveState(key: key70), recentTemperatureSamples: [],
+                driveKey: key70, damagedExtents: [], acknowledgedFaults: state70.acknowledgedFaults
+            )
+            let outAfter = rule70.evaluate(context: ctxAfterAlert)
+            assertTrue(outAfter.issues.contains(where: { $0.code == "MEDIA_ERRORS" && $0.severity == .critical }), "MEDIA_ERRORS must stay CRITICAL on subsequent polls after alert")
+
+            // 70b. Acknowledging MEDIA_ERRORS at 2 -> WARNING; incrementing to 3 -> re-escalates to CRITICAL
+            state70.acknowledgedFaults["\(key70):MEDIA_ERRORS"] = 2
+            let ctxAck = HealthEvaluationContext(
+                nowTs: now70 + 60.0, config: cfg70, hardware: hw70, linkSpeedFormatted: "10 Gbps", interconnect: "USB",
+                mountToInspect: "/Volumes/Test70", filesystem: fs70, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 2.0, canaryError: "", avgReadLatMs: 1.0, avgWriteLatMs: 1.0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: state70.getDriveState(key: key70), recentTemperatureSamples: [],
+                driveKey: key70, damagedExtents: [], acknowledgedFaults: state70.acknowledgedFaults
+            )
+            let outAck = rule70.evaluate(context: ctxAck)
+            assertTrue(outAck.issues.contains(where: { $0.code == "MEDIA_ERRORS" && $0.severity == .warning && $0.detail.contains("Acknowledged") }), "Acknowledged MEDIA_ERRORS at count 2 must degrade to WARNING with Acknowledged badge")
+
+            hw70.mediaErrors = 3
+            let ctxEscalated = HealthEvaluationContext(
+                nowTs: now70 + 90.0, config: cfg70, hardware: hw70, linkSpeedFormatted: "10 Gbps", interconnect: "USB",
+                mountToInspect: "/Volumes/Test70", filesystem: fs70, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 2.0, canaryError: "", avgReadLatMs: 1.0, avgWriteLatMs: 1.0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: state70.getDriveState(key: key70), recentTemperatureSamples: [],
+                driveKey: key70, damagedExtents: [], acknowledgedFaults: state70.acknowledgedFaults
+            )
+            let outEscalated = rule70.evaluate(context: ctxEscalated)
+            assertTrue(outEscalated.issues.contains(where: { $0.code == "MEDIA_ERRORS" && $0.severity == .critical }), "MEDIA_ERRORS growing past acknowledged count must re-escalate to CRITICAL")
+
+            // 70c. DamagedExtentsRule in default pipeline (16 rules) & acknowledgment lifecycle
+            assertTrue(StandardHealthRulePipeline.defaultRules.count == 16, "StandardHealthRulePipeline must include 16 rules including DamagedExtentsRule")
+            let ext1 = DamagedPhysicalExtent(filePath: "/Volumes/Test70/bad.bin", logicalOffset: 0, physicalLbaOffset: 4096, contiguousBytes: 4096, errorCode: EIO)
+            let ext2 = DamagedPhysicalExtent(filePath: "/Volumes/Test70/bad2.bin", logicalOffset: 4096, physicalLbaOffset: 8192, contiguousBytes: 4096, errorCode: EIO)
+            let dmgRule = DamagedExtentsRule()
+            let dmgCtxUnack = HealthEvaluationContext(
+                nowTs: now70, config: cfg70, hardware: hw70, linkSpeedFormatted: "10 Gbps", interconnect: "USB",
+                mountToInspect: "/Volumes/Test70", filesystem: fs70, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 2.0, canaryError: "", avgReadLatMs: 1.0, avgWriteLatMs: 1.0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: state70.getDriveState(key: key70), recentTemperatureSamples: [],
+                driveKey: key70, damagedExtents: [ext1], acknowledgedFaults: [:]
+            )
+            let dmgOutUnack = dmgRule.evaluate(context: dmgCtxUnack)
+            assertTrue(dmgOutUnack.issues.contains(where: { $0.code == "SURFACE_READ_ERRORS" && $0.severity == .critical }) && dmgOutUnack.scorePenalty == 55, "Unacknowledged damaged extents must trigger CRITICAL SURFACE_READ_ERRORS (-55)")
+
+            let dmgCtxAck = HealthEvaluationContext(
+                nowTs: now70, config: cfg70, hardware: hw70, linkSpeedFormatted: "10 Gbps", interconnect: "USB",
+                mountToInspect: "/Volumes/Test70", filesystem: fs70, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 2.0, canaryError: "", avgReadLatMs: 1.0, avgWriteLatMs: 1.0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: state70.getDriveState(key: key70), recentTemperatureSamples: [],
+                driveKey: key70, damagedExtents: [ext1], acknowledgedFaults: ["\(key70):SURFACE_READ_ERRORS": 1]
+            )
+            let dmgOutAck = dmgRule.evaluate(context: dmgCtxAck)
+            assertTrue(dmgOutAck.issues.contains(where: { $0.code == "SURFACE_READ_ERRORS" && $0.severity == .warning && $0.detail.contains("Acknowledged") }) && dmgOutAck.scorePenalty == 20, "Acknowledged damaged extents must report WARNING (-20)")
+
+            let dmgCtxGrow = HealthEvaluationContext(
+                nowTs: now70, config: cfg70, hardware: hw70, linkSpeedFormatted: "10 Gbps", interconnect: "USB",
+                mountToInspect: "/Volumes/Test70", filesystem: fs70, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 2.0, canaryError: "", avgReadLatMs: 1.0, avgWriteLatMs: 1.0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: state70.getDriveState(key: key70), recentTemperatureSamples: [],
+                driveKey: key70, damagedExtents: [ext1, ext2], acknowledgedFaults: ["\(key70):SURFACE_READ_ERRORS": 1]
+            )
+            let dmgOutGrow = dmgRule.evaluate(context: dmgCtxGrow)
+            assertTrue(dmgOutGrow.issues.contains(where: { $0.code == "SURFACE_READ_ERRORS" && $0.severity == .critical }) && dmgOutGrow.scorePenalty == 55, "New damaged extents beyond acknowledged count must re-escalate to CRITICAL")
+
+            // 70d. DriveBaselineState.damagedExtents persists via JSON round-trip
+            state70.updateDriveState(key: key70) { $0.damagedExtents = [ext1] }
+            let encoded70 = try JSONEncoder().encode(state70)
+            let decoded70 = try JSONDecoder().decode(DiskPersistentState.self, from: encoded70)
+            assertTrue(decoded70.getDriveState(key: key70).damagedExtents == [ext1], "DriveBaselineState.damagedExtents must round-trip through JSON persistence")
+            assertTrue(decoded70.acknowledgedFaults["\(key70):MEDIA_ERRORS"] == 2, "DiskPersistentState.acknowledgedFaults must round-trip through JSON persistence")
+
+            print("  [OK] M1-1 Permanent Fault Semantics (70a-70d) verified")
+        } catch {
+            assertTrue(false, "Test 70 threw unexpected error: \(error)")
         }
 
         print("✅ All Swift Core Logic Unit Tests Passed!")

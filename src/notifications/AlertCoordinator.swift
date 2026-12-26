@@ -74,7 +74,16 @@ final class AlertCoordinator: @unchecked Sendable {
             if isPurelyTransientSpike && currentUnhealthyPolls < 2 {
                 deferSeverityUpdateForHysteresis = true
             } else {
+                let prevAlertedMedia = state.getDriveState(key: driveKey).lastAlertedMediaErrors
+                let hasNewMediaErrorIncrement = hw.smartValid && hw.mediaErrors > 0 && (prevAlertedMedia == nil || hw.mediaErrors > prevAlertedMedia!)
+
                 for issue in snapshot.issues {
+                    // Suppress repeat alerts for acknowledged permanent faults while at acknowledged count
+                    if (issue.code == "MEDIA_ERRORS" || issue.code == "SURFACE_READ_ERRORS") &&
+                        issue.severity == .warning &&
+                        issue.detail.contains("Acknowledged") {
+                        continue
+                    }
                     let scopedKey = "\(driveKey):\(issue.code)"
                     if let legacyTs = state.lastAlertTimestampByCode.removeValue(forKey: issue.code) {
                         if state.lastAlertTimestampByCode[scopedKey] == nil {
@@ -82,7 +91,8 @@ final class AlertCoordinator: @unchecked Sendable {
                         }
                     }
                     let lastSent = state.lastAlertTimestampByCode[scopedKey] ?? 0
-                    if (nowTs - lastSent) >= cooldown {
+                    let forceMediaRealert = (issue.code == "MEDIA_ERRORS" && hasNewMediaErrorIncrement)
+                    if forceMediaRealert || (nowTs - lastSent) >= cooldown {
                         shouldSendAlert = true
                         state.lastAlertTimestampByCode[scopedKey] = nowTs
                     }
@@ -133,8 +143,10 @@ final class AlertCoordinator: @unchecked Sendable {
                 }
             }
             if snapshot.issues.contains(where: { $0.code == "MEDIA_ERRORS" }) && hw.smartValid {
+                // Never advance baselineMediaErrors to silence permanent NAND media errors;
+                // only record lastAlertedMediaErrors to detect future increments.
                 state.updateDriveState(key: driveKey) {
-                    $0.baselineMediaErrors = hw.mediaErrors
+                    $0.lastAlertedMediaErrors = hw.mediaErrors
                 }
             }
             if snapshot.issues.contains(where: { $0.code == "BUS_PHY_ERRORS" }) && hw.found {

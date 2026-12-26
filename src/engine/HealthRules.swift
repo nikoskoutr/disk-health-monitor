@@ -31,6 +31,9 @@ struct HealthEvaluationContext: Sendable {
     var recentTemperatureSamples: [(timestamp: TimeInterval, tempC: Int)]
     var apfsContainer: ApfsContainerFleetMetrics? = nil
     var isControllerUnresponsive: Bool = false
+    var driveKey: String = ""
+    var damagedExtents: [DamagedPhysicalExtent] = []
+    var acknowledgedFaults: [String: UInt64] = [:]
 }
 
 struct HealthRuleOutcome: Sendable {
@@ -421,13 +424,24 @@ struct SMARTIntegrityAndShutdownRule: HealthRule {
         let driveState = context.driveState
 
         if hw.mediaErrors > (driveState.baselineMediaErrors ?? 0) {
-            outcome.issues.append(HealthIssue(
-                code: "MEDIA_ERRORS",
-                severity: .critical,
-                title: "NVMe Media / Data Integrity Errors",
-                detail: "Drive reported \(hw.mediaErrors) media/data integrity errors (baseline: \(driveState.baselineMediaErrors ?? 0))."
-            ))
-            outcome.scorePenalty += 45
+            let ackKey = "\(context.driveKey):MEDIA_ERRORS"
+            if let ackCount = context.acknowledgedFaults[ackKey], hw.mediaErrors <= ackCount {
+                outcome.issues.append(HealthIssue(
+                    code: "MEDIA_ERRORS",
+                    severity: .warning,
+                    title: "NVMe Media / Data Integrity Errors (Acknowledged)",
+                    detail: "Drive has \(hw.mediaErrors) permanent media/data integrity error(s) (Acknowledged at \(ackCount); re-escalates to CRITICAL on any increase)."
+                ))
+                outcome.scorePenalty += 15
+            } else {
+                outcome.issues.append(HealthIssue(
+                    code: "MEDIA_ERRORS",
+                    severity: .critical,
+                    title: "NVMe Media / Data Integrity Errors",
+                    detail: "Drive reported \(hw.mediaErrors) media/data integrity errors (baseline: \(driveState.baselineMediaErrors ?? 0))."
+                ))
+                outcome.scorePenalty += 45
+            }
         }
 
         if let baseErr = driveState.baselineErrorLogEntries, hw.errorInfoLogEntries > baseErr {
@@ -680,6 +694,42 @@ struct ControllerQuarantineRule: HealthRule {
     }
 }
 
+// MARK: - Rule 16: Persisted Surface Read Errors / Damaged Extents (SCAN-02)
+
+struct DamagedExtentsRule: HealthRule {
+    let ruleId = "DamagedExtents"
+
+    func evaluate(context: HealthEvaluationContext) -> HealthRuleOutcome {
+        var outcome = HealthRuleOutcome()
+        guard !context.damagedExtents.isEmpty else { return outcome }
+
+        let count = UInt64(context.damagedExtents.count)
+        let first = context.damagedExtents[0]
+        let lbaText = first.physicalLbaOffset > 0 ? "LBA byte \(first.physicalLbaOffset)" : "unmapped LBA"
+        let ackKey = "\(context.driveKey):SURFACE_READ_ERRORS"
+
+        if let ackCount = context.acknowledgedFaults[ackKey], count <= ackCount {
+            outcome.issues.append(HealthIssue(
+                code: "SURFACE_READ_ERRORS",
+                severity: .warning,
+                title: "Physical Surface Read Errors (Acknowledged)",
+                detail: "\(count) damaged extent(s) recorded (first: \(first.filePath) @ \(lbaText)). Acknowledged at \(ackCount); re-escalates to CRITICAL on new read errors."
+            ))
+            outcome.scorePenalty += 20
+        } else {
+            outcome.issues.append(HealthIssue(
+                code: "SURFACE_READ_ERRORS",
+                severity: .critical,
+                title: "Physical Surface Read Errors Detected",
+                detail: "\(count) damaged extent(s) detected during file read verification (first: \(first.filePath) @ \(lbaText), errno \(first.errorCode))."
+            ))
+            outcome.scorePenalty += 55
+        }
+
+        return outcome
+    }
+}
+
 // MARK: - Standard Health Rule Pipeline
 
 struct StandardHealthRulePipeline: Sendable {
@@ -698,6 +748,7 @@ struct StandardHealthRulePipeline: Sendable {
         HostThermalAndVerifyRule(),
         BusSignalIntegrityRule(),
         ApfsSwapPressureRule(),
-        ControllerQuarantineRule()
+        ControllerQuarantineRule(),
+        DamagedExtentsRule()
     ]
 }

@@ -138,6 +138,8 @@ struct DriveBaselineState: Codable, Sendable, Equatable {
     var lastNotifiedSeverity: String = HealthSeverity.healthy.rawValue
     var lastRecoveryTimestamp: TimeInterval = 0
     var wasWritable: Bool? = nil
+    var lastAlertedMediaErrors: UInt64? = nil
+    var damagedExtents: [DamagedPhysicalExtent] = []
 
     init(bsdName: String = "", serialNumber: String = "") {
         self.bsdName = bsdName
@@ -154,6 +156,7 @@ struct DriveBaselineState: Codable, Sendable, Equatable {
         case lastOverallSeverity
         case consecutiveUnhealthyPolls, consecutiveHealthyPolls, lastNotifiedSeverity
         case lastRecoveryTimestamp, wasWritable
+        case lastAlertedMediaErrors, damagedExtents
     }
 
     init(from decoder: Decoder) throws {
@@ -180,6 +183,8 @@ struct DriveBaselineState: Codable, Sendable, Equatable {
         lastNotifiedSeverity = try c.decodeIfPresent(String.self, forKey: .lastNotifiedSeverity) ?? def.lastNotifiedSeverity
         lastRecoveryTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .lastRecoveryTimestamp) ?? def.lastRecoveryTimestamp
         wasWritable = try c.decodeIfPresent(Bool.self, forKey: .wasWritable) ?? def.wasWritable
+        lastAlertedMediaErrors = try c.decodeIfPresent(UInt64.self, forKey: .lastAlertedMediaErrors)
+        damagedExtents = try c.decodeIfPresent([DamagedPhysicalExtent].self, forKey: .damagedExtents) ?? def.damagedExtents
     }
 }
 
@@ -193,6 +198,8 @@ struct DiskPersistentState: Codable, Sendable, Equatable {
     var lastRuleFiredTimestampById: [String: TimeInterval] = [:]
     var consecutiveRuleMatchPollsById: [String: Int] = [:]
     var recentActionExecutions: [ActionExecutionRecord] = []
+    var acknowledgedFaults: [String: UInt64] = [:]
+    var snoozedAlerts: [String: TimeInterval] = [:]
 
     init() {}
 
@@ -200,6 +207,7 @@ struct DiskPersistentState: Codable, Sendable, Equatable {
         case monitoredTarget, drives, lastAlertTimestampByCode
         case lastOverallSeverity, dailySummaryEnabled, lastDailySummaryDate
         case lastRuleFiredTimestampById, consecutiveRuleMatchPollsById, recentActionExecutions
+        case acknowledgedFaults, snoozedAlerts
     }
 
     init(from decoder: Decoder) throws {
@@ -214,6 +222,8 @@ struct DiskPersistentState: Codable, Sendable, Equatable {
         lastRuleFiredTimestampById = try c.decodeIfPresent([String: TimeInterval].self, forKey: .lastRuleFiredTimestampById) ?? def.lastRuleFiredTimestampById
         consecutiveRuleMatchPollsById = try c.decodeIfPresent([String: Int].self, forKey: .consecutiveRuleMatchPollsById) ?? def.consecutiveRuleMatchPollsById
         recentActionExecutions = try c.decodeIfPresent([ActionExecutionRecord].self, forKey: .recentActionExecutions) ?? def.recentActionExecutions
+        acknowledgedFaults = try c.decodeIfPresent([String: UInt64].self, forKey: .acknowledgedFaults) ?? def.acknowledgedFaults
+        snoozedAlerts = try c.decodeIfPresent([String: TimeInterval].self, forKey: .snoozedAlerts) ?? def.snoozedAlerts
     }
 
     func getDriveState(key: String, bsdName: String = "", serial: String = "") -> DriveBaselineState {

@@ -320,6 +320,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             return []
         }()
         PersistentStateStore.resetBaselines(in: &self.state, activeSnapshots: activeSnapshots)
+        for snap in activeSnapshots where !snap.mountPoint.isEmpty {
+            SurfaceScannerService.shared.clearDamagedExtents(forMount: snap.mountPoint)
+        }
         self.recentTemperatureSamples.removeAll()
         saveStateLocked(force: true)
         ConfigManager.shared.log("Persistent baselines and health state reset for active fleet.")
@@ -754,6 +757,14 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         var driveState = state.getDriveState(key: driveKey, bsdName: bsdName, serial: serialNumber)
         PersistentStateStore.synchronizeBaselines(driveState: &driveState, hardware: hw, filesystem: fsMetrics)
+        let liveDamagedExtents = SurfaceScannerService.shared.damagedExtents(forMount: fsMetrics.mountPoint)
+        let mergedDamagedExtents = SurfaceScannerService.mergeDamagedExtents(
+            existing: driveState.damagedExtents,
+            incoming: liveDamagedExtents
+        )
+        if mergedDamagedExtents != driveState.damagedExtents {
+            driveState.damagedExtents = mergedDamagedExtents
+        }
         state.drives[driveKey] = driveState
 
         let sleepingNow = self.isSystemSleeping
@@ -777,7 +788,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             driveState: driveState,
             recentTemperatureSamples: recentTemperatureSamples[driveKey] ?? [],
             apfsContainer: prepared.apfsContainer,
-            isControllerUnresponsive: prepared.isQuarantined
+            isControllerUnresponsive: prepared.isQuarantined,
+            driveKey: driveKey,
+            damagedExtents: mergedDamagedExtents,
+            acknowledgedFaults: state.acknowledgedFaults
         )
 
         var issues: [HealthIssue] = []
@@ -900,7 +914,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             isControllerUnresponsive: prepared.isQuarantined,
             busErrorCount: hw.busErrorCount,
             busResetCount: hw.busResetCount,
-            damagedExtents: SurfaceScannerService.shared.damagedExtents(forMount: fsMetrics.mountPoint),
+            damagedExtents: mergedDamagedExtents,
             apfsContainer: prepared.apfsContainer
         )
 
@@ -1406,9 +1420,27 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             cancellationToken: cancellationToken,
             progressHandler: progressHandler
         )
-        if res.readErrors > 0 || !SurfaceScannerService.shared.damagedExtents(forMount: fsMetrics.mountPoint).isEmpty {
+        let liveExtents = SurfaceScannerService.shared.damagedExtents(forMount: fsMetrics.mountPoint)
+        if res.ok && mode == .full && res.readErrors == 0 {
+            let normMount = (fsMetrics.mountPoint as NSString).standardizingPath
+            engineLock.lock()
+            let disksSnapshot: [DiskHealthSnapshot] = {
+                snapshotLock.lock()
+                defer { snapshotLock.unlock() }
+                return latestMultiSnapshotInternal?.disks ?? []
+            }()
+            for disk in disksSnapshot where (disk.mountPoint as NSString).standardizingPath == normMount {
+                state.updateDriveState(key: disk.driveKey) { $0.damagedExtents = [] }
+                state.acknowledgedFaults.removeValue(forKey: "\(disk.driveKey):SURFACE_READ_ERRORS")
+            }
+            saveStateLocked(force: true)
+            engineLock.unlock()
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                _ = self?.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: false)
+                _ = self?.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: true)
+            }
+        } else if res.readErrors > 0 || !liveExtents.isEmpty {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                _ = self?.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: true, persistState: true)
             }
         }
         return res
