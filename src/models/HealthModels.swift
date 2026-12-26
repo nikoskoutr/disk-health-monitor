@@ -222,9 +222,39 @@ struct DriveBaselineState: Codable, Sendable, Equatable {
     }
 }
 
+struct KnownDriveRecord: Codable, Sendable, Equatable {
+    var driveKey: String
+    var productName: String
+    var serialNumber: String
+    var lastMountPoint: String
+    var lastBsdName: String
+    var lastSeenTimestamp: TimeInterval
+    var cleanlyUnmountedAt: TimeInterval? = nil
+
+    init(
+        driveKey: String,
+        productName: String,
+        serialNumber: String,
+        lastMountPoint: String,
+        lastBsdName: String,
+        lastSeenTimestamp: TimeInterval,
+        cleanlyUnmountedAt: TimeInterval? = nil
+    ) {
+        self.driveKey = driveKey
+        self.productName = productName
+        self.serialNumber = serialNumber
+        self.lastMountPoint = lastMountPoint
+        self.lastBsdName = lastBsdName
+        self.lastSeenTimestamp = lastSeenTimestamp
+        self.cleanlyUnmountedAt = cleanlyUnmountedAt
+    }
+}
+
 struct DiskPersistentState: Codable, Sendable, Equatable {
+    var schemaVersion: Int = 2
     var monitoredTarget: String = ""
     var drives: [String: DriveBaselineState] = [:]
+    var knownDrives: [String: KnownDriveRecord] = [:]
     var lastAlertTimestampByCode: [String: TimeInterval] = [:]
     var lastOverallSeverity: String = HealthSeverity.healthy.rawValue
     var dailySummaryEnabled: Bool = true
@@ -238,7 +268,7 @@ struct DiskPersistentState: Codable, Sendable, Equatable {
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case monitoredTarget, drives, lastAlertTimestampByCode
+        case schemaVersion, monitoredTarget, drives, knownDrives, lastAlertTimestampByCode
         case lastOverallSeverity, dailySummaryEnabled, lastDailySummaryDate
         case lastRuleFiredTimestampById, consecutiveRuleMatchPollsById, recentActionExecutions
         case acknowledgedFaults, snoozedAlerts
@@ -247,8 +277,10 @@ struct DiskPersistentState: Codable, Sendable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let def = DiskPersistentState()
+        schemaVersion = max(2, try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1)
         monitoredTarget = try c.decodeIfPresent(String.self, forKey: .monitoredTarget) ?? def.monitoredTarget
         drives = try c.decodeIfPresent([String: DriveBaselineState].self, forKey: .drives) ?? def.drives
+        knownDrives = try c.decodeIfPresent([String: KnownDriveRecord].self, forKey: .knownDrives) ?? def.knownDrives
         lastAlertTimestampByCode = try c.decodeIfPresent([String: TimeInterval].self, forKey: .lastAlertTimestampByCode) ?? def.lastAlertTimestampByCode
         lastOverallSeverity = try c.decodeIfPresent(String.self, forKey: .lastOverallSeverity) ?? def.lastOverallSeverity
         dailySummaryEnabled = try c.decodeIfPresent(Bool.self, forKey: .dailySummaryEnabled) ?? def.dailySummaryEnabled

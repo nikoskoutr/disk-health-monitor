@@ -153,6 +153,19 @@ enum PersistentStateStore {
                 merged.lastRuleFiredTimestampById[k] = diskRuleTs
             }
         }
+        for (k, diskKnown) in onDisk.knownDrives {
+            if let incKnown = merged.knownDrives[k] {
+                if diskKnown.lastSeenTimestamp > incKnown.lastSeenTimestamp {
+                    merged.knownDrives[k] = diskKnown
+                } else if incKnown.cleanlyUnmountedAt == nil, let cleanAt = diskKnown.cleanlyUnmountedAt {
+                    var copy = incKnown
+                    copy.cleanlyUnmountedAt = cleanAt
+                    merged.knownDrives[k] = copy
+                }
+            } else {
+                merged.knownDrives[k] = diskKnown
+            }
+        }
         if !onDisk.recentActionExecutions.isEmpty {
             var seen = Set<String>()
             var combined: [ActionExecutionRecord] = []

@@ -5389,6 +5389,105 @@ struct CoreLogicTestRunner {
             print("  [OK] M2-3 & M2-4 CanaryStatus, Per-Rule Hysteresis, RO Guard, Subprocess & Scanner (74a-74f) verified")
         }
 
+        // =========================================================================
+        // Swift Unit Test 75: M3-1..M3-3 Schema v2, Per-Drive Profiles, Offline Alerts & Snooze
+        // =========================================================================
+        print("Swift Unit Test 75: M3-1..M3-3 Schema v2, Per-Drive Profiles, Offline Alerts & Snooze...")
+        do {
+            // 75a. v1 -> v2 config migration & unified MonitoringTargetMode
+            let v1Json = """
+            {"monitorAllDisks":true,"tempWarningCelsius":60,"tempCriticalCelsius":70}
+            """.data(using: .utf8)!
+            let migratedAll = try JSONDecoder().decode(DiskHealthConfig.self, from: v1Json)
+            assertTrue(migratedAll.schemaVersion == 2 && migratedAll.targetMode == .all, "v1 monitorAllDisks=true must migrate to schemaVersion 2 targetMode=.all")
+
+            let v1ListJson = """
+            {"monitorAllDisks":false,"monitoredTargets":["/","/Volumes/T7"]}
+            """.data(using: .utf8)!
+            let migratedSel = try JSONDecoder().decode(DiskHealthConfig.self, from: v1ListJson)
+            assertTrue(migratedSel.targetMode == .selected && migratedSel.selectedTargets == ["/", "/Volumes/T7"], "v1 monitoredTargets must migrate to targetMode=.selected")
+
+            // 75b. Per-drive profile overrides & HDD / NVMe WCTEMP defaults
+            var profCfg = DiskHealthConfig()
+            profCfg.driveProfiles["HOT_NVME"] = DriveProfile(
+                displayName: "Scratch NVMe",
+                tempWarningCelsius: 72,
+                tempCriticalCelsius: 82,
+                canaryPolicy: .disabled
+            )
+            var hotHw = DiskHardwareMetrics()
+            hotHw.found = true
+            hotHw.smartValid = true
+            hotHw.temperatureValid = true
+            hotHw.temperatureCelsius = 65
+            let resolvedHot = profCfg.effectiveThresholds(forDriveKey: "HOT_NVME", hardware: hotHw)
+            assertTrue(resolvedHot.tempWarningCelsius == 72 && resolvedHot.tempCriticalCelsius == 82, "Per-drive profile must override global 58/68 temp thresholds")
+            assertTrue(resolvedHot.enableActiveCanary == false, "Per-drive canaryPolicy=.disabled must disable canary for that drive")
+
+            var hddHw = DiskHardwareMetrics()
+            hddHw.found = true
+            hddHw.isRotational = true
+            let resolvedHdd = profCfg.effectiveThresholds(forDriveKey: "PLAIN_HDD", hardware: hddHw)
+            assertTrue(resolvedHdd.tempWarningCelsius == 50 && resolvedHdd.tempCriticalCelsius == 58, "Rotational HDD without override must use 50/58C smart defaults")
+            assertTrue(resolvedHdd.enableActiveCanary == false, "Rotational HDD with inherit canaryPolicy must default to canary disabled")
+
+            // 75c. Known/pinned drive dirty disconnect vs clean unmount grace
+            var knownState = DiskPersistentState()
+            let tNow75: TimeInterval = 1_750_000_000.0
+            knownState.knownDrives["PINNED_BACKUP"] = KnownDriveRecord(
+                driveKey: "PINNED_BACKUP",
+                productName: "Backup SSD",
+                serialNumber: "PINNED_BACKUP",
+                lastMountPoint: "/Volumes/Backup",
+                lastBsdName: "disk8",
+                lastSeenTimestamp: tNow75 - 600.0,
+                cleanlyUnmountedAt: nil
+            )
+            var offlineCfg = DiskHealthConfig()
+            offlineCfg.driveProfiles["PINNED_BACKUP"] = DriveProfile(
+                expectedConnected: true,
+                offlineGraceSeconds: 300.0,
+                criticalIfMissing: false
+            )
+            let dirtySnap = DiskHealthMonitor.synthesizeMissingDriveSnapshot(
+                record: knownState.knownDrives["PINNED_BACKUP"]!,
+                profile: offlineCfg.driveProfiles["PINNED_BACKUP"]!,
+                nowTs: tNow75,
+                observedCleanUnmount: false
+            )
+            assertTrue(dirtySnap != nil && dirtySnap!.overallSeverity == .critical && dirtySnap!.issues.contains(where: { $0.code == "HW_DISCONNECTED" && $0.severity == .critical }), "Unexpected dirty disconnect past grace must synthesize CRITICAL HW_DISCONNECTED")
+
+            var cleanRec = knownState.knownDrives["PINNED_BACKUP"]!
+            cleanRec.cleanlyUnmountedAt = tNow75 - 100.0 // Within 300s grace
+            let cleanWithinGrace = DiskHealthMonitor.synthesizeMissingDriveSnapshot(
+                record: cleanRec,
+                profile: offlineCfg.driveProfiles["PINNED_BACKUP"]!,
+                nowTs: tNow75,
+                observedCleanUnmount: true
+            )
+            assertTrue(cleanWithinGrace == nil, "Cleanly unmounted drive within offlineGraceSeconds must NOT trigger offline alert")
+
+            cleanRec.cleanlyUnmountedAt = tNow75 - 600.0 // Overdue past 300s grace
+            let cleanOverdue = DiskHealthMonitor.synthesizeMissingDriveSnapshot(
+                record: cleanRec,
+                profile: offlineCfg.driveProfiles["PINNED_BACKUP"]!,
+                nowTs: tNow75,
+                observedCleanUnmount: true
+            )
+            assertTrue(cleanOverdue != nil && cleanOverdue!.overallSeverity == .warning && cleanOverdue!.issues.contains(where: { $0.code == "HW_DISCONNECTED" && $0.severity == .warning }), "Overdue cleanly unmounted expected drive must synthesize WARNING HW_DISCONNECTED")
+
+            // 75d. Alert Snooze suppression & expiry
+            var snoozeState = DiskPersistentState()
+            snoozeState.dailySummaryEnabled = false
+            snoozeState.snoozedAlerts["SNZ75:DISK_SPACE_WARNING"] = tNow75 + 3600.0
+            assertTrue(AlertCoordinator.isIssueSnoozed(driveKey: "SNZ75", issueCode: "DISK_SPACE_WARNING", in: snoozeState, nowTs: tNow75), "Active snooze must suppress issue alert")
+            assertTrue(!AlertCoordinator.isIssueSnoozed(driveKey: "SNZ75", issueCode: "DISK_SPACE_WARNING", in: snoozeState, nowTs: tNow75 + 3601.0), "Expired snooze must resume alerting")
+
+            print("  [OK] M3-1..M3-3 Schema v2, Per-Drive Profiles, Offline Alerts & Snooze (75a-75d) verified")
+        } catch {
+            assertTrue(false, "Test 75 threw unexpected error: \(error)")
+        }
+
         print("✅ All Swift Core Logic Unit Tests Passed!")
     }
 }

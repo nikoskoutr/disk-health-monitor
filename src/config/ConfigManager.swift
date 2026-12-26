@@ -13,8 +13,95 @@ import Darwin
 
 // MARK: - Configuration Model
 
+// MARK: - Unified Monitoring Target Mode & Per-Drive Profiles (v3.5.0 / schemaVersion 2)
+
+enum MonitoringTargetMode: String, Codable, Sendable, Equatable, CaseIterable {
+    case auto = "auto"
+    case all = "all"
+    case selected = "selected"
+}
+
+enum CanaryPolicy: String, Codable, Sendable, Equatable, CaseIterable {
+    case inherit = "inherit"
+    case enabled = "enabled"
+    case disabled = "disabled"
+}
+
+struct DriveProfile: Codable, Sendable, Equatable {
+    var displayName: String? = nil
+    var excluded: Bool = false
+    var expectedConnected: Bool = false
+    var offlineGraceSeconds: TimeInterval = 300.0
+    var criticalIfMissing: Bool = false
+    var tempWarningCelsius: Int? = nil
+    var tempCriticalCelsius: Int? = nil
+    var diskUsedWarningPercent: Double? = nil
+    var diskUsedCriticalPercent: Double? = nil
+    var minFreeSpaceWarningGB: Double? = nil
+    var minFreeSpaceCriticalGB: Double? = nil
+    var minExpectedUsbSpeedBps: UInt64? = nil
+    var canaryPolicy: CanaryPolicy = .inherit
+    var requiredSubpaths: [String]? = nil
+
+    init(
+        displayName: String? = nil,
+        excluded: Bool = false,
+        expectedConnected: Bool = false,
+        offlineGraceSeconds: TimeInterval = 300.0,
+        criticalIfMissing: Bool = false,
+        tempWarningCelsius: Int? = nil,
+        tempCriticalCelsius: Int? = nil,
+        diskUsedWarningPercent: Double? = nil,
+        diskUsedCriticalPercent: Double? = nil,
+        minFreeSpaceWarningGB: Double? = nil,
+        minFreeSpaceCriticalGB: Double? = nil,
+        minExpectedUsbSpeedBps: UInt64? = nil,
+        canaryPolicy: CanaryPolicy = .inherit,
+        requiredSubpaths: [String]? = nil
+    ) {
+        self.displayName = displayName
+        self.excluded = excluded
+        self.expectedConnected = expectedConnected
+        self.offlineGraceSeconds = offlineGraceSeconds
+        self.criticalIfMissing = criticalIfMissing
+        self.tempWarningCelsius = tempWarningCelsius
+        self.tempCriticalCelsius = tempCriticalCelsius
+        self.diskUsedWarningPercent = diskUsedWarningPercent
+        self.diskUsedCriticalPercent = diskUsedCriticalPercent
+        self.minFreeSpaceWarningGB = minFreeSpaceWarningGB
+        self.minFreeSpaceCriticalGB = minFreeSpaceCriticalGB
+        self.minExpectedUsbSpeedBps = minExpectedUsbSpeedBps
+        self.canaryPolicy = canaryPolicy
+        self.requiredSubpaths = requiredSubpaths
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = DriveProfile()
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+        excluded = try c.decodeIfPresent(Bool.self, forKey: .excluded) ?? d.excluded
+        expectedConnected = try c.decodeIfPresent(Bool.self, forKey: .expectedConnected) ?? d.expectedConnected
+        offlineGraceSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .offlineGraceSeconds) ?? d.offlineGraceSeconds
+        criticalIfMissing = try c.decodeIfPresent(Bool.self, forKey: .criticalIfMissing) ?? d.criticalIfMissing
+        tempWarningCelsius = try c.decodeIfPresent(Int.self, forKey: .tempWarningCelsius)
+        tempCriticalCelsius = try c.decodeIfPresent(Int.self, forKey: .tempCriticalCelsius)
+        diskUsedWarningPercent = try c.decodeIfPresent(Double.self, forKey: .diskUsedWarningPercent)
+        diskUsedCriticalPercent = try c.decodeIfPresent(Double.self, forKey: .diskUsedCriticalPercent)
+        minFreeSpaceWarningGB = try c.decodeIfPresent(Double.self, forKey: .minFreeSpaceWarningGB)
+        minFreeSpaceCriticalGB = try c.decodeIfPresent(Double.self, forKey: .minFreeSpaceCriticalGB)
+        minExpectedUsbSpeedBps = try c.decodeIfPresent(UInt64.self, forKey: .minExpectedUsbSpeedBps)
+        canaryPolicy = try c.decodeIfPresent(CanaryPolicy.self, forKey: .canaryPolicy) ?? d.canaryPolicy
+        requiredSubpaths = try c.decodeIfPresent([String].self, forKey: .requiredSubpaths)
+    }
+}
+
 /// Strongly-typed configuration schema representing all tunable monitoring parameters.
 struct DiskHealthConfig: Codable, Equatable {
+    var schemaVersion: Int = 2
+    var targetMode: MonitoringTargetMode = .auto
+    var selectedTargets: [String] = []
+    var excludedDriveKeys: [String] = []
+    var driveProfiles: [String: DriveProfile] = [:]
     var targetVolumePath: String? = nil
     var targetDeviceQuery: String? = nil
     var monitorAllDisks: Bool = false
@@ -42,17 +129,42 @@ struct DiskHealthConfig: Codable, Equatable {
     var actionRules: [ActionRule] = ActionRule.defaultStarterRules
     var metricsServerEnabled: Bool = false
     var metricsServerPort: Int = 9102
+    var metricsServerBindAddress: String = "loopback"
     var preSleepShieldEnabled: Bool = false
+    var timeMachineStaleWarningHours: Int = 72
+    var dailyDigestHour: Int = 9
+    var redactSerialsInExternalAlerts: Bool = false
 
     init() {}
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = DiskHealthConfig()
+        let decodedSchema = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         targetVolumePath = try container.decodeIfPresent(String.self, forKey: .targetVolumePath) ?? defaults.targetVolumePath
         targetDeviceQuery = try container.decodeIfPresent(String.self, forKey: .targetDeviceQuery) ?? defaults.targetDeviceQuery
         monitorAllDisks = try container.decodeIfPresent(Bool.self, forKey: .monitorAllDisks) ?? defaults.monitorAllDisks
         monitoredTargets = try container.decodeIfPresent([String].self, forKey: .monitoredTargets) ?? defaults.monitoredTargets
+        excludedDriveKeys = try container.decodeIfPresent([String].self, forKey: .excludedDriveKeys) ?? defaults.excludedDriveKeys
+        driveProfiles = try container.decodeIfPresent([String: DriveProfile].self, forKey: .driveProfiles) ?? defaults.driveProfiles
+
+        // Forward-compatible v1 -> v2 targetMode migration
+        if let explicitMode = try container.decodeIfPresent(MonitoringTargetMode.self, forKey: .targetMode) {
+            targetMode = explicitMode
+            selectedTargets = try container.decodeIfPresent([String].self, forKey: .selectedTargets) ?? monitoredTargets
+        } else {
+            if monitorAllDisks {
+                targetMode = .all
+                selectedTargets = monitoredTargets
+            } else if !monitoredTargets.isEmpty {
+                targetMode = .selected
+                selectedTargets = monitoredTargets
+            } else {
+                targetMode = .auto
+                selectedTargets = []
+            }
+        }
+        schemaVersion = max(2, decodedSchema)
         requiredSubpaths = try container.decodeIfPresent([String].self, forKey: .requiredSubpaths) ?? defaults.requiredSubpaths
         enableActiveCanary = try container.decodeIfPresent(Bool.self, forKey: .enableActiveCanary) ?? defaults.enableActiveCanary
         pollIntervalSeconds = try container.decodeIfPresent(TimeInterval.self, forKey: .pollIntervalSeconds) ?? defaults.pollIntervalSeconds
@@ -76,7 +188,63 @@ struct DiskHealthConfig: Codable, Equatable {
         actionRules = try container.decodeIfPresent([ActionRule].self, forKey: .actionRules) ?? defaults.actionRules
         metricsServerEnabled = try container.decodeIfPresent(Bool.self, forKey: .metricsServerEnabled) ?? defaults.metricsServerEnabled
         metricsServerPort = try container.decodeIfPresent(Int.self, forKey: .metricsServerPort) ?? defaults.metricsServerPort
+        metricsServerBindAddress = try container.decodeIfPresent(String.self, forKey: .metricsServerBindAddress) ?? defaults.metricsServerBindAddress
         preSleepShieldEnabled = try container.decodeIfPresent(Bool.self, forKey: .preSleepShieldEnabled) ?? defaults.preSleepShieldEnabled
+        timeMachineStaleWarningHours = try container.decodeIfPresent(Int.self, forKey: .timeMachineStaleWarningHours) ?? defaults.timeMachineStaleWarningHours
+        dailyDigestHour = try container.decodeIfPresent(Int.self, forKey: .dailyDigestHour) ?? defaults.dailyDigestHour
+        redactSerialsInExternalAlerts = try container.decodeIfPresent(Bool.self, forKey: .redactSerialsInExternalAlerts) ?? defaults.redactSerialsInExternalAlerts
+    }
+
+    /// Resolves effective per-drive thresholds: DriveProfile override > NVMe WCTEMP/CCTEMP or HDD media defaults > global config.
+    func effectiveThresholds(forDriveKey driveKey: String, hardware hw: DiskHardwareMetrics) -> DiskHealthConfig {
+        var eff = self
+        let profile = driveProfiles[driveKey]
+
+        // Media-type / hardware-reported defaults when no per-drive override is set
+        if hw.isRotational {
+            eff.tempWarningCelsius = profile?.tempWarningCelsius ?? 50
+            eff.tempCriticalCelsius = profile?.tempCriticalCelsius ?? 58
+        } else {
+            let hwWarn = Int(hw.warningTempThresholdC)
+            let hwCrit = Int(hw.criticalTempThresholdC)
+            if let pWarn = profile?.tempWarningCelsius {
+                eff.tempWarningCelsius = pWarn
+            } else if hwWarn >= 45 && hwWarn <= 95 && self.tempWarningCelsius == 58 {
+                eff.tempWarningCelsius = min(hwWarn, 75)
+            }
+            if let pCrit = profile?.tempCriticalCelsius {
+                eff.tempCriticalCelsius = pCrit
+            } else if hwCrit >= 55 && hwCrit <= 105 && self.tempCriticalCelsius == 68 {
+                eff.tempCriticalCelsius = max(eff.tempWarningCelsius + 5, min(hwCrit, 85))
+            }
+        }
+
+        if let pUsedWarn = profile?.diskUsedWarningPercent { eff.diskUsedWarningPercent = pUsedWarn }
+        if let pUsedCrit = profile?.diskUsedCriticalPercent { eff.diskUsedCriticalPercent = pUsedCrit }
+        if let pFreeWarn = profile?.minFreeSpaceWarningGB { eff.minFreeSpaceWarningGB = pFreeWarn }
+        if let pFreeCrit = profile?.minFreeSpaceCriticalGB { eff.minFreeSpaceCriticalGB = pFreeCrit }
+        if let pUsb = profile?.minExpectedUsbSpeedBps { eff.minExpectedUsbSpeedBps = pUsb }
+        if let pSub = profile?.requiredSubpaths { eff.requiredSubpaths = pSub }
+
+        let policy = profile?.canaryPolicy ?? .inherit
+        switch policy {
+        case .enabled:
+            eff.enableActiveCanary = true
+        case .disabled:
+            eff.enableActiveCanary = false
+        case .inherit:
+            if hw.isRotational {
+                eff.enableActiveCanary = false
+            }
+        }
+        return eff.validated()
+    }
+
+    func isDriveExcluded(driveKey: String, bsdName: String, mountPoint: String) -> Bool {
+        if let prof = driveProfiles[driveKey], prof.excluded { return true }
+        return excludedDriveKeys.contains(driveKey) ||
+               (!bsdName.isEmpty && excludedDriveKeys.contains(bsdName)) ||
+               (!mountPoint.isEmpty && excludedDriveKeys.contains(mountPoint))
     }
 
     func validated() -> DiskHealthConfig {
@@ -97,6 +265,12 @@ struct DiskHealthConfig: Codable, Equatable {
         if !v.minFreeSpaceCriticalGB.isFinite { v.minFreeSpaceCriticalGB = 15.0 }
         v.minFreeSpaceCriticalGB = max(0.5, min(v.minFreeSpaceCriticalGB, v.minFreeSpaceWarningGB - 0.5))
         v.metricsServerPort = max(1024, min(v.metricsServerPort, 65535))
+        v.timeMachineStaleWarningHours = max(0, min(v.timeMachineStaleWarningHours, 8760))
+        v.dailyDigestHour = max(0, min(v.dailyDigestHour, 23))
+        if v.metricsServerBindAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            v.metricsServerBindAddress = "loopback"
+        }
+        v.schemaVersion = max(2, v.schemaVersion)
         for i in v.actionRules.indices {
             v.actionRules[i].requiredConsecutivePolls = max(1, min(v.actionRules[i].requiredConsecutivePolls, 20))
             let cd = v.actionRules[i].cooldownSeconds
@@ -499,6 +673,7 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
     func setMonitorAllDisks(_ all: Bool) {
         updateConfig { cfg in
             cfg.monitorAllDisks = all
+            cfg.targetMode = all ? .all : (cfg.monitoredTargets.isEmpty ? .auto : .selected)
         }
     }
 
@@ -513,29 +688,132 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         updateConfig { cfg in
             cfg.preSleepShieldEnabled = enabled
         }
-        if enabled {
-            PowerManagementService.shared.startPreSleepShield()
-        } else {
-            PowerManagementService.shared.stopPreSleepShield()
-        }
+        PowerManagementService.shared.syncSleepListener(config: currentConfig)
     }
 
     func toggleTargetInMonitoredList(_ target: String) {
         updateConfig { cfg in
+            // If a single-drive target was previously set and not yet in monitoredTargets, seed it first so unchecking works cleanly
+            if cfg.monitoredTargets.isEmpty {
+                if let tv = cfg.targetVolumePath, !tv.isEmpty, tv == target {
+                    cfg.targetVolumePath = nil
+                    cfg.targetDeviceQuery = nil
+                    cfg.targetMode = .auto
+                    return
+                }
+                if let dq = cfg.targetDeviceQuery, !dq.isEmpty, dq == target {
+                    cfg.targetDeviceQuery = nil
+                    cfg.targetVolumePath = nil
+                    cfg.targetMode = .auto
+                    return
+                }
+            }
             if let idx = cfg.monitoredTargets.firstIndex(of: target) {
                 cfg.monitoredTargets.remove(at: idx)
+                if cfg.targetVolumePath == target { cfg.targetVolumePath = nil }
+                if cfg.targetDeviceQuery == target { cfg.targetDeviceQuery = nil }
             } else {
                 cfg.monitoredTargets.append(target)
+            }
+            cfg.selectedTargets = cfg.monitoredTargets
+            if !cfg.monitorAllDisks {
+                cfg.targetMode = cfg.monitoredTargets.isEmpty ? .auto : .selected
             }
         }
     }
 
-    // Persistent target update (e.g. from Menu Bar UI dropdown)
+    // Persistent target update (e.g. from Menu Bar UI dropdown) — clears monitoredTargets so selection always takes effect
     func updateTarget(volumePath: String?, deviceQuery: String?) {
         updateConfig {
+            $0.monitorAllDisks = false
+            $0.monitoredTargets = []
+            $0.selectedTargets = []
             $0.targetVolumePath = volumePath
             $0.targetDeviceQuery = deviceQuery
+            $0.targetMode = (volumePath == nil && deviceQuery == nil) ? .auto : .selected
         }
+    }
+
+    func updateDriveProfile(forDriveKey driveKey: String, _ mutator: (inout DriveProfile) -> Void) {
+        guard !driveKey.isEmpty else { return }
+        updateConfig { cfg in
+            var prof = cfg.driveProfiles[driveKey] ?? DriveProfile()
+            mutator(&prof)
+            cfg.driveProfiles[driveKey] = prof
+        }
+    }
+
+    private var configWatcherSource: DispatchSourceFileSystemObject? = nil
+    private var configWatcherFd: Int32 = -1
+    private var lastConfigMtime: Date? = nil
+
+    /// Watches `configDir` for external CLI edits to `config.json` and hot-reloads in the running Menu Bar agent.
+    func startWatchingConfigFile() {
+        configLock.lock()
+        guard configWatcherSource == nil else {
+            configLock.unlock()
+            return
+        }
+        let dirFd = open(configDir, O_EVTONLY)
+        guard dirFd >= 0 else {
+            configLock.unlock()
+            return
+        }
+        configWatcherFd = dirFd
+        lastConfigMtime = (try? FileManager.default.attributesOfItem(atPath: configFilePath)[.modificationDate]) as? Date
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: dirFd,
+            eventMask: [.write, .rename, .extend],
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        src.setEventHandler { [weak self] in
+            self?.reloadConfigFromDiskIfModified()
+        }
+        src.setCancelHandler { [weak self] in
+            guard let self = self else { return }
+            self.configLock.lock()
+            if self.configWatcherFd >= 0 {
+                close(self.configWatcherFd)
+                self.configWatcherFd = -1
+            }
+            self.configLock.unlock()
+        }
+        configWatcherSource = src
+        configLock.unlock()
+        src.resume()
+    }
+
+    func reloadConfigFromDiskIfModified() {
+        let path = configFilePath
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let mtime = attrs[.modificationDate] as? Date else { return }
+        configLock.lock()
+        if let prev = lastConfigMtime, abs(mtime.timeIntervalSince(prev)) < 0.05 {
+            configLock.unlock()
+            return
+        }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let decoded = try? JSONDecoder().decode(DiskHealthConfig.self, from: data) else {
+            configLock.unlock()
+            return
+        }
+        let validated = decoded.validated()
+        lastConfigMtime = mtime
+        if validated == persistedConfig {
+            configLock.unlock()
+            return
+        }
+        persistedConfig = validated
+        let (dotConfig, dotToken, dotChat, dotWebhook) = ConfigManager.loadDotEnvWithWebhook(into: validated, configDir: self.configDir)
+        self.dotEnvTelegramToken = dotToken
+        self.dotEnvChatId = dotChat
+        self.dotEnvWebhookUrl = (dotWebhook != nil && ConfigManager.isRealSecretToken(dotWebhook!)) ? dotWebhook : nil
+        self._config = ConfigManager.applyEnvironmentVariables(into: dotConfig).validated()
+        let effective = self._config
+        configLock.unlock()
+        PowerManagementService.shared.syncSleepListener(config: effective)
+        notifyObjectWillChangeOnMain()
+        log("Hot-reloaded updated configuration from \(path).")
     }
 
     /// Persists the current in-memory `persistedConfig` to `config.json` (used after debounced UI edits).

@@ -89,6 +89,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Initial check
         refreshHealth(forceCanary: true, refreshDiskCache: true)
 
+        // Register DiskArbitration orderly unmount/eject observer & hot-reload config.json watcher
+        DiskArbitrationMonitor.shared.start()
+        ConfigManager.shared.startWatchingConfigFile()
+
+        // Observe interactive macOS notification "Inspect Drive" click actions
+        NotificationCenter.default.addObserver(
+            forName: MacOSNotifier.inspectDriveNotificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            if let key = note.userInfo?["driveKey"] as? String, !key.isEmpty {
+                DiskHealthMonitor.shared.selectDashboardDrive(key: key)
+            }
+            self?.openSmartInspector()
+        }
+
         // Register IOPMrootDomain sleep listener whenever Pre-Sleep Shield or any .systemWillSleep rule is active
         PowerManagementService.shared.syncSleepListener(config: ConfigManager.shared.currentConfig)
 

@@ -190,6 +190,7 @@ public final class PowerManagementService {
             ConfigManager.shared.log("Pre-Sleep Shield: Safely unmounting external volume '\(mount)'...")
             let res = OpenFileBlockerInspector.shared.unmountVolume(mountPath: mount, force: false, timeoutSeconds: perDriveTimeout)
             if res.exitCode == 0 {
+                DiskArbitrationMonitor.shared.recordCleanUnmount(bsdName: "", mountPoint: mount)
                 ConfigManager.shared.log("Pre-Sleep Shield: Safely unmounted '\(mount)'.")
                 unmountedCount += 1
             } else {

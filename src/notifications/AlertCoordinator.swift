@@ -32,6 +32,17 @@ final class AlertCoordinator: @unchecked Sendable {
 
     private init() {}
 
+    /// Returns true if an issue is currently snoozed (per-issue or drive-wide wildcard).
+    static func isIssueSnoozed(driveKey: String, issueCode: String, in state: DiskPersistentState, nowTs: TimeInterval) -> Bool {
+        if let until = state.snoozedAlerts["\(driveKey):\(issueCode)"], until > nowTs {
+            return true
+        }
+        if let untilAll = state.snoozedAlerts["\(driveKey):*"], untilAll > nowTs {
+            return true
+        }
+        return false
+    }
+
     func waitForPendingNotifications(timeout: TimeInterval = 16.0) {
         _ = notificationGroup.wait(timeout: .now() + timeout)
     }
@@ -90,6 +101,10 @@ final class AlertCoordinator: @unchecked Sendable {
                     if (issue.code == "MEDIA_ERRORS" || issue.code == "SURFACE_READ_ERRORS") &&
                         issue.severity == .warning &&
                         issue.detail.contains("Acknowledged") {
+                        continue
+                    }
+                    // Suppress alerts while issue or drive is actively snoozed
+                    if Self.isIssueSnoozed(driveKey: driveKey, issueCode: issue.code, in: state, nowTs: nowTs) {
                         continue
                     }
                     let scopedKey = "\(driveKey):\(issue.code)"

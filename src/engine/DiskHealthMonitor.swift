@@ -306,6 +306,159 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         engineLock.unlock()
     }
 
+    func recordCleanUnmount(bsdName: String, mountPoint: String, timestamp: TimeInterval = Date().timeIntervalSince1970) {
+        let normMount = PathSafety.canonicalMountKey(mountPoint)
+        engineLock.lock()
+        var mutated = false
+        for (k, var rec) in state.knownDrives {
+            let matchBsd = !bsdName.isEmpty && rec.lastBsdName == bsdName
+            let matchMount = !normMount.isEmpty && PathSafety.canonicalMountKey(rec.lastMountPoint) == normMount
+            if matchBsd || matchMount {
+                rec.cleanlyUnmountedAt = timestamp
+                state.knownDrives[k] = rec
+                mutated = true
+            }
+        }
+        if mutated {
+            saveStateLocked()
+        }
+        engineLock.unlock()
+    }
+
+    func snoozeAlert(driveKey: String, issueCode: String, durationSeconds: TimeInterval) {
+        guard !driveKey.isEmpty, durationSeconds > 0 else { return }
+        let code = issueCode.isEmpty ? "*" : issueCode
+        let until = Date().timeIntervalSince1970 + durationSeconds
+        engineLock.lock()
+        state.snoozedAlerts["\(driveKey):\(code)"] = until
+        saveStateLocked(force: true)
+        engineLock.unlock()
+        ConfigManager.shared.log("Snoozed alert \(driveKey):\(code) for \(Int(durationSeconds / 60)) min.")
+    }
+
+    func unsnoozeAlert(driveKey: String, issueCode: String) {
+        let code = issueCode.isEmpty ? "*" : issueCode
+        engineLock.lock()
+        state.snoozedAlerts.removeValue(forKey: "\(driveKey):\(code)")
+        saveStateLocked(force: true)
+        engineLock.unlock()
+    }
+
+    func acknowledgeFault(driveKey: String, issueCode: String, count: UInt64) {
+        guard !driveKey.isEmpty, !issueCode.isEmpty else { return }
+        engineLock.lock()
+        state.acknowledgedFaults["\(driveKey):\(issueCode)"] = count
+        saveStateLocked(force: true)
+        engineLock.unlock()
+        ConfigManager.shared.log("Acknowledged permanent fault \(driveKey):\(issueCode) at count \(count) (stays WARNING until count increases).")
+    }
+
+    /// Synthesizes a disconnected snapshot for a known expected/pinned drive missing from IOKit enumeration.
+    /// Returns `nil` when cleanly unmounted within `profile.offlineGraceSeconds`.
+    static func synthesizeMissingDriveSnapshot(
+        record: KnownDriveRecord,
+        profile: DriveProfile,
+        nowTs: TimeInterval,
+        observedCleanUnmount: Bool
+    ) -> DiskHealthSnapshot? {
+        let offlineAnchor = observedCleanUnmount ? (record.cleanlyUnmountedAt ?? record.lastSeenTimestamp) : record.lastSeenTimestamp
+        let offlineSeconds = max(0.0, nowTs - offlineAnchor)
+        let grace = max(0.0, profile.offlineGraceSeconds)
+
+        if observedCleanUnmount {
+            guard offlineSeconds >= grace else { return nil }
+        } else {
+            // Dirty disconnect past grace triggers CRITICAL; within grace still wait briefly for USB bus re-enumeration
+            guard offlineSeconds >= min(grace, 30.0) || offlineSeconds >= grace else { return nil }
+        }
+
+        let severity: HealthSeverity = (!observedCleanUnmount || profile.criticalIfMissing) ? .critical : .warning
+        let score = (severity == .critical) ? 40 : 75
+        let formattedTime = isoTimestampFormatter.string(from: Date(timeIntervalSince1970: nowTs))
+        let formattedShortTime = shortTimeFormatter.string(from: Date(timeIntervalSince1970: nowTs))
+        let offlineMins = Int(offlineSeconds / 60.0)
+        let detail: String
+        if !observedCleanUnmount {
+            detail = "Expected drive '\(record.productName)' (\(record.lastMountPoint.isEmpty ? record.lastBsdName : record.lastMountPoint)) disappeared without orderly unmount/eject (possible cable pull or enclosure power loss; offline \(offlineMins)m)."
+        } else {
+            detail = "Expected drive '\(record.productName)' has been offline for \(offlineMins)m (grace: \(Int(grace / 60.0))m)."
+        }
+
+        let issue = HealthIssue(
+            code: "HW_DISCONNECTED",
+            severity: severity,
+            title: observedCleanUnmount ? "Expected Drive Offline" : "Unexpected Drive Disconnect",
+            detail: detail
+        )
+        return DiskHealthSnapshot(
+            timestamp: nowTs,
+            formattedTime: formattedTime,
+            formattedShortTime: formattedShortTime,
+            overallSeverity: severity,
+            healthScore: score,
+            issues: [issue],
+            hardwareFound: false,
+            vendorName: "",
+            productName: record.productName,
+            productRevision: "",
+            bsdName: record.lastBsdName,
+            serialNumber: record.serialNumber,
+            usbSerialNumber: record.serialNumber,
+            interconnectType: "External",
+            protocolType: "Offline",
+            isInternal: false,
+            isRemovable: true,
+            linkSpeedBps: 0,
+            linkSpeedFormatted: "Offline",
+            isMounted: false,
+            mountPoint: record.lastMountPoint,
+            filesystemType: "",
+            isReadOnly: false,
+            totalBytes: 0,
+            freeBytes: 0,
+            usedBytes: 0,
+            usedPercent: 0,
+            subpathsStatus: [:],
+            canaryOk: false,
+            canaryLatencyMs: 0,
+            canaryError: "Drive offline",
+            smartValid: false,
+            criticalWarning: 0,
+            temperatureCelsius: 0,
+            temperatureKelvin: 0,
+            peakTemperatureCelsius: 0,
+            availableSpare: 0,
+            availableSpareThreshold: 0,
+            percentageUsed: 0,
+            lifeRemainingPercent: 0,
+            dataUnitsRead: 0,
+            dataUnitsWritten: 0,
+            totalTerabytesRead: 0,
+            totalTerabytesWritten: 0,
+            powerCycles: 0,
+            powerOnHours: 0,
+            unsafeShutdowns: 0,
+            mediaErrors: 0,
+            errorInfoLogEntries: 0,
+            statsValid: false,
+            sessionBytesRead: 0,
+            sessionBytesWritten: 0,
+            operationsRead: 0,
+            operationsWritten: 0,
+            errorsRead: 0,
+            errorsWritten: 0,
+            retriesRead: 0,
+            retriesWritten: 0,
+            avgReadLatencyMs: 0,
+            avgWriteLatencyMs: 0,
+            readThroughputMBps: 0,
+            writeThroughputMBps: 0,
+            lastVerifyResult: "Drive offline",
+            lastVerifyOk: true,
+            customDriveKey: record.driveKey
+        )
+    }
+
     func resetBaselines() {
         engineLock.lock()
         defer { engineLock.unlock() }
@@ -483,6 +636,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             if !enumeratedDevices.isEmpty {
                 for (dev, key) in enumeratedDevices {
                     let bsd = cStringToSwift(dev.bsdName)
+                    let mnt = !bsd.isEmpty ? (provider.findMountPoint(forBsdName: bsd) ?? "") : ""
+                    if cfg.isDriveExcluded(driveKey: key, bsdName: bsd, mountPoint: mnt) {
+                        continue
+                    }
                     inputs.append(prepareInput(
                         targetMount: "",
                         targetQuery: bsd,
@@ -543,13 +700,14 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         let batchTargets: [DriveProbeTarget] = inputs.enumerated().compactMap { idx, inp in
             guard !inp.mountToInspect.isEmpty else { return nil }
+            let effDriveCfg = cfg.effectiveThresholds(forDriveKey: inp.driveKeyHint, hardware: inp.hardware)
             return DriveProbeTarget(
                 driveKey: "idx:\(idx):\(inp.driveKeyHint)",
                 mountPath: inp.mountToInspect,
                 isInternal: inp.hardware.isInternal,
                 isRotational: inp.hardware.isRotational,
-                runCanary: cfg.enableActiveCanary,
-                requiredSubpaths: inp.shouldCheckSubpaths ? cfg.requiredSubpaths : [],
+                runCanary: effDriveCfg.enableActiveCanary,
+                requiredSubpaths: inp.shouldCheckSubpaths ? effDriveCfg.requiredSubpaths : [],
                 inspectApfs: true
             )
         }
@@ -779,11 +937,12 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         }
         state.drives[driveKey] = driveState
 
+        let effectiveCfg = cfg.effectiveThresholds(forDriveKey: driveKey, hardware: hw)
         let sleepingNow = self.isSystemSleeping
         let inWakeGrace = sleepingNow || (lastWakeTime > 0 && (nowTs - lastWakeTime < 8.0))
         let evaluationContext = HealthEvaluationContext(
             nowTs: nowTs,
-            config: cfg,
+            config: effectiveCfg,
             hardware: hw,
             linkSpeedFormatted: linkSpeedFormatted,
             interconnect: interconnect,
@@ -953,6 +1112,19 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         finalSnapshot.ataThresholdExceeded = hw.ataThresholdExceeded
         finalSnapshot.canaryStatus = prepared.canaryStatus
 
+        // Update knownDrives registry whenever hardware is detected
+        if hw.found && !driveKey.isEmpty {
+            state.knownDrives[driveKey] = KnownDriveRecord(
+                driveKey: driveKey,
+                productName: productName,
+                serialNumber: serialNumber,
+                lastMountPoint: fsMetrics.mountPoint,
+                lastBsdName: bsdName,
+                lastSeenTimestamp: nowTs,
+                cleanlyUnmountedAt: nil
+            )
+        }
+
         if allowNotifications {
             let planned = AlertCoordinator.shared.processAlertsAndDigestLocked(
                 snapshot: finalSnapshot,
@@ -1026,7 +1198,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         var pendingScheduledVerify: (mount: String, key: String)? = nil
 
         engineLock.lock()
-        let snapshots = preparedTargets.map { prepared in
+        var snapshots = preparedTargets.map { prepared in
             evaluatePreparedTargetLocked(
                 prepared: prepared,
                 allowNotifications: allowNotifications,
@@ -1038,6 +1210,43 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 pendingActions: &pendingActions,
                 pendingScheduledVerify: &pendingScheduledVerify
             )
+        }
+
+        // Synthesize offline alerts for missing expected/pinned drives in fleet mode
+        if cfg.monitorAllDisks || cfg.targetMode == .all || !cfg.driveProfiles.isEmpty {
+            let activeKeys = Set(snapshots.map(\.driveKey))
+            let sleepingNow = self.isSystemSleeping
+            let inWakeGrace = sleepingNow || (lastWakeTime > 0 && (nowTs - lastWakeTime < 8.0))
+            if !inWakeGrace {
+                for (knownKey, record) in state.knownDrives where !activeKeys.contains(knownKey) {
+                    guard let profile = cfg.driveProfiles[knownKey], profile.expectedConnected, !profile.excluded else { continue }
+                    let daCleanAt = DiskArbitrationMonitor.shared.lastCleanUnmountTimestamp(bsdName: record.lastBsdName, mountPoint: record.lastMountPoint)
+                    var effectiveRec = record
+                    if let daTs = daCleanAt, (effectiveRec.cleanlyUnmountedAt ?? 0) < daTs {
+                        effectiveRec.cleanlyUnmountedAt = daTs
+                        state.knownDrives[knownKey] = effectiveRec
+                    }
+                    let observedClean = (effectiveRec.cleanlyUnmountedAt != nil && (effectiveRec.cleanlyUnmountedAt! >= effectiveRec.lastSeenTimestamp - 60.0))
+                    if let missingSnap = Self.synthesizeMissingDriveSnapshot(
+                        record: effectiveRec,
+                        profile: profile,
+                        nowTs: nowTs,
+                        observedCleanUnmount: observedClean
+                    ) {
+                        snapshots.append(missingSnap)
+                        if allowNotifications {
+                            let planned = AlertCoordinator.shared.processAlertsAndDigestLocked(
+                                snapshot: missingSnap,
+                                rawMetrics: DiskHardwareMetrics(),
+                                driveKey: knownKey,
+                                state: &self.state,
+                                config: cfg
+                            )
+                            if !planned.isEmpty { pendingActions.append(contentsOf: planned) }
+                        }
+                    }
+                }
+            }
         }
 
         var worstSeverity: HealthSeverity = .healthy

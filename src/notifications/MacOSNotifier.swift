@@ -31,6 +31,12 @@ final class MacOSNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecke
         return false
     }
 
+    static let alertCategoryIdentifier = "DISK_HEALTH_ALERT"
+    static let inspectActionIdentifier = "INSPECT_DRIVE"
+    static let snooze4hActionIdentifier = "SNOOZE_4H"
+    static let snooze24hActionIdentifier = "SNOOZE_24H"
+    static let inspectDriveNotificationName = Notification.Name("DiskHealthMonitorInspectDrive")
+
     override private init() {
         super.init()
         guard MacOSNotifier.hasValidAppBundle else { return }
@@ -38,6 +44,16 @@ final class MacOSNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecke
             guard let self = self else { return }
             let center = UNUserNotificationCenter.current()
             center.delegate = self
+            let inspectAction = UNNotificationAction(identifier: Self.inspectActionIdentifier, title: "Inspect Drive", options: [.foreground])
+            let snooze4h = UNNotificationAction(identifier: Self.snooze4hActionIdentifier, title: "Snooze 4h", options: [])
+            let snooze24h = UNNotificationAction(identifier: Self.snooze24hActionIdentifier, title: "Snooze 24h", options: [])
+            let category = UNNotificationCategory(
+                identifier: Self.alertCategoryIdentifier,
+                actions: [inspectAction, snooze4h, snooze24h],
+                intentIdentifiers: [],
+                options: []
+            )
+            center.setNotificationCategories([category])
             center.requestAuthorization(options: [.alert, .sound, .badge]) { _, error in
                 if let err = error {
                     ConfigManager.shared.log("Notification authorization error: \(err.localizedDescription)")
@@ -143,6 +159,9 @@ final class MacOSNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecke
             if let code = issueCode, !code.isEmpty { userInfo["issueCode"] = code }
             if !userInfo.isEmpty {
                 content.userInfo = userInfo
+                if issueCode != "RECOVERED" {
+                    content.categoryIdentifier = Self.alertCategoryIdentifier
+                }
             }
 
             let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
@@ -157,5 +176,29 @@ final class MacOSNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecke
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .list, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        let userInfo = response.notification.request.content.userInfo
+        let driveKey = userInfo["driveKey"] as? String ?? ""
+        let issueCode = userInfo["issueCode"] as? String ?? "*"
+
+        switch response.actionIdentifier {
+        case Self.snooze4hActionIdentifier:
+            if !driveKey.isEmpty {
+                DiskHealthMonitor.shared.snoozeAlert(driveKey: driveKey, issueCode: issueCode, durationSeconds: 4 * 3600)
+            }
+        case Self.snooze24hActionIdentifier:
+            if !driveKey.isEmpty {
+                DiskHealthMonitor.shared.snoozeAlert(driveKey: driveKey, issueCode: issueCode, durationSeconds: 24 * 3600)
+            }
+        case Self.inspectActionIdentifier, UNNotificationDefaultActionIdentifier:
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.inspectDriveNotificationName, object: nil, userInfo: ["driveKey": driveKey])
+            }
+        default:
+            break
+        }
+        completionHandler()
     }
 }
