@@ -5675,6 +5675,48 @@ struct CoreLogicTestRunner {
             print("  [OK] M3-4 & M3-5 Time Machine, Fleet Issues, Calendar Endurance, Digest & Redaction (76a-76e) verified")
         }
 
+        // ====================================================================
+        // Test 77: M4-2 OpenMetrics Hardening (Fail-Closed LAN, Bearer Auth, 431, 405 Allow, Gauges)
+        // ====================================================================
+        do {
+            print("Swift Unit Test 77: M4-2 OpenMetrics Hardening (Fail-Closed LAN, Bearer Auth, 431, 405, Gauges)...")
+            let srv = OpenMetricsServer.shared
+
+            // 77a. Non-loopback bind without auth token must fail closed
+            let lanStarted = srv.start(port: 19192, bindAddress: "0.0.0.0", authTokenOverride: "")
+            assertTrue(!lanStarted, "Non-loopback bind without Bearer auth token must fail closed")
+            assertTrue((srv.lastStartError ?? "").contains("non-loopback"), "lastStartError must explain non-loopback refusal")
+
+            // 77b. Bearer auth enforcement: 401 without/wrong token, 200 with right token, /healthz always 200 unauthenticated
+            let unauthMetrics = srv.routeRequest("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n", authTokenOverride: "secret-token-77")
+            assertTrue(unauthMetrics.hasPrefix("HTTP/1.1 401 Unauthorized") && unauthMetrics.contains("WWW-Authenticate: Bearer"), "/metrics without Bearer token must return 401")
+            let wrongMetrics = srv.routeRequest("GET /metrics HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\r\n", authTokenOverride: "secret-token-77")
+            assertTrue(wrongMetrics.hasPrefix("HTTP/1.1 401 Unauthorized"), "/metrics with wrong Bearer token must return 401")
+            let okMetrics = srv.routeRequest("GET /metrics HTTP/1.1\r\nAuthorization: Bearer secret-token-77\r\n\r\n", authTokenOverride: "secret-token-77")
+            assertTrue(okMetrics.hasPrefix("HTTP/1.1 200 OK"), "/metrics with valid Bearer token must return 200")
+            let healthzUnauth = srv.routeRequest("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", authTokenOverride: "secret-token-77")
+            assertTrue(healthzUnauth.hasPrefix("HTTP/1.1 200 OK"), "/healthz must remain unauthenticated (200 OK)")
+
+            // 77c. 405 Method Not Allowed includes Allow: GET, HEAD; 431 on oversized unterminated header
+            let resp405 = srv.routeRequest("POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n", authTokenOverride: "")
+            assertTrue(resp405.hasPrefix("HTTP/1.1 405 Method Not Allowed") && resp405.contains("Allow: GET, HEAD"), "405 response must include Allow: GET, HEAD header")
+            let oversizedReq = "GET /metrics HTTP/1.1\r\nX-Pad: " + String(repeating: "A", count: 4200)
+            let resp431 = srv.routeRequest(oversizedReq, authTokenOverride: "")
+            assertTrue(resp431.hasPrefix("HTTP/1.1 431 Request Header Fields Too Large"), "Oversized >4096B header must return 431")
+
+            // 77d. Required new gauges present in Prometheus output
+            assertTrue(okMetrics.contains("disk_health_build_info{"), "Metrics must include disk_health_build_info")
+            assertTrue(okMetrics.contains("disk_health_snapshot_timestamp_seconds "), "Metrics must include disk_health_snapshot_timestamp_seconds")
+            assertTrue(okMetrics.contains("disk_health_severity"), "Metrics must include disk_health_severity")
+            assertTrue(okMetrics.contains("disk_smart_valid"), "Metrics must include disk_smart_valid")
+            assertTrue(okMetrics.contains("disk_is_mounted"), "Metrics must include disk_is_mounted")
+            assertTrue(okMetrics.contains("disk_is_read_only"), "Metrics must include disk_is_read_only")
+            assertTrue(okMetrics.contains("disk_is_quarantined"), "Metrics must include disk_is_quarantined")
+            assertTrue(okMetrics.contains("disk_damaged_extents_count"), "Metrics must include disk_damaged_extents_count")
+
+            print("  [OK] M4-2 OpenMetrics Hardening (77a-77d) verified")
+        }
+
         print("✅ All Swift Core Logic Unit Tests Passed!")
     }
 }

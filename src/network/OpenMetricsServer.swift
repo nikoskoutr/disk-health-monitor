@@ -1,23 +1,32 @@
 // ============================================================================
 // File: OpenMetricsServer.swift
 // Module: Layer 3 (Telemetry & Networking)
-// Purpose: Built-in loopback OpenMetrics / Prometheus HTTP exporter (METRICS-01).
-//          Exposes scrapeable hardware health metrics on 127.0.0.1:<port>/metrics
-//          and JSON snapshots on /status.json without third-party web servers.
-// Concurrency: Thread-safe; reads snapshot under leaf snapshotLock (< 50µs hold time).
+// Purpose: Hardened dual-stack loopback OpenMetrics / Prometheus HTTP exporter.
+//          Exposes scrapeable hardware health metrics on 127.0.0.1 / ::1:<port>/metrics,
+//          JSON snapshots on /status.json, and unauthenticated /healthz with optional
+//          Bearer auth (fail-closed on non-loopback bind addresses).
+// Concurrency: Serial lifecycleQueue eliminates start/stop races; leaf lock for state.
 // ============================================================================
 
 import Foundation
 import Network
 
-public final class OpenMetricsServer {
+public final class OpenMetricsServer: @unchecked Sendable {
     public static let defaultPort: Int = 9102
+    public static let maxActiveConnections: Int = 32
+    public static let maxRequestHeaderBytes: Int = 4096
     public static let shared = OpenMetricsServer()
 
+    private let lifecycleQueue = DispatchQueue(label: "io.github.disk-health.metrics.lifecycle", qos: .utility)
+    private let connectionQueue = DispatchQueue(label: "io.github.disk-health.metrics.connections", qos: .utility, attributes: .concurrent)
     private let lock = NSLock()
-    private var listener: NWListener?
+    private var ipv4Listener: NWListener?
+    private var ipv6Listener: NWListener?
     private var currentPort: Int = defaultPort
+    private var currentBindAddress: String = "loopback"
     private var isRunning: Bool = false
+    private var _lastStartError: String? = nil
+    private var activeConnectionsCount: Int = 0
 
     public var running: Bool {
         lock.lock()
@@ -31,69 +40,162 @@ public final class OpenMetricsServer {
         return currentPort
     }
 
-    private init() {}
-
-    /// Starts the loopback HTTP server on the specified port.
-    public func start(port: Int = 9102) {
+    public var lastStartError: String? {
         lock.lock()
         defer { lock.unlock() }
+        return _lastStartError
+    }
 
-        if isRunning && currentPort == port {
-            return
+    private init() {}
+
+    /// Returns true if the requested bind address resolves strictly to local loopback.
+    static func isLoopbackBindAddress(_ bindAddress: String) -> Bool {
+        let lower = bindAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.isEmpty || lower == "loopback" || lower == "127.0.0.1" || lower == "::1" || lower == "localhost"
+    }
+
+    /// Constant-time UTF-8 byte comparison to avoid timing side channels on Bearer auth tokens.
+    private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count {
+            diff |= (ab[i] ^ bb[i])
         }
+        return diff == 0
+    }
 
-        stopLocked()
+    private static func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        return overflow ? UInt64.max : sum
+    }
 
-        let clampedPort = UInt16(min(max(1024, port), 65535))
-        self.currentPort = Int(clampedPort)
+    /// Starts the OpenMetrics HTTP server synchronously via the serial lifecycle queue.
+    /// Fails closed if `bindAddress` is non-loopback and no Bearer auth token is configured.
+    @discardableResult
+    public func start(port: Int = 9102, bindAddress: String? = nil, authTokenOverride: String? = nil) -> Bool {
+        return lifecycleQueue.sync {
+            let clampedPort = UInt16(min(max(1024, port), 65535))
+            let resolvedBind = (bindAddress ?? ConfigManager.shared.currentConfig.metricsServerBindAddress)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveBind = resolvedBind.isEmpty ? "loopback" : resolvedBind
+            let token = (authTokenOverride ?? ConfigManager.shared.resolvedMetricsServerAuthToken)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
 
+            // Fail closed: refuse non-loopback bind without Bearer authentication
+            if !Self.isLoopbackBindAddress(effectiveBind) && token.isEmpty {
+                stopOnLifecycleQueue()
+                let errMsg = "Refusing to bind OpenMetrics on non-loopback address '\(effectiveBind)' without a Bearer auth token."
+                lock.lock()
+                _lastStartError = errMsg
+                isRunning = false
+                lock.unlock()
+                ConfigManager.shared.log("OpenMetrics security guard: \(errMsg)")
+                return false
+            }
+
+            lock.lock()
+            let alreadyMatching = isRunning && currentPort == Int(clampedPort) && currentBindAddress == effectiveBind
+            lock.unlock()
+            if alreadyMatching {
+                return true
+            }
+
+            stopOnLifecycleQueue()
+
+            let primaryHost: String = {
+                let lower = effectiveBind.lowercased()
+                if lower == "loopback" || lower == "localhost" { return "127.0.0.1" }
+                return effectiveBind
+            }()
+
+            let (primaryListener, primaryErr) = createAndBindListener(host: primaryHost, port: clampedPort)
+            guard let listener4 = primaryListener else {
+                let errMsg = primaryErr ?? "Could not bind \(primaryHost):\(clampedPort) (port may be in use)."
+                lock.lock()
+                _lastStartError = errMsg
+                isRunning = false
+                lock.unlock()
+                ConfigManager.shared.log("OpenMetrics server failed on \(primaryHost):\(clampedPort): \(errMsg)")
+                return false
+            }
+
+            // Dual-stack IPv6 loopback (::1) when binding loopback — best-effort so IPv4-only environments still succeed
+            var listener6: NWListener? = nil
+            if effectiveBind.lowercased() == "loopback" || effectiveBind.lowercased() == "localhost" {
+                let (v6, _) = createAndBindListener(host: "::1", port: clampedPort)
+                listener6 = v6
+            }
+
+            lock.lock()
+            self.ipv4Listener = listener4
+            self.ipv6Listener = listener6
+            self.currentPort = Int(clampedPort)
+            self.currentBindAddress = effectiveBind
+            self.isRunning = true
+            self._lastStartError = nil
+            lock.unlock()
+
+            let v6Note = listener6 != nil ? " (+ [::1]:\(clampedPort))" : ""
+            ConfigManager.shared.log("OpenMetrics server listening on http://\(primaryHost):\(clampedPort)/metrics\(v6Note)")
+            return true
+        }
+    }
+
+    private func createAndBindListener(host: String, port: UInt16) -> (NWListener?, String?) {
         do {
             let tcpOptions = NWProtocolTCP.Options()
             let params = NWParameters(tls: nil, tcp: tcpOptions)
+            params.allowLocalEndpointReuse = true
+            guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+                return (nil, "Invalid port \(port)")
+            }
             params.requiredLocalEndpoint = NWEndpoint.hostPort(
-                host: NWEndpoint.Host("127.0.0.1"),
-                port: NWEndpoint.Port(rawValue: clampedPort)!
+                host: NWEndpoint.Host(host),
+                port: nwPort
             )
 
             let newListener = try NWListener(using: params)
             let bindSem = DispatchSemaphore(value: 0)
-            let bindStateLock = NSLock()
-            var bindCompleted = false
-            var bindSucceeded = false
+            let stateLock = NSLock()
+            var completed = false
+            var succeeded = false
+            var errorMessage: String? = nil
 
-            let completeBind: (Bool) -> Void = { ok in
-                bindStateLock.lock()
-                let shouldSignal = !bindCompleted
+            let finishBind: (Bool, String?) -> Void = { ok, err in
+                stateLock.lock()
+                let shouldSignal = !completed
                 if shouldSignal {
-                    bindCompleted = true
-                    bindSucceeded = ok
+                    completed = true
+                    succeeded = ok
+                    errorMessage = err
                 }
-                bindStateLock.unlock()
+                stateLock.unlock()
                 if shouldSignal {
                     bindSem.signal()
                 }
             }
 
             newListener.stateUpdateHandler = { [weak self, weak newListener] state in
-                guard let self = self else {
-                    completeBind(false)
-                    return
-                }
                 switch state {
                 case .ready:
-                    ConfigManager.shared.log("OpenMetrics server listening on http://127.0.0.1:\(clampedPort)/metrics")
-                    completeBind(true)
+                    finishBind(true, nil)
                 case .failed(let err):
-                    ConfigManager.shared.log("OpenMetrics server failed on port \(clampedPort): \(err.localizedDescription)")
-                    completeBind(false)
+                    finishBind(false, err.localizedDescription)
+                    guard let self = self, let failedListener = newListener else { return }
                     self.lock.lock()
-                    let isCurrent = (self.listener === newListener)
-                    if isCurrent {
-                        self.stopLocked()
+                    let isPrimary = (self.ipv4Listener === failedListener)
+                    if isPrimary {
+                        self.ipv4Listener = nil
+                        self.isRunning = false
+                        self._lastStartError = err.localizedDescription
+                    } else if self.ipv6Listener === failedListener {
+                        self.ipv6Listener = nil
                     }
                     self.lock.unlock()
                 case .cancelled:
-                    completeBind(false)
+                    finishBind(false, "Listener cancelled")
                 default:
                     break
                 }
@@ -103,50 +205,60 @@ public final class OpenMetricsServer {
                 self?.handleConnection(connection)
             }
 
-            self.listener = newListener
-            newListener.start(queue: DispatchQueue(label: "io.github.disk-health.metrics.server", qos: .utility))
+            newListener.start(queue: connectionQueue)
+            let waitRes = bindSem.wait(timeout: .now() + 2.0)
 
-            // Release self.lock while waiting up to 2s for async NWListener bind outcome (.ready / .failed)
-            lock.unlock()
-            _ = bindSem.wait(timeout: .now() + 2.0)
-            lock.lock()
+            stateLock.lock()
+            let ok = succeeded
+            let err = (waitRes == .timedOut && !completed) ? "Timed out binding \(host):\(port)" : errorMessage
+            stateLock.unlock()
 
-            bindStateLock.lock()
-            let didSucceed = bindSucceeded
-            bindStateLock.unlock()
-
-            if self.listener === newListener {
-                if didSucceed {
-                    self.isRunning = true
-                } else {
-                    self.stopLocked()
-                }
+            if ok {
+                return (newListener, nil)
             }
+            newListener.cancel()
+            return (nil, err)
         } catch {
-            ConfigManager.shared.log("Failed to start OpenMetrics server on port \(clampedPort): \(error.localizedDescription)")
-            self.isRunning = false
+            return (nil, error.localizedDescription)
         }
     }
 
-    /// Stops the loopback HTTP server.
+    /// Stops all OpenMetrics listeners synchronously via the serial lifecycle queue.
     public func stop() {
-        lock.lock()
-        defer { lock.unlock() }
-        stopLocked()
+        lifecycleQueue.sync {
+            stopOnLifecycleQueue()
+        }
     }
 
-    private func stopLocked() {
-        if let l = listener {
-            l.cancel()
-            listener = nil
-            isRunning = false
-            currentPort = Self.defaultPort
+    private func stopOnLifecycleQueue() {
+        lock.lock()
+        let l4 = ipv4Listener
+        let l6 = ipv6Listener
+        ipv4Listener = nil
+        ipv6Listener = nil
+        let wasRunning = isRunning || l4 != nil || l6 != nil
+        isRunning = false
+        currentPort = Self.defaultPort
+        lock.unlock()
+
+        l4?.cancel()
+        l6?.cancel()
+        if wasRunning {
             ConfigManager.shared.log("OpenMetrics server stopped")
         }
     }
 
     private func handleConnection(_ connection: NWConnection) {
-        connection.start(queue: DispatchQueue.global(qos: .utility))
+        lock.lock()
+        if activeConnectionsCount >= Self.maxActiveConnections {
+            lock.unlock()
+            connection.cancel()
+            return
+        }
+        activeConnectionsCount += 1
+        lock.unlock()
+
+        connection.start(queue: connectionQueue)
         receiveRequest(connection: connection)
     }
 
@@ -154,30 +266,49 @@ public final class OpenMetricsServer {
         let stateLock = NSLock()
         var finished = false
         var buffer = Data()
-        let maxRequestBytes = 4096
 
-        let markFinishedAndCancel: () -> Void = {
+        let markFinishedAndClose: (Bool) -> Void = { [weak self] graceful in
             stateLock.lock()
-            let shouldCancel = !finished
+            let shouldClose = !finished
             finished = true
             stateLock.unlock()
-            if shouldCancel {
-                connection.cancel()
+            if shouldClose {
+                if !graceful {
+                    connection.cancel()
+                } else {
+                    connection.forceCancel()
+                }
+                self?.lock.lock()
+                if let s = self, s.activeConnectionsCount > 0 {
+                    s.activeConnectionsCount -= 1
+                }
+                self?.lock.unlock()
             }
         }
 
-        // Single 5s end-to-end connection watchdog covering both fragmented receive and send completion
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.0) {
-            markFinishedAndCancel()
+        // Single 5s end-to-end connection watchdog covering fragmented receive and send completion
+        connectionQueue.asyncAfter(deadline: .now() + 5.0) {
+            markFinishedAndClose(false)
+        }
+
+        func sendAndFinish(_ response: String) {
+            guard let outData = response.data(using: .utf8) else {
+                markFinishedAndClose(false)
+                return
+            }
+            connection.send(content: outData, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                markFinishedAndClose(true)
+            })
         }
 
         func readNextChunk() {
             stateLock.lock()
-            let remaining = maxRequestBytes - buffer.count
+            // Allow reading up to maxRequestHeaderBytes + 1 so we accurately detect > 4096B headers
+            let remaining = (Self.maxRequestHeaderBytes + 1) - buffer.count
             let alreadyDone = finished
             stateLock.unlock()
             guard !alreadyDone, remaining > 0 else {
-                markFinishedAndCancel()
+                markFinishedAndClose(false)
                 return
             }
 
@@ -193,42 +324,62 @@ public final class OpenMetricsServer {
                 let currentReqData = buffer
                 let hasHeaderEnd = currentReqData.range(of: Data("\r\n\r\n".utf8)) != nil
                     || currentReqData.range(of: Data("\n\n".utf8)) != nil
-                let reachedCap = currentReqData.count >= maxRequestBytes
+                let exceededCap = currentReqData.count > Self.maxRequestHeaderBytes
                 stateLock.unlock()
 
                 if error != nil {
-                    markFinishedAndCancel()
+                    markFinishedAndClose(false)
                     return
                 }
 
-                if !hasHeaderEnd && !isComplete && !reachedCap {
+                guard let self = self else {
+                    markFinishedAndClose(false)
+                    return
+                }
+
+                if exceededCap && !hasHeaderEnd {
+                    sendAndFinish(self.makeResponse(
+                        status: "431 Request Header Fields Too Large",
+                        contentType: "text/plain; charset=utf-8",
+                        body: "Request Header Fields Too Large\n",
+                        isHead: false
+                    ))
+                    return
+                }
+
+                if !hasHeaderEnd && !isComplete {
                     readNextChunk()
                     return
                 }
 
-                guard let self = self, !currentReqData.isEmpty else {
-                    markFinishedAndCancel()
+                guard !currentReqData.isEmpty else {
+                    markFinishedAndClose(false)
                     return
                 }
+
                 let req = String(decoding: currentReqData, as: UTF8.self)
                 let fullResponse = self.routeRequest(req)
-                if let outData = fullResponse.data(using: .utf8) {
-                    connection.send(content: outData, completion: .contentProcessed({ _ in
-                        markFinishedAndCancel()
-                    }))
-                    return
-                }
-                markFinishedAndCancel()
+                sendAndFinish(fullResponse)
             }
         }
 
         readNextChunk()
     }
 
-    func routeRequest(_ req: String) -> String {
-        let firstLine = req.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-            .first?
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\r")) ?? ""
+    /// Routes an HTTP/1.1 request string with optional Bearer auth override (used by unit tests).
+    func routeRequest(_ req: String, authTokenOverride: String? = nil) -> String {
+        if req.utf8.count > Self.maxRequestHeaderBytes &&
+           !req.contains("\r\n\r\n") && !req.contains("\n\n") {
+            return makeResponse(
+                status: "431 Request Header Fields Too Large",
+                contentType: "text/plain; charset=utf-8",
+                body: "Request Header Fields Too Large\n",
+                isHead: false
+            )
+        }
+
+        let lines = req.components(separatedBy: "\n").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\r")) }
+        let firstLine = lines.first ?? ""
         let parts = firstLine.components(separatedBy: " ")
         guard parts.count >= 2 else {
             return makeResponse(status: "400 Bad Request", contentType: "text/plain; charset=utf-8", body: "Bad Request\n", isHead: false)
@@ -237,11 +388,52 @@ public final class OpenMetricsServer {
         let method = parts[0]
         let isHead = (method == "HEAD")
         guard method == "GET" || isHead else {
-            return makeResponse(status: "405 Method Not Allowed", contentType: "text/plain; charset=utf-8", body: "Method Not Allowed\n", isHead: false)
+            return makeResponse(
+                status: "405 Method Not Allowed",
+                contentType: "text/plain; charset=utf-8",
+                body: "Method Not Allowed\n",
+                isHead: false,
+                extraHeaders: ["Allow: GET, HEAD"]
+            )
         }
 
         let rawTarget = parts[1]
         let path = String(rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+
+        // /healthz always remains unauthenticated for container/launchd liveness probes
+        if path == "/healthz" {
+            let json = "{\"status\":\"ok\",\"version\":\"\(kAppVersion)\",\"build\":\"\(kAppBuildNumber)\"}\n"
+            return makeResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: json, isHead: isHead)
+        }
+
+        // Enforce Bearer authentication when configured
+        let expectedToken = (authTokenOverride ?? ConfigManager.shared.resolvedMetricsServerAuthToken)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !expectedToken.isEmpty {
+            var providedToken: String? = nil
+            for line in lines.dropFirst() {
+                if line.isEmpty { break }
+                if let colon = line.firstIndex(of: ":") {
+                    let headerName = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    if headerName == "authorization" {
+                        let headerVal = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                        if headerVal.lowercased().hasPrefix("bearer ") {
+                            providedToken = String(headerVal.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                        }
+                        break
+                    }
+                }
+            }
+            guard let supplied = providedToken, Self.constantTimeEquals(supplied, expectedToken) else {
+                return makeResponse(
+                    status: "401 Unauthorized",
+                    contentType: "text/plain; charset=utf-8",
+                    body: "Unauthorized\n",
+                    isHead: isHead,
+                    extraHeaders: ["WWW-Authenticate: Bearer realm=\"disk-health-monitor\""]
+                )
+            }
+        }
 
         switch path {
         case "/metrics":
@@ -249,8 +441,70 @@ public final class OpenMetricsServer {
             return makeResponse(status: "200 OK", contentType: "text/plain; version=0.0.4; charset=utf-8", body: body, isHead: isHead)
 
         case "/status.json":
-            guard let snap = DiskHealthMonitor.shared.currentMultiSnapshot else {
+            guard var snap = DiskHealthMonitor.shared.currentMultiSnapshot else {
                 return makeResponse(status: "503 Service Unavailable", contentType: "application/json; charset=utf-8", body: "{\"error\":\"telemetry_unavailable\"}\n", isHead: isHead)
+            }
+            if ConfigManager.shared.currentConfig.redactSerialsInExternalAlerts {
+                let redactedDisks = snap.disks.map { d -> DiskHealthSnapshot in
+                    var copy = d
+                    if !copy.serialNumber.isEmpty {
+                        copy = DiskHealthSnapshot(
+                            timestamp: d.timestamp, formattedTime: d.formattedTime, formattedShortTime: d.formattedShortTime,
+                            overallSeverity: d.overallSeverity, healthScore: d.healthScore, issues: d.issues,
+                            hardwareFound: d.hardwareFound, vendorName: d.vendorName, productName: d.productName,
+                            productRevision: d.productRevision, bsdName: d.bsdName,
+                            serialNumber: "[REDACTED]", usbSerialNumber: "[REDACTED]",
+                            interconnectType: d.interconnectType, protocolType: d.protocolType,
+                            isInternal: d.isInternal, isRemovable: d.isRemovable,
+                            linkSpeedBps: d.linkSpeedBps, linkSpeedFormatted: d.linkSpeedFormatted,
+                            isMounted: d.isMounted, mountPoint: d.mountPoint, filesystemType: d.filesystemType,
+                            isReadOnly: d.isReadOnly, totalBytes: d.totalBytes, freeBytes: d.freeBytes,
+                            purgeableBytes: d.purgeableBytes, usedBytes: d.usedBytes, usedPercent: d.usedPercent,
+                            subpathsStatus: d.subpathsStatus, canaryOk: d.canaryOk, canaryLatencyMs: d.canaryLatencyMs,
+                            canaryError: d.canaryError, smartValid: d.smartValid, criticalWarning: d.criticalWarning,
+                            temperatureCelsius: d.temperatureCelsius, temperatureKelvin: d.temperatureKelvin,
+                            peakTemperatureCelsius: d.peakTemperatureCelsius, availableSpare: d.availableSpare,
+                            availableSpareThreshold: d.availableSpareThreshold, percentageUsed: d.percentageUsed,
+                            lifeRemainingPercent: d.lifeRemainingPercent, dataUnitsRead: d.dataUnitsRead,
+                            dataUnitsWritten: d.dataUnitsWritten, totalTerabytesRead: d.totalTerabytesRead,
+                            totalTerabytesWritten: d.totalTerabytesWritten, hostReadCommands: d.hostReadCommands,
+                            hostWriteCommands: d.hostWriteCommands, controllerBusyTime: d.controllerBusyTime,
+                            powerCycles: d.powerCycles, powerOnHours: d.powerOnHours, unsafeShutdowns: d.unsafeShutdowns,
+                            mediaErrors: d.mediaErrors, errorInfoLogEntries: d.errorInfoLogEntries,
+                            statsValid: d.statsValid, sessionBytesRead: d.sessionBytesRead,
+                            sessionBytesWritten: d.sessionBytesWritten, operationsRead: d.operationsRead,
+                            operationsWritten: d.operationsWritten, errorsRead: d.errorsRead,
+                            errorsWritten: d.errorsWritten, retriesRead: d.retriesRead, retriesWritten: d.retriesWritten,
+                            avgReadLatencyMs: d.avgReadLatencyMs, avgWriteLatencyMs: d.avgWriteLatencyMs,
+                            readThroughputMBps: d.readThroughputMBps, writeThroughputMBps: d.writeThroughputMBps,
+                            lastVerifyResult: d.lastVerifyResult, lastVerifyOk: d.lastVerifyOk,
+                            customDriveKey: d.bsdName.isEmpty ? "redacted" : d.bsdName,
+                            usbCurrentAvailableMa: d.usbCurrentAvailableMa, usbCurrentRequiredMa: d.usbCurrentRequiredMa,
+                            linkWidthLanes: d.linkWidthLanes, smartSourceType: d.smartSourceType,
+                            isControllerUnresponsive: d.isControllerUnresponsive, busErrorCount: d.busErrorCount,
+                            busResetCount: d.busResetCount, damagedExtents: d.damagedExtents,
+                            apfsContainer: d.apfsContainer, rolling7dTerabytesWrittenPerDay: d.rolling7dTerabytesWrittenPerDay,
+                            rolling30dTerabytesWrittenPerDay: d.rolling30dTerabytesWrittenPerDay,
+                            p95WriteLatencyMs: d.p95WriteLatencyMs, p95TemperatureCelsius: d.p95TemperatureCelsius
+                        )
+                        copy.temperatureValid = d.temperatureValid
+                        copy.isRotational = d.isRotational
+                        copy.canaryStatus = d.canaryStatus
+                    }
+                    return copy
+                }
+                snap = MultiDiskHealthSnapshot(
+                    timestamp: snap.timestamp,
+                    formattedTime: snap.formattedTime,
+                    formattedShortTime: snap.formattedShortTime,
+                    overallSeverity: snap.overallSeverity,
+                    worstHealthScore: snap.worstHealthScore,
+                    averageHealthScore: snap.averageHealthScore,
+                    totalIssuesCount: snap.totalIssuesCount,
+                    disks: redactedDisks,
+                    fleetIssues: snap.fleetIssues,
+                    timeMachineStatus: snap.timeMachineStatus
+                )
             }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -258,10 +512,6 @@ public final class OpenMetricsServer {
                 return makeResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: jsonStr, isHead: isHead)
             }
             return makeResponse(status: "500 Internal Server Error", contentType: "application/json; charset=utf-8", body: "{\"error\":\"encode_failed\"}\n", isHead: isHead)
-
-        case "/healthz":
-            let json = "{\"status\":\"ok\",\"version\":\"\(kAppVersion)\",\"build\":\"\(kAppBuildNumber)\"}\n"
-            return makeResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: json, isHead: isHead)
 
         case "/", "/index.html":
             let body = """
@@ -286,10 +536,23 @@ public final class OpenMetricsServer {
         }
     }
 
-    private func makeResponse(status: String, contentType: String, body: String, isHead: Bool) -> String {
+    private func makeResponse(
+        status: String,
+        contentType: String,
+        body: String,
+        isHead: Bool,
+        extraHeaders: [String] = []
+    ) -> String {
         let length = body.utf8.count
         let payload = isHead ? "" : body
-        return "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(length)\r\nConnection: close\r\n\r\n\(payload)"
+        var headerLines = [
+            "HTTP/1.1 \(status)",
+            "Content-Type: \(contentType)",
+            "Content-Length: \(length)"
+        ]
+        headerLines.append(contentsOf: extraHeaders)
+        headerLines.append("Connection: close")
+        return headerLines.joined(separator: "\r\n") + "\r\n\r\n" + payload
     }
 
     /// Formats live snapshots as standard OpenMetrics / Prometheus gauge and counter exposition.
@@ -298,12 +561,54 @@ public final class OpenMetricsServer {
         let drives = multi?.disks ?? []
         let driveLabels = drives.map { labels(for: $0) }
         var lines: [String] = []
-        lines.reserveCapacity(64 + drives.count * 24)
+        lines.reserveCapacity(96 + drives.count * 34)
+
+        lines.append("# HELP disk_health_build_info Build and version metadata for Universal Disk Health Monitor")
+        lines.append("# TYPE disk_health_build_info gauge")
+        lines.append("disk_health_build_info{version=\"\(sanitize(kAppVersion))\",build=\"\(sanitize(kAppBuildNumber))\",arch=\"\(sanitize(kAppArchShort))\"} 1")
+
+        lines.append("# HELP disk_health_snapshot_timestamp_seconds Unix timestamp of the last completed telemetry evaluation")
+        lines.append("# TYPE disk_health_snapshot_timestamp_seconds gauge")
+        lines.append("disk_health_snapshot_timestamp_seconds \(formatPromFloat(multi?.timestamp ?? 0, decimals: 0))")
+
+        lines.append("# HELP disk_fleet_issues_total Active fleet-level health issues (host thermal, Time Machine freshness)")
+        lines.append("# TYPE disk_fleet_issues_total gauge")
+        lines.append("disk_fleet_issues_total \(multi?.fleetIssues.count ?? 0)")
 
         lines.append("# HELP disk_health_score Overall disk health composite score (0-100)")
         lines.append("# TYPE disk_health_score gauge")
         for (i, drive) in drives.enumerated() {
             lines.append("disk_health_score{\(driveLabels[i])} \(drive.healthScore)")
+        }
+
+        lines.append("# HELP disk_health_severity Overall disk severity rank (0=HEALTHY, 1=WARNING, 2=CRITICAL)")
+        lines.append("# TYPE disk_health_severity gauge")
+        for (i, drive) in drives.enumerated() {
+            lines.append("disk_health_severity{\(driveLabels[i])} \(drive.overallSeverity.rank)")
+        }
+
+        lines.append("# HELP disk_smart_valid Whether native SMART telemetry is readable (1=yes, 0=no)")
+        lines.append("# TYPE disk_smart_valid gauge")
+        for (i, drive) in drives.enumerated() {
+            lines.append("disk_smart_valid{\(driveLabels[i])} \(drive.smartValid ? 1 : 0)")
+        }
+
+        lines.append("# HELP disk_is_mounted Whether a volume on this drive is currently mounted (1=yes, 0=no)")
+        lines.append("# TYPE disk_is_mounted gauge")
+        for (i, drive) in drives.enumerated() {
+            lines.append("disk_is_mounted{\(driveLabels[i])} \(drive.isMounted ? 1 : 0)")
+        }
+
+        lines.append("# HELP disk_is_read_only Whether the mounted volume is read-only (1=yes, 0=no)")
+        lines.append("# TYPE disk_is_read_only gauge")
+        for (i, drive) in drives.enumerated() {
+            lines.append("disk_is_read_only{\(driveLabels[i])} \(drive.isReadOnly ? 1 : 0)")
+        }
+
+        lines.append("# HELP disk_is_quarantined Whether the drive controller is currently quarantined (1=yes, 0=no)")
+        lines.append("# TYPE disk_is_quarantined gauge")
+        for (i, drive) in drives.enumerated() {
+            lines.append("disk_is_quarantined{\(driveLabels[i])} \(drive.isControllerUnresponsive ? 1 : 0)")
         }
 
         lines.append("# HELP disk_temperature_celsius Drive composite controller temperature in Celsius")
@@ -324,6 +629,12 @@ public final class OpenMetricsServer {
             lines.append("disk_available_spare_percent{\(driveLabels[i])} \(drive.availableSpare)")
         }
 
+        lines.append("# HELP disk_capacity_total_bytes Filesystem total capacity in bytes")
+        lines.append("# TYPE disk_capacity_total_bytes gauge")
+        for (i, drive) in drives.enumerated() where drive.isMounted && drive.totalBytes > 0 {
+            lines.append("disk_capacity_total_bytes{\(driveLabels[i])} \(drive.totalBytes)")
+        }
+
         lines.append("# HELP disk_free_bytes Filesystem available free capacity in bytes")
         lines.append("# TYPE disk_free_bytes gauge")
         for (i, drive) in drives.enumerated() where drive.isMounted && drive.totalBytes > 0 {
@@ -334,6 +645,18 @@ public final class OpenMetricsServer {
         lines.append("# TYPE disk_used_percent gauge")
         for (i, drive) in drives.enumerated() where drive.isMounted && drive.totalBytes > 0 {
             lines.append("disk_used_percent{\(driveLabels[i])} \(formatPromFloat(drive.usedPercent, decimals: 2))")
+        }
+
+        lines.append("# HELP disk_link_speed_bps Negotiated interconnect link speed in bits per second")
+        lines.append("# TYPE disk_link_speed_bps gauge")
+        for (i, drive) in drives.enumerated() where drive.linkSpeedBps > 0 {
+            lines.append("disk_link_speed_bps{\(driveLabels[i])} \(drive.linkSpeedBps)")
+        }
+
+        lines.append("# HELP disk_damaged_extents_count Persisted surface read error / damaged extent count")
+        lines.append("# TYPE disk_damaged_extents_count gauge")
+        for (i, drive) in drives.enumerated() {
+            lines.append("disk_damaged_extents_count{\(driveLabels[i])} \(drive.damagedExtents.count)")
         }
 
         lines.append("# HELP disk_io_latency_ms Recent read/write I/O latency in milliseconds")
@@ -411,13 +734,13 @@ public final class OpenMetricsServer {
         lines.append("# HELP disk_driver_errors_total Cumulative Darwin IOKit driver read and write errors")
         lines.append("# TYPE disk_driver_errors_total counter")
         for (i, drive) in drives.enumerated() where drive.statsValid {
-            lines.append("disk_driver_errors_total{\(driveLabels[i])} \(drive.errorsRead + drive.errorsWritten)")
+            lines.append("disk_driver_errors_total{\(driveLabels[i])} \(Self.saturatingAdd(drive.errorsRead, drive.errorsWritten))")
         }
 
         lines.append("# HELP disk_driver_retries_total Cumulative Darwin IOKit driver read and write retries")
         lines.append("# TYPE disk_driver_retries_total counter")
         for (i, drive) in drives.enumerated() where drive.statsValid {
-            lines.append("disk_driver_retries_total{\(driveLabels[i])} \(drive.retriesRead + drive.retriesWritten)")
+            lines.append("disk_driver_retries_total{\(driveLabels[i])} \(Self.saturatingAdd(drive.retriesRead, drive.retriesWritten))")
         }
 
         lines.append("# HELP disk_rolling_30d_tbw_per_day Rolling 30-day linear regression write rate in TB/day")
@@ -442,7 +765,8 @@ public final class OpenMetricsServer {
     }
 
     private func labels(for drive: DiskHealthSnapshot) -> String {
-        let key = sanitize(drive.driveKey)
+        let redact = ConfigManager.shared.currentConfig.redactSerialsInExternalAlerts
+        let key = sanitize(redact && !drive.bsdName.isEmpty ? drive.bsdName : drive.driveKey)
         let bsd = sanitize(drive.bsdName)
         let model = sanitize(drive.productName)
         let mount = sanitize(drive.mountPoint)

@@ -500,6 +500,28 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         return ""
     }
 
+    var resolvedMetricsServerAuthToken: String {
+        configLock.lock()
+        defer { configLock.unlock() }
+        if let envToken = ProcessInfo.processInfo.environment["DISK_HEALTH_METRICS_AUTH_TOKEN"], !envToken.isEmpty {
+            return envToken
+        }
+        if let secret = SecretStore.shared.getSecret(forKey: "metricsServerAuthToken", allowInteractiveKeychain: false), !secret.isEmpty {
+            return secret
+        }
+        return ""
+    }
+
+    @discardableResult
+    func setMetricsServerAuthToken(_ token: String) -> Bool {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            SecretStore.shared.deleteSecret(forKey: "metricsServerAuthToken")
+            return true
+        }
+        return SecretStore.shared.setSecret(trimmed, forKey: "metricsServerAuthToken", allowInteractiveKeychain: false)
+    }
+
     static func loadDotEnv(into cfg: DiskHealthConfig, configDir: String) -> (DiskHealthConfig, String?, String?) {
         let (res, tok, chat, _) = loadDotEnvWithWebhook(into: cfg, configDir: configDir)
         return (res, tok, chat)
