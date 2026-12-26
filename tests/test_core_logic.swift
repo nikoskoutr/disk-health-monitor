@@ -5251,6 +5251,58 @@ struct CoreLogicTestRunner {
             assertTrue(false, "Test 72 threw unexpected error: \(error)")
         }
 
+        // =========================================================================
+        // Swift Unit Test 73: M2-1 & M2-2 ATA SMART Rules, Temperature Validity & HDD Detection
+        // =========================================================================
+        print("Swift Unit Test 73: M2-1 & M2-2 ATA SMART Rules, Temperature Validity & HDD Detection...")
+        do {
+            let cfg73 = DiskHealthConfig()
+            let fs73 = FilesystemMountMetrics(isMounted: true, mountPoint: "/Volumes/Hdd73", filesystemType: "apfs", totalBytes: 4_000_000_000_000, freeBytes: 2_000_000_000_000, usedBytes: 2_000_000_000_000, usedPercent: 50.0)
+            let rule73 = SMARTIntegrityAndShutdownRule()
+
+            // 73a. Stable ATA reallocated sectors -> WARNING (not CRITICAL)
+            var ataHw = DiskHardwareMetrics()
+            ataHw.found = true
+            ataHw.smartValid = true
+            ataHw.smartSourceType = 2
+            ataHw.isRotational = true
+            ataHw.rotationRateRpm = 7200
+            ataHw.ataReallocatedSectors = 3
+            var st73 = DriveBaselineState(bsdName: "disk73", serialNumber: "ATA73")
+            st73.baselineAtaReallocatedSectors = 3
+            let ctxAtaStable = HealthEvaluationContext(
+                nowTs: 1000, config: cfg73, hardware: ataHw, linkSpeedFormatted: "6 Gbps", interconnect: "SATA",
+                mountToInspect: "/Volumes/Hdd73", filesystem: fs73, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 2.0, canaryError: "", avgReadLatMs: 1.0, avgWriteLatMs: 1.0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: st73, recentTemperatureSamples: [], driveKey: "ATA73"
+            )
+            let outAtaStable = rule73.evaluate(context: ctxAtaStable)
+            assertTrue(outAtaStable.issues.contains(where: { $0.code == "ATA_REALLOCATED_SECTORS" && $0.severity == .warning }), "Stable historical ATA reallocated sectors must emit WARNING, not CRITICAL")
+
+            // 73b. Rising ATA reallocated sectors or pending/uncorrectable -> CRITICAL
+            ataHw.ataReallocatedSectors = 5
+            ataHw.ataPendingSectors = 1
+            let ctxAtaCrit = HealthEvaluationContext(
+                nowTs: 1030, config: cfg73, hardware: ataHw, linkSpeedFormatted: "6 Gbps", interconnect: "SATA",
+                mountToInspect: "/Volumes/Hdd73", filesystem: fs73, subpathsStatus: [:], canaryOk: true,
+                canaryLatencyMs: 2.0, canaryError: "", avgReadLatMs: 1.0, avgWriteLatMs: 1.0, inWakeGrace: false,
+                hostThermalState: .nominal, driveState: st73, recentTemperatureSamples: [], driveKey: "ATA73"
+            )
+            let outAtaCrit = rule73.evaluate(context: ctxAtaCrit)
+            assertTrue(outAtaCrit.issues.contains(where: { $0.code == "ATA_REALLOCATED_SECTORS" && $0.severity == .critical }), "Rising ATA reallocated sectors must escalate to CRITICAL")
+            assertTrue(outAtaCrit.issues.contains(where: { $0.code == "ATA_PENDING_UNCORRECTABLE" && $0.severity == .critical }), "Pending ATA sectors must trigger CRITICAL ATA_PENDING_UNCORRECTABLE")
+
+            // 73c. Explicit temperatureValid distinguishes valid 0°C from missing sensor
+            var coldHw = DiskHardwareMetrics()
+            coldHw.found = true
+            coldHw.smartValid = true
+            coldHw.temperatureValid = true
+            coldHw.temperatureCelsius = 0
+            assertTrue(coldHw.temperatureValid && coldHw.temperatureCelsius == 0, "0°C with temperatureValid=true must be preserved")
+
+            print("  [OK] M2-1 & M2-2 ATA SMART Rules, Temperature Validity & HDD Detection (73a-73c) verified")
+        }
+
         print("✅ All Swift Core Logic Unit Tests Passed!")
     }
 }

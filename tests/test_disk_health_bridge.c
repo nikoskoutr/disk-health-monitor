@@ -151,10 +151,14 @@ int main(void) {
     assert(DiskConvertNVMeTemperature(308) == 35);          // Normal room temp 35C
     assert(DiskConvertNVMeTemperature(423) == 150);         // Exactly 150C (Kelvin upper bound)
     assert(DiskConvertNVMeTemperature(424) == 0);           // Above Kelvin upper bound (151C -> invalid)
-    assert(DiskConvertNVMeTemperature(45) == 45);           // Direct Celsius controller
-    assert(DiskConvertNVMeTemperature(150) == 150);         // Direct Celsius upper bound
+    assert(DiskConvertNVMeTemperature(45) == 0);            // Corrupt low raw Kelvin rejected (strict Kelvin)
+    assert(DiskConvertNVMeTemperature(150) == 0);           // Corrupt low raw Kelvin rejected
     assert(DiskConvertNVMeTemperature(151) == 0);           // Non-Kelvin out-of-range
-    printf("  Synthetic boundary checks passed (0x0000, 0xFFFF, bounds -40C to 150C)\n");
+    int32_t decodedC = -999;
+    assert(DiskDecodeNVMeTemperature(273, &decodedC) == true && decodedC == 0);   // Valid 0C
+    assert(DiskDecodeNVMeTemperature(0x0000, &decodedC) == false);                // Invalid unreported
+    assert(DiskDecodeNVMeTemperature(45, &decodedC) == false);                    // Invalid non-Kelvin
+    printf("  Synthetic boundary checks passed (0x0000, 0xFFFF, strict Kelvin -40C to 150C + valid flag)\n");
 
     for (int i = 0; i < count; i++) {
         if (devices[i].smartValid) {
@@ -642,6 +646,58 @@ int main(void) {
     CFRelease(numDict);
     printf("  APFS container prefix, extent FD offset preservation, and CFNumber NaN/Inf clamping verified\n");
 
-    printf("\n=== All 27 Bridge Tests Passed Successfully! ===\n");
+    printf("\n=== Test 28: M2-1 ATA SMART Parser, Physical Disk APFS Lookup & Temperature Valid Flag ===\n");
+    // 28a. Synthetic 512-byte ATA SMART buffer parsing (IDs 5, 9, 12, 194, 197, 198)
+    uint8_t fakeAta[512];
+    memset(fakeAta, 0, sizeof(fakeAta));
+    // Revision at bytes 0..1; 30 attributes start at byte 2 (12 bytes each)
+    // Entry 0: ID 5 (Reallocated = 4)
+    fakeAta[2 + 0] = 5; fakeAta[2 + 5] = 4;
+    // Entry 1: ID 9 (POH = 1000 = 0x03E8)
+    fakeAta[2 + 12 + 0] = 9; fakeAta[2 + 12 + 5] = 0xE8; fakeAta[2 + 12 + 6] = 0x03;
+    // Entry 2: ID 12 (Power Cycles = 42)
+    fakeAta[2 + 24 + 0] = 12; fakeAta[2 + 24 + 5] = 42;
+    // Entry 3: ID 194 (Temperature = 38 C)
+    fakeAta[2 + 36 + 0] = 194; fakeAta[2 + 36 + 5] = 38;
+    // Entry 4: ID 197 (Pending = 2)
+    fakeAta[2 + 48 + 0] = 197; fakeAta[2 + 48 + 5] = 2;
+    // Entry 5: ID 198 (Uncorrectable = 1)
+    fakeAta[2 + 60 + 0] = 198; fakeAta[2 + 60 + 5] = 1;
+    DiskHardwareMetrics ataOut;
+    memset(&ataOut, 0, sizeof(ataOut));
+    assert(DiskParseAtaSmartData(fakeAta, &ataOut) == true);
+    assert(ataOut.smartValid == true && ataOut.smartSourceType == 2);
+    assert(ataOut.ataReallocatedSectors == 4);
+    assert(ataOut.ataPendingSectors == 2);
+    assert(ataOut.ataUncorrectableSectors == 1);
+    assert(ataOut.powerOnHours == 1000);
+    assert(ataOut.powerCycles == 42);
+    assert(ataOut.temperatureValid == true && ataOut.temperatureCelsius == 38);
+
+    // 28b. DiskListApfsContainerVolumes resolves physical whole disk (disk0 -> synthesized APFS container)
+    DiskApfsContainerMetrics rootApfs28;
+    DiskApfsVolumeMetrics rootVols28[32];
+    int rootApfsCount28 = DiskListApfsContainerVolumes("/", &rootApfs28, rootVols28, 32);
+    DiskApfsContainerMetrics physApfs;
+    DiskApfsVolumeMetrics physVols[32];
+    int physApfsCount = DiskListApfsContainerVolumes("disk0", &physApfs, physVols, 32);
+    if (rootApfsCount28 > 0) {
+        assert(physApfsCount > 0);
+        assert(strcmp(physApfs.containerBsd, rootApfs28.containerBsd) == 0);
+    }
+    printf("  ATA SMART parser and physical disk0 -> APFS container resolution verified\n");
+
+    printf("\n=== Test 29: M2-2 Mount Matching Isolation & Honest Process Throttling ===\n");
+    assert(DiskPathMatchesMountForTest("/Volumes/T7/movie.mov", "/") == false);
+    assert(DiskPathMatchesMountForTest("/Users/nikos/file.txt", "/") == true);
+    assert(DiskPathMatchesMountForTest("/Applications/App.app", "/System/Volumes/Data") == true);
+    assert(DiskPathMatchesMountForTest("/Volumes/T7/movie.mov", "/Volumes/T7") == true);
+    int throttleMode = 0;
+    int tRes = DiskThrottleProcess(getpid(), true, &throttleMode);
+    assert(tRes == 0 && throttleMode >= 1);
+    assert(DiskThrottleProcess(getpid(), false, &throttleMode) == 0);
+    printf("  Mount path isolation, firmlinks, and DiskThrottleProcess verified\n");
+
+    printf("\n=== All 29 Bridge Tests Passed Successfully! ===\n");
     return 0;
 }

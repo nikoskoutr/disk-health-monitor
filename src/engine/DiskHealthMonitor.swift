@@ -923,6 +923,15 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         finalSnapshot.rolling30dTerabytesWrittenPerDay = rolling.rolling30dTBPerDay
         finalSnapshot.p95WriteLatencyMs = rolling.p95WriteLatencyMs
         finalSnapshot.p95TemperatureCelsius = rolling.p95TempCelsius
+        finalSnapshot.temperatureValid = hw.temperatureValid
+        finalSnapshot.warningTempThresholdC = Int(hw.warningTempThresholdC)
+        finalSnapshot.criticalTempThresholdC = Int(hw.criticalTempThresholdC)
+        finalSnapshot.isRotational = hw.isRotational
+        finalSnapshot.rotationRateRpm = hw.rotationRateRpm
+        finalSnapshot.ataReallocatedSectors = hw.ataReallocatedSectors
+        finalSnapshot.ataPendingSectors = hw.ataPendingSectors
+        finalSnapshot.ataUncorrectableSectors = hw.ataUncorrectableSectors
+        finalSnapshot.ataThresholdExceeded = hw.ataThresholdExceeded
 
         if allowNotifications {
             let planned = AlertCoordinator.shared.processAlertsAndDigestLocked(

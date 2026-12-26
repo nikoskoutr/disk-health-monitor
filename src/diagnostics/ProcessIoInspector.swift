@@ -66,8 +66,11 @@ final class ProcessIoInspector: @unchecked Sendable {
         "DiskHealthMonitor", "diskutil", "syslogd", "opendirectoryd"
     ]
 
-    /// Captures a raw snapshot of all accessible processes with disk I/O via C11 bridge.
-    func captureRawSamples(maxCount: Int = 512) -> [Int32: RawSample] {
+    private let throttleLock = NSLock()
+    private var throttledProcesses: [Int32: (name: String, startTimeSec: UInt64)] = [:]
+
+    /// Captures a raw snapshot of all accessible processes with disk I/O via C11 bridge (up to 2048 PIDs).
+    func captureRawSamples(maxCount: Int = 2048) -> [Int32: RawSample] {
         let cap = max(16, min(maxCount, 2048))
         var rawArray = [DiskProcessIoMetric](repeating: DiskProcessIoMetric(), count: cap)
         let count = DiskSampleProcessIoMetrics(&rawArray, Int32(cap))
@@ -221,15 +224,24 @@ final class ProcessIoInspector: @unchecked Sendable {
                 }
             }
 
-            // Re-verify process identity and ownership right before calling setpriority (PID-reuse guard)
+            // Re-verify process identity and ownership right before throttling (PID-reuse guard)
             var isZombie = false
+            let capturedStartSec = blockers.first?.startTimeSec ?? 0
             guard DiskVerifyProcessForSignal(culprit.pid, culprit.processName, true, &isZombie) else {
                 continue
             }
 
-            let res = DiskSetProcessBackgroundIoPriority(culprit.pid, true)
+            var mode: Int32 = 0
+            let res = DiskThrottleProcess(culprit.pid, true, &mode)
             if res == 0 {
-                return (true, culprit, "Throttled \(culprit.processName) (PID \(culprit.pid)) to Darwin background I/O tier (writing \(String(format: "%.2f", culprit.writeMBps)) MB/s)")
+                throttleLock.lock()
+                throttledProcesses[culprit.pid] = (culprit.processName, capturedStartSec)
+                throttleLock.unlock()
+                let rateText = String(format: "R %.2f / W %.2f MB/s", culprit.readMBps, culprit.writeMBps)
+                let modeText = (mode == 2)
+                    ? "Darwin background I/O tier (PRIO_DARWIN_BG)"
+                    : "lowest CPU priority (nice +20; kernel disk I/O throttling requires sudo)"
+                return (true, culprit, "Throttled \(culprit.processName) (PID \(culprit.pid)) to \(modeText) [\(rateText)]")
             } else {
                 return (false, culprit, "Failed to throttle \(culprit.processName) (PID \(culprit.pid)): errno \(-res)")
             }
@@ -239,5 +251,59 @@ final class ProcessIoInspector: @unchecked Sendable {
             return (false, skipped.culprit, skipped.reason)
         }
         return (false, nil, "No high-throughput process found among open file handles on '\(mountPath)'")
+    }
+
+    /// Manually throttles a specific user-space process (used by UI / CLI) with PID-reuse & system guards.
+    func throttleProcess(pid: Int32, processName: String) -> (ok: Bool, message: String) {
+        guard pid > 100 && pid != getpid(),
+              !Self.exemptThrottleProcessNames.contains(processName),
+              DiskIsSafeUserSpaceProcess(pid) else {
+            return (false, "Refused by safety guard: '\(processName)' (PID \(pid)) is protected or not owned by current user.")
+        }
+        var isZombie = false
+        guard DiskVerifyProcessForSignal(pid, processName, true, &isZombie) else {
+            return (false, "Process '\(processName)' (PID \(pid)) is no longer active or changed identity.")
+        }
+        var mode: Int32 = 0
+        let res = DiskThrottleProcess(pid, true, &mode)
+        if res == 0 {
+            throttleLock.lock()
+            throttledProcesses[pid] = (processName, 0)
+            throttleLock.unlock()
+            let modeText = (mode == 2) ? "background I/O tier (PRIO_DARWIN_BG)" : "low CPU priority (nice +20; disk I/O tier requires sudo)"
+            return (true, "Throttled \(processName) (PID \(pid)) to \(modeText).")
+        }
+        return (false, "Failed to throttle PID \(pid) (errno \(-res)).")
+    }
+
+    /// Restores normal scheduling priority for a previously throttled process.
+    func unthrottleProcess(pid: Int32) -> (ok: Bool, message: String) {
+        throttleLock.lock()
+        let entry = throttledProcesses[pid]
+        throttleLock.unlock()
+        if let e = entry {
+            var isZombie = false
+            guard DiskVerifyProcessForSignal(pid, e.name, true, &isZombie) else {
+                throttleLock.lock()
+                throttledProcesses.removeValue(forKey: pid)
+                throttleLock.unlock()
+                return (false, "Process \(e.name) (PID \(pid)) exited.")
+            }
+        }
+        var mode: Int32 = 0
+        let res = DiskThrottleProcess(pid, false, &mode)
+        if res == 0 {
+            throttleLock.lock()
+            throttledProcesses.removeValue(forKey: pid)
+            throttleLock.unlock()
+            return (true, "Restored normal priority for PID \(pid).")
+        }
+        return (false, "Failed to restore priority for PID \(pid) (errno \(-res)).")
+    }
+
+    func activeThrottledPids() -> Set<Int32> {
+        throttleLock.lock()
+        defer { throttleLock.unlock() }
+        return Set(throttledProcesses.keys)
     }
 }

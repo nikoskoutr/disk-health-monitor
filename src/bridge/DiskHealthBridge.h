@@ -39,6 +39,8 @@ typedef struct {
     char protocolType[64];              ///< Transport protocol (e.g. "NVMe", "SCSI", "ATA").
     bool isInternal;                    ///< True for built-in Apple Silicon / Intel internal storage.
     bool isRemovable;                   ///< True for hot-pluggable external storage media.
+    bool isRotational;                  ///< True if Device Characteristics reports Medium Type == "Rotational" (HDD).
+    uint32_t rotationRateRpm;           ///< Reported spindle RPM (e.g. 5400, 7200), or 0 for SSD/unknown.
     uint64_t linkSpeedBps;              ///< Physical interconnect link bandwidth normalized to bits per second (bps).
     uint64_t usbLinkSpeedBps;           ///< Backward-compatibility mirror of linkSpeedBps.
     uint32_t usbCurrentAvailableMa;     ///< USB bus current available to device in milliamperes (mA), or 0 if N/A.
@@ -46,13 +48,16 @@ typedef struct {
     uint32_t linkWidthLanes;            ///< Active PCIe / Thunderbolt lane width (e.g. 1, 2, 4), or 0 if N/A.
 
     // ========================================================================
-    // NVMe Base Specification 1.4+ S.M.A.R.T. / Health Information Log
+    // NVMe / Native SATA (IOATASMARTInterface) S.M.A.R.T. Health Log
     // ========================================================================
-    bool smartValid;                    ///< True if IONVMeSMARTUserClient successfully returned SMART logs.
-    uint8_t smartSourceType;            ///< Source: 0 = None / Unavailable, 1 = Native NVMe, 2 = SAT ATA (0x85), 3 = USB Vendor NVMe.
+    bool smartValid;                    ///< True if Native NVMe or Native SATA/ATA SMART read succeeded.
+    uint8_t smartSourceType;            ///< Source: 0 = None / Unavailable, 1 = Native NVMe, 2 = Native SATA/ATA (IOATASMARTInterface).
     uint8_t criticalWarning;            ///< Bitmask of critical warnings (0x01: spare below threshold, 0x02: temp, etc.).
+    bool temperatureValid;              ///< True when temperatureCelsius holds a validated sensor reading (distinguishes 0°C from missing).
     int32_t temperatureCelsius;         ///< Composite controller temperature in degrees Celsius (validated & clamped).
     int32_t temperatureKelvin;          ///< Raw composite temperature in Kelvin as reported by NVMe controller.
+    int32_t warningTempThresholdC;      ///< NVMe Identify Controller WCTEMP in °C, or 0 if unavailable.
+    int32_t criticalTempThresholdC;     ///< NVMe Identify Controller CCTEMP in °C, or 0 if unavailable.
     uint8_t availableSpare;             ///< Remaining spare capacity as a percentage (0% - 100%).
     uint8_t availableSpareThreshold;    ///< Minimum spare threshold where critical warning triggers (typically 10%).
     uint8_t percentageUsed;             ///< Vendor-declared wear percentage (0% = new; >= 100% = warranty exceeded).
@@ -66,6 +71,10 @@ typedef struct {
     uint64_t unsafeShutdowns;           ///< Count of abrupt shutdowns without prior flush/shutdown notification.
     uint64_t mediaErrors;               ///< Unrecoverable read/write media data integrity errors.
     uint64_t errorInfoLogEntries;       ///< Cumulative number of entries logged to the NVMe Error Information log.
+    uint64_t ataReallocatedSectors;     ///< Native ATA SMART Attribute 5 (Reallocated Sector Count).
+    uint64_t ataPendingSectors;         ///< Native ATA SMART Attribute 197 (Current Pending Sector Count).
+    uint64_t ataUncorrectableSectors;   ///< Native ATA SMART Attribute 198 (Offline Uncorrectable Sector Count).
+    bool ataThresholdExceeded;          ///< True if IOATASMARTInterface SMARTReturnStatus reported threshold exceeded.
 
     // ========================================================================
     // IOBlockStorageDriver Kernel Performance & Reliability Statistics
@@ -155,6 +164,18 @@ bool DiskFindMountForBlockDevice(const char *deviceBsdName, char *outMountPoint,
 int32_t DiskConvertNVMeTemperature(uint16_t tempRaw);
 
 /**
+ * @brief Strictly decodes a 16-bit NVMe Kelvin temperature (233K..423K -> -40°C..+150°C).
+ * @return True if valid (writing Celsius into *outCelsius, including 0°C for 273K); false otherwise.
+ */
+bool DiskDecodeNVMeTemperature(uint16_t tempRaw, int32_t *outCelsius);
+
+/**
+ * @brief Parses a 512-byte ATA SMART Data buffer into dedicated ATA fields of outMetrics.
+ * @return True if valid attributes were parsed; false on invalid input.
+ */
+bool DiskParseAtaSmartData(const uint8_t *raw512, DiskHardwareMetrics *outMetrics);
+
+/**
  * @brief Safely decodes a 128-bit little-endian NVMe counter to a 64-bit unsigned integer.
  * 
  * Reads 16 raw bytes in little-endian byte order. If the upper 64 bits contain non-zero
@@ -204,48 +225,22 @@ int DiskSampleProcessIoMetrics(DiskProcessIoMetric *outArray, int maxCount);
  * @brief Describes an active process holding open file descriptors on a volume mount.
  */
 typedef struct {
-    int32_t pid;                        ///< Process ID holding the open file descriptor.
+    int32_t pid;                        ///< Process ID holding the open file descriptor or CWD.
     char processName[128];              ///< Executable process name (from proc_name).
     char filePath[512];                 ///< Resolved absolute file path on the targeted mount.
-    int32_t fd;                         ///< Open file descriptor index.
+    int32_t fd;                         ///< Open file descriptor index (-1 when entry represents process CWD).
     uint64_t startTimeSec;              ///< Process start timestamp (pbi_start_tvsec) for PID-reuse verification.
+    uint32_t startTimeUsec;             ///< Process start microseconds (pbi_start_tvusec) for sub-second PID-reuse guard.
+    bool isCwd;                         ///< True when entry represents the process's current working directory.
 } DiskFileBlocker;
 
-/**
- * @brief Lists active processes holding open file descriptors on a specific volume mount path.
- *
- * Uses Darwin <libproc.h> (proc_listallpids, PROC_PIDLISTFDS, and PROC_PIDFDVNODEPATHINFO)
- * to locate all processes actively holding open file handles pointing inside mountPath.
- *
- * @param mountPath Target mount directory (e.g. "/Volumes/T7" or "/").
- * @param outList Pre-allocated array of DiskFileBlocker structs.
- * @param maxCount Maximum number of entries to populate.
- * @return Number of open file blockers populated (or 0 if none/error).
- */
 int DiskListOpenFileBlockers(const char *mountPath, DiskFileBlocker *outList, int maxCount);
-
-/**
- * @brief Lists open file descriptors held by a specific PID on a target mount path.
- *
- * @param pid Process ID to inspect.
- * @param mountPath Target mount directory (e.g. "/Volumes/T7" or "/").
- * @param outList Pre-allocated array of DiskFileBlocker structs.
- * @param maxCount Maximum number of entries to populate.
- * @return Number of matching open file blockers populated for that PID.
- */
+int DiskListOpenFileBlockersEx(const char *mountPath, DiskFileBlocker *outList, int maxCount, int *outTotalFound);
 int DiskListProcessOpenFilesOnMount(pid_t pid, const char *mountPath, DiskFileBlocker *outList, int maxCount);
-
-/**
- * @brief Verifies blocker PID identity, start time, user ownership, and optional open mount handle before signaling.
- *
- * @param pid Process ID to verify.
- * @param expectedStartTimeSec Captured pbi_start_tvsec (must be > 0; fail-closed against PID reuse).
- * @param expectedName Expected process name, or NULL to skip name check.
- * @param mountPath Optional mount path to require an active open file descriptor on (or NULL).
- * @param outIsZombie Output bool set to true if process is in SZOMB state.
- * @return True if safe to signal.
- */
 bool DiskVerifyBlockerForTermination(pid_t pid, uint64_t expectedStartTimeSec, const char *expectedName, const char *mountPath, bool *outIsZombie);
+bool DiskVerifyBlockerForTerminationEx(pid_t pid, uint64_t expectedStartTimeSec, uint32_t expectedStartTimeUsec, const char *expectedName, const char *mountPath, bool *outIsZombie);
+bool DiskPathMatchesMountForTest(const char *filePath, const char *mountPath);
+int DiskThrottleProcess(pid_t pid, bool enable, int *outMode);
 
 /**
  * @brief Checks whether the macOS system is currently in Dark Wake (Power Nap) state.

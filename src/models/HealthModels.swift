@@ -140,6 +140,11 @@ struct DriveBaselineState: Codable, Sendable, Equatable {
     var wasWritable: Bool? = nil
     var lastAlertedMediaErrors: UInt64? = nil
     var damagedExtents: [DamagedPhysicalExtent] = []
+    var baselineAtaReallocatedSectors: UInt64? = nil
+    var activeIssueCodes: Set<String> = []
+    var firstSeenTimestamp: TimeInterval = 0
+    var firstSeenPercentageUsed: UInt8 = 0
+    var firstSeenDataUnitsWritten: UInt64 = 0
 
     init(bsdName: String = "", serialNumber: String = "") {
         self.bsdName = bsdName
@@ -157,6 +162,8 @@ struct DriveBaselineState: Codable, Sendable, Equatable {
         case consecutiveUnhealthyPolls, consecutiveHealthyPolls, lastNotifiedSeverity
         case lastRecoveryTimestamp, wasWritable
         case lastAlertedMediaErrors, damagedExtents
+        case baselineAtaReallocatedSectors, activeIssueCodes
+        case firstSeenTimestamp, firstSeenPercentageUsed, firstSeenDataUnitsWritten
     }
 
     init(from decoder: Decoder) throws {
@@ -185,6 +192,11 @@ struct DriveBaselineState: Codable, Sendable, Equatable {
         wasWritable = try c.decodeIfPresent(Bool.self, forKey: .wasWritable) ?? def.wasWritable
         lastAlertedMediaErrors = try c.decodeIfPresent(UInt64.self, forKey: .lastAlertedMediaErrors)
         damagedExtents = try c.decodeIfPresent([DamagedPhysicalExtent].self, forKey: .damagedExtents) ?? def.damagedExtents
+        baselineAtaReallocatedSectors = try c.decodeIfPresent(UInt64.self, forKey: .baselineAtaReallocatedSectors)
+        activeIssueCodes = try c.decodeIfPresent(Set<String>.self, forKey: .activeIssueCodes) ?? def.activeIssueCodes
+        firstSeenTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .firstSeenTimestamp) ?? def.firstSeenTimestamp
+        firstSeenPercentageUsed = try c.decodeIfPresent(UInt8.self, forKey: .firstSeenPercentageUsed) ?? def.firstSeenPercentageUsed
+        firstSeenDataUnitsWritten = try c.decodeIfPresent(UInt64.self, forKey: .firstSeenDataUnitsWritten) ?? def.firstSeenDataUnitsWritten
     }
 }
 
@@ -344,6 +356,17 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
     var rolling30dTerabytesWrittenPerDay: Double = 0.0
     var p95WriteLatencyMs: Double = 0.0
     var p95TemperatureCelsius: Int = 0
+
+    // Media Type, Thermal Thresholds & Native ATA SMART Fields (v3.4.0+)
+    var temperatureValid: Bool = false
+    var warningTempThresholdC: Int = 0
+    var criticalTempThresholdC: Int = 0
+    var isRotational: Bool = false
+    var rotationRateRpm: UInt32 = 0
+    var ataReallocatedSectors: UInt64 = 0
+    var ataPendingSectors: UInt64 = 0
+    var ataUncorrectableSectors: UInt64 = 0
+    var ataThresholdExceeded: Bool = false
 
     init(
         timestamp: TimeInterval,
@@ -597,18 +620,26 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         rolling30dTerabytesWrittenPerDay = try c.decodeIfPresent(Double.self, forKey: .rolling30dTerabytesWrittenPerDay) ?? 0.0
         p95WriteLatencyMs = try c.decodeIfPresent(Double.self, forKey: .p95WriteLatencyMs) ?? 0.0
         p95TemperatureCelsius = try c.decodeIfPresent(Int.self, forKey: .p95TemperatureCelsius) ?? 0
+        temperatureValid = try c.decodeIfPresent(Bool.self, forKey: .temperatureValid) ?? (temperatureCelsius > 0)
+        warningTempThresholdC = try c.decodeIfPresent(Int.self, forKey: .warningTempThresholdC) ?? 0
+        criticalTempThresholdC = try c.decodeIfPresent(Int.self, forKey: .criticalTempThresholdC) ?? 0
+        isRotational = try c.decodeIfPresent(Bool.self, forKey: .isRotational) ?? false
+        rotationRateRpm = try c.decodeIfPresent(UInt32.self, forKey: .rotationRateRpm) ?? 0
+        ataReallocatedSectors = try c.decodeIfPresent(UInt64.self, forKey: .ataReallocatedSectors) ?? 0
+        ataPendingSectors = try c.decodeIfPresent(UInt64.self, forKey: .ataPendingSectors) ?? 0
+        ataUncorrectableSectors = try c.decodeIfPresent(UInt64.self, forKey: .ataUncorrectableSectors) ?? 0
+        ataThresholdExceeded = try c.decodeIfPresent(Bool.self, forKey: .ataThresholdExceeded) ?? false
     }
 
     var hasTemperature: Bool {
-        temperatureCelsius > 0
+        temperatureValid || temperatureCelsius > 0
     }
 
     var smartSourceTypeFormatted: String {
         switch smartSourceType {
         case 1: return "Native NVMe"
-        case 2: return "SAT ATA (0x85)"
-        case 3: return "USB Vendor NVMe"
-        default: return smartValid ? "Native NVMe" : "Unavailable"
+        case 2: return "Native SATA/ATA"
+        default: return smartValid ? "Native NVMe" : "Unavailable (Bridge Blocked)"
         }
     }
 

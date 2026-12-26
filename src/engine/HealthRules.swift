@@ -423,6 +423,49 @@ struct SMARTIntegrityAndShutdownRule: HealthRule {
         let hw = context.hardware
         let driveState = context.driveState
 
+        if hw.smartSourceType == 2 {
+            // Dedicated Native SATA/ATA SMART rules (HDD-appropriate semantics)
+            if hw.ataThresholdExceeded {
+                outcome.issues.append(HealthIssue(
+                    code: "ATA_SMART_FAILED",
+                    severity: .critical,
+                    title: "ATA S.M.A.R.T. Threshold Exceeded",
+                    detail: "Drive firmware reported a failing S.M.A.R.T. status (SMARTReturnStatus threshold exceeded). Replace drive immediately."
+                ))
+                outcome.scorePenalty += 60
+            }
+            if hw.ataPendingSectors > 0 || hw.ataUncorrectableSectors > 0 {
+                outcome.issues.append(HealthIssue(
+                    code: "ATA_PENDING_UNCORRECTABLE",
+                    severity: .critical,
+                    title: "ATA Pending / Uncorrectable Sectors Detected",
+                    detail: "Drive reported \(hw.ataPendingSectors) pending and \(hw.ataUncorrectableSectors) offline uncorrectable sector(s)."
+                ))
+                outcome.scorePenalty += 50
+            }
+            if hw.ataReallocatedSectors > 0 {
+                let baseRealloc = driveState.baselineAtaReallocatedSectors ?? hw.ataReallocatedSectors
+                if hw.ataReallocatedSectors > baseRealloc {
+                    outcome.issues.append(HealthIssue(
+                        code: "ATA_REALLOCATED_SECTORS",
+                        severity: .critical,
+                        title: "ATA Reallocated Sectors Increasing",
+                        detail: "Reallocated sector count increased from \(baseRealloc) to \(hw.ataReallocatedSectors)."
+                    ))
+                    outcome.scorePenalty += 45
+                } else {
+                    outcome.issues.append(HealthIssue(
+                        code: "ATA_REALLOCATED_SECTORS",
+                        severity: .warning,
+                        title: "Historical ATA Reallocated Sectors",
+                        detail: "Drive has \(hw.ataReallocatedSectors) stable historical reallocated sector(s)."
+                    ))
+                    outcome.scorePenalty += 15
+                }
+            }
+            return outcome
+        }
+
         if hw.mediaErrors > (driveState.baselineMediaErrors ?? 0) {
             let ackKey = "\(context.driveKey):MEDIA_ERRORS"
             if let ackCount = context.acknowledgedFaults[ackKey], hw.mediaErrors <= ackCount {

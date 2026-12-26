@@ -9,44 +9,82 @@
 #define _GNU_SOURCE
 #include "DiskHealthBridge.h"
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <string.h>
 #include <time.h>
 
 // ============================================================================
-// MARK: - Dark Wake Power State (PWR-01)
+// MARK: - Dark Wake / Display Sleep Power State (PWR-01)
 // ============================================================================
 
-typedef CFDictionaryRef (*CGSessionCopyCurrentDictionaryFn)(void);
-static CGSessionCopyCurrentDictionaryFn sCgSessionFn = NULL;
+typedef uint32_t (*CGMainDisplayIDFn)(void);
+typedef int (*CGDisplayIsAsleepFn)(uint32_t);
+static CGMainDisplayIDFn sCgMainDisplayIdFn = NULL;
+static CGDisplayIsAsleepFn sCgDisplayIsAsleepFn = NULL;
 static pthread_once_t sDarkWakeResolveOnce = PTHREAD_ONCE_INIT;
 
 static void resolveDarkWakeSymbolsOnce(void) {
-    sCgSessionFn = (CGSessionCopyCurrentDictionaryFn)dlsym(RTLD_DEFAULT, "CGSessionCopyCurrentDictionary");
+    sCgMainDisplayIdFn = (CGMainDisplayIDFn)dlsym(RTLD_DEFAULT, "CGMainDisplayID");
+    sCgDisplayIsAsleepFn = (CGDisplayIsAsleepFn)dlsym(RTLD_DEFAULT, "CGDisplayIsAsleep");
 }
 
 int DiskIsDarkWakeActive(void) {
     pthread_once(&sDarkWakeResolveOnce, resolveDarkWakeSymbolsOnce);
-    if (!sCgSessionFn) return 0;
 
-    CFDictionaryRef sessionDict = sCgSessionFn();
-    if (!sessionDict) return 0;
-
-    int isDark = 0;
-    CFBooleanRef onConsole = (CFBooleanRef)CFDictionaryGetValue(sessionDict, CFSTR("kCGSSessionOnConsoleKey"));
-    if (!onConsole) {
-        onConsole = (CFBooleanRef)CFDictionaryGetValue(sessionDict, CFSTR("kCGSessionOnConsoleKey"));
+    // 1. Inspect IOPMrootDomain "Wake Type" for explicit DarkWake / Maintenance power state
+    io_service_t rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
+    if (rootDomain != 0) {
+        CFTypeRef wakeTypeRef = IORegistryEntryCreateCFProperty(rootDomain, CFSTR("Wake Type"), kCFAllocatorDefault, 0);
+        if (wakeTypeRef) {
+            bool isExplicitDarkWake = false;
+            if (CFGetTypeID(wakeTypeRef) == CFStringGetTypeID()) {
+                char wtBuf[128] = {0};
+                if (CFStringGetCString((CFStringRef)wakeTypeRef, wtBuf, sizeof(wtBuf), kCFStringEncodingUTF8)) {
+                    if (strstr(wtBuf, "DarkWake") != NULL || strstr(wtBuf, "Maintenance") != NULL) {
+                        isExplicitDarkWake = true;
+                    }
+                }
+            }
+            CFRelease(wakeTypeRef);
+            if (isExplicitDarkWake) {
+                IOObjectRelease(rootDomain);
+                return 1;
+            }
+        }
+        IOObjectRelease(rootDomain);
     }
 
-    if (onConsole && CFGetTypeID(onConsole) == CFBooleanGetTypeID()) {
-        if (!CFBooleanGetValue(onConsole)) {
-            isDark = 1;
+    // 2. Inspect IODisplayWrangler IOPowerManagement CurrentPowerState (< 4 indicates display asleep)
+    io_service_t wrangler = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IODisplayWrangler"));
+    if (wrangler != 0) {
+        CFTypeRef pmRef = IORegistryEntryCreateCFProperty(wrangler, CFSTR("IOPowerManagement"), kCFAllocatorDefault, 0);
+        IOObjectRelease(wrangler);
+        if (pmRef) {
+            int asleep = 0;
+            if (CFGetTypeID(pmRef) == CFDictionaryGetTypeID()) {
+                CFTypeRef stateRef = CFDictionaryGetValue((CFDictionaryRef)pmRef, CFSTR("CurrentPowerState"));
+                if (stateRef && CFGetTypeID(stateRef) == CFNumberGetTypeID()) {
+                    int32_t pwrState = 4;
+                    if (CFNumberGetValue((CFNumberRef)stateRef, kCFNumberSInt32Type, &pwrState)) {
+                        if (pwrState < 4) asleep = 1;
+                    }
+                }
+            }
+            CFRelease(pmRef);
+            return asleep;
         }
     }
 
-    CFRelease(sessionDict);
-    return isDark;
+    // 3. Fallback to CoreGraphics display sleep query (unaffected by Fast User Switching)
+    if (sCgMainDisplayIdFn && sCgDisplayIsAsleepFn) {
+        uint32_t mainId = sCgMainDisplayIdFn();
+        if (mainId != 0 && sCgDisplayIsAsleepFn(mainId) != 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -69,7 +107,7 @@ static IOHIDGetFloatFunc sHidGetFloat = NULL;
 static pthread_once_t sHidResolveOnce = PTHREAD_ONCE_INIT;
 static pthread_mutex_t sHidCacheMutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t sLastHidSampleTimeNs = 0;
-static int32_t sCachedHidDieTemp = 0; // >0: valid C; -1: negative-cached unavailable; 0: uninitialized
+static int32_t sCachedHidDieTemp = 0; // >0: valid C; -1: unavailable (60s); -2: transient client error (10s)
 
 static void resolveHidSymbolsOnce(void) {
     sHidCreate = (IOHIDCreateFunc)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCreateSimpleClient");
@@ -90,8 +128,9 @@ int32_t DiskReadAppleSiliconStorageDieTemperature(void) {
     }
 
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const uint64_t kPositiveTtlNs = 5000000000ULL;   // 5s cache for valid readings
-    const uint64_t kNegativeTtlNs = 60000000000ULL;  // 60s negative cache on Intel/VMs
+    const uint64_t kPositiveTtlNs = 5000000000ULL;    // 5s cache for valid readings
+    const uint64_t kTransientTtlNs = 10000000000ULL;  // 10s retry on transient client creation failure
+    const uint64_t kNegativeTtlNs = 60000000000ULL;   // 60s negative cache on Intel/VMs
 
     pthread_mutex_lock(&sHidCacheMutex);
     if (sLastHidSampleTimeNs > 0 && nowNs >= sLastHidSampleTimeNs) {
@@ -101,15 +140,22 @@ int32_t DiskReadAppleSiliconStorageDieTemperature(void) {
             pthread_mutex_unlock(&sHidCacheMutex);
             return cached;
         }
-        if (sCachedHidDieTemp < 0 && elapsed < kNegativeTtlNs) {
+        if (sCachedHidDieTemp == -2 && elapsed < kTransientTtlNs) {
+            pthread_mutex_unlock(&sHidCacheMutex);
+            return 0;
+        }
+        if (sCachedHidDieTemp == -1 && elapsed < kNegativeTtlNs) {
             pthread_mutex_unlock(&sHidCacheMutex);
             return 0;
         }
     }
+    pthread_mutex_unlock(&sHidCacheMutex);
 
     int32_t maxTemp = 0;
+    bool clientCreated = false;
     void *client = sHidCreate(kCFAllocatorDefault);
     if (client) {
+        clientCreated = true;
         int page = 0xFF00, usage = 0x0005;
         CFNumberRef numPage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
         CFNumberRef numUsage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
@@ -138,7 +184,11 @@ int32_t DiskReadAppleSiliconStorageDieTemperature(void) {
                 if (CFGetTypeID(prop) == CFStringGetTypeID()) {
                     char buf[128] = {0};
                     if (CFStringGetCString((CFStringRef)prop, buf, sizeof(buf), kCFStringEncodingUTF8)) {
-                        if (strstr(buf, "NAND") != NULL || strstr(buf, "Storage") != NULL || strstr(buf, "SSD") != NULL) {
+                        // Match Apple Silicon storage thermal sensors specifically (avoid generic HID peripherals)
+                        if (strncmp(buf, "NAND", 4) == 0 ||
+                            strstr(buf, "NAND CH") != NULL ||
+                            strncmp(buf, "AppleStorage", 12) == 0 ||
+                            strncmp(buf, "SSD ", 4) == 0) {
                             void *event = sHidCopyEvent(service, 15U /* kIOHIDEventTypeTemperature */, NULL, 0U);
                             if (event) {
                                 double t = sHidGetFloat(event, 15U << 16);
@@ -158,7 +208,8 @@ int32_t DiskReadAppleSiliconStorageDieTemperature(void) {
         CFRelease(client);
     }
 
-    sCachedHidDieTemp = (maxTemp > 0) ? maxTemp : -1;
+    pthread_mutex_lock(&sHidCacheMutex);
+    sCachedHidDieTemp = (maxTemp > 0) ? maxTemp : (clientCreated ? -1 : -2);
     sLastHidSampleTimeNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_unlock(&sHidCacheMutex);
 

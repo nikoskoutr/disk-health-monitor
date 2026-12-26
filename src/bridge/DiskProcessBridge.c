@@ -124,20 +124,35 @@ static size_t normalizeMountPrefix(const char *mountPath, char *normOut, size_t 
 static bool pathMatchesMount(const char *filePath, const char *normMount, size_t mountLen) {
     if (!filePath || filePath[0] == '\0' || !normMount || mountLen == 0) return false;
     if (strcmp(normMount, "/") == 0) {
-        return true;
+        // External volumes under /Volumes/* must never be misattributed to boot mount "/"
+        if (strncmp(filePath, "/Volumes/", 9) == 0) {
+            return false;
+        }
+        return filePath[0] == '/';
     }
     if (strncmp(filePath, normMount, mountLen) == 0 &&
         (filePath[mountLen] == '/' || filePath[mountLen] == '\0')) {
         return true;
     }
-    // Handle APFS firmlinked user/temp paths when inspecting /System/Volumes/Data
+    // Handle APFS firmlinked system/user paths when inspecting /System/Volumes/Data
     if (strcmp(normMount, "/System/Volumes/Data") == 0) {
         if (strncmp(filePath, "/Users/", 7) == 0 ||
-            strncmp(filePath, "/private/var/folders/", 21) == 0) {
+            strncmp(filePath, "/Applications/", 14) == 0 ||
+            strncmp(filePath, "/Library/", 9) == 0 ||
+            strncmp(filePath, "/opt/", 5) == 0 ||
+            strncmp(filePath, "/usr/local/", 11) == 0 ||
+            strncmp(filePath, "/private/var/", 13) == 0) {
             return true;
         }
     }
     return false;
+}
+
+bool DiskPathMatchesMountForTest(const char *filePath, const char *mountPath) {
+    if (!filePath || !mountPath) return false;
+    char normMount[1024] = {0};
+    size_t len = normalizeMountPrefix(mountPath, normMount, sizeof(normMount));
+    return pathMatchesMount(filePath, normMount, len);
 }
 
 static void inspectPidOpenFilesOnMount(
@@ -146,17 +161,68 @@ static void inspectPidOpenFilesOnMount(
     size_t mountLen,
     DiskFileBlocker *outList,
     int maxCount,
-    int *ioPopulated
+    int maxPerPid,
+    int *ioPopulated,
+    int *ioTotalFound
 ) {
-    if (pid <= 0 || pid == getpid() || !outList || !ioPopulated || *ioPopulated >= maxCount) {
+    if (pid <= 0 || pid == getpid() || !outList || !ioPopulated) {
         return;
     }
 
+    char procNameBuf[128] = {0};
+    uint64_t procStartTimeSec = 0;
+    uint32_t procStartTimeUsec = 0;
+    bool fetchedProcInfo = false;
+    int pidAdded = 0;
+
+    // 1. Check process current working directory (PROC_PIDVNODEPATHINFO)
+    struct proc_vnodepathinfo vpi;
+    memset(&vpi, 0, sizeof(vpi));
+    if (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vpi, (int)sizeof(vpi)) == (int)sizeof(vpi)) {
+        vpi.pvi_cdir.vip_path[MAXPATHLEN - 1] = '\0';
+        const char *cwdPath = vpi.pvi_cdir.vip_path;
+        if (pathMatchesMount(cwdPath, normMount, mountLen)) {
+            if (ioTotalFound) (*ioTotalFound)++;
+            if (*ioPopulated < maxCount && (maxPerPid <= 0 || pidAdded < maxPerPid)) {
+                struct proc_bsdinfo bsd;
+                memset(&bsd, 0, sizeof(bsd));
+                if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, (int)sizeof(bsd)) == (int)sizeof(bsd)) {
+                    procStartTimeSec = (uint64_t)bsd.pbi_start_tvsec;
+                    procStartTimeUsec = (uint32_t)bsd.pbi_start_tvusec;
+                    const char *bestName = (bsd.pbi_name[0] != '\0') ? bsd.pbi_name : bsd.pbi_comm;
+                    if (bestName && bestName[0] != '\0') {
+                        strlcpy(procNameBuf, bestName, sizeof(procNameBuf));
+                    }
+                }
+                if (procNameBuf[0] == '\0') {
+                    if (proc_name(pid, procNameBuf, sizeof(procNameBuf) - 1) <= 0 || procNameBuf[0] == '\0') {
+                        snprintf(procNameBuf, sizeof(procNameBuf), "pid-%d", (int)pid);
+                    }
+                }
+                fetchedProcInfo = true;
+
+                DiskFileBlocker *entry = &outList[*ioPopulated];
+                memset(entry, 0, sizeof(DiskFileBlocker));
+                entry->pid = (int32_t)pid;
+                strlcpy(entry->processName, procNameBuf, sizeof(entry->processName));
+                strlcpy(entry->filePath, cwdPath, sizeof(entry->filePath));
+                entry->fd = -1;
+                entry->startTimeSec = procStartTimeSec;
+                entry->startTimeUsec = procStartTimeUsec;
+                entry->isCwd = true;
+                (*ioPopulated)++;
+                pidAdded++;
+            }
+        }
+    }
+
+    // 2. Inspect open file descriptors (with 25% resize headroom against concurrent open())
     int numFdsBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
     if (numFdsBytes <= 0) return;
 
-    int fdCount = numFdsBytes / (int)sizeof(struct proc_fdinfo);
-    if (fdCount <= 0) return;
+    int baseFdCount = numFdsBytes / (int)sizeof(struct proc_fdinfo);
+    if (baseFdCount <= 0) return;
+    int fdCount = baseFdCount + (baseFdCount / 4) + 16;
 
     struct proc_fdinfo stackFdList[128];
     struct proc_fdinfo *fdList = stackFdList;
@@ -168,11 +234,7 @@ static void inspectPidOpenFilesOnMount(
     int readFdBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fdList, (int)(fdCount * sizeof(struct proc_fdinfo)));
     int actualFds = (readFdBytes > 0) ? (readFdBytes / (int)sizeof(struct proc_fdinfo)) : 0;
 
-    char procNameBuf[128] = {0};
-    uint64_t procStartTimeSec = 0;
-    bool fetchedProcInfo = false;
-
-    for (int j = 0; j < actualFds && *ioPopulated < maxCount; j++) {
+    for (int j = 0; j < actualFds; j++) {
         if (fdList[j].proc_fdtype != PROX_FDTYPE_VNODE) continue;
 
         struct vnode_fdinfowithpath vnodeInfo;
@@ -180,14 +242,20 @@ static void inspectPidOpenFilesOnMount(
         int vnodeRet = proc_pidfdinfo(pid, fdList[j].proc_fd, PROC_PIDFDVNODEPATHINFO, &vnodeInfo, sizeof(vnodeInfo));
         if (vnodeRet < (int)sizeof(vnodeInfo)) continue;
 
+        vnodeInfo.pvip.vip_path[MAXPATHLEN - 1] = '\0';
         const char *filePath = vnodeInfo.pvip.vip_path;
         if (!pathMatchesMount(filePath, normMount, mountLen)) continue;
+
+        if (ioTotalFound) (*ioTotalFound)++;
+        if (*ioPopulated >= maxCount) continue;
+        if (maxPerPid > 0 && pidAdded >= maxPerPid) continue;
 
         if (!fetchedProcInfo) {
             struct proc_bsdinfo bsd;
             memset(&bsd, 0, sizeof(bsd));
             if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, (int)sizeof(bsd)) == (int)sizeof(bsd)) {
                 procStartTimeSec = (uint64_t)bsd.pbi_start_tvsec;
+                procStartTimeUsec = (uint32_t)bsd.pbi_start_tvusec;
                 const char *bestName = (bsd.pbi_name[0] != '\0') ? bsd.pbi_name : bsd.pbi_comm;
                 if (bestName && bestName[0] != '\0') {
                     strlcpy(procNameBuf, bestName, sizeof(procNameBuf));
@@ -208,13 +276,17 @@ static void inspectPidOpenFilesOnMount(
         strlcpy(entry->filePath, filePath, sizeof(entry->filePath));
         entry->fd = fdList[j].proc_fd;
         entry->startTimeSec = procStartTimeSec;
+        entry->startTimeUsec = procStartTimeUsec;
+        entry->isCwd = false;
         (*ioPopulated)++;
+        pidAdded++;
     }
 
     if (fdList != stackFdList) free(fdList);
 }
 
-int DiskListOpenFileBlockers(const char *mountPath, DiskFileBlocker *outList, int maxCount) {
+int DiskListOpenFileBlockersEx(const char *mountPath, DiskFileBlocker *outList, int maxCount, int *outTotalFound) {
+    if (outTotalFound) *outTotalFound = 0;
     if (!mountPath || mountPath[0] == '\0' || !outList || maxCount <= 0) return 0;
 
     char normMount[1024] = {0};
@@ -228,13 +300,21 @@ int DiskListOpenFileBlockers(const char *mountPath, DiskFileBlocker *outList, in
     if (pidCount <= 0 || !pids) return 0;
 
     int populated = 0;
+    int totalFound = 0;
 
-    for (int i = 0; i < pidCount && populated < maxCount; i++) {
-        inspectPidOpenFilesOnMount(pids[i], normMount, mountLen, outList, maxCount, &populated);
+    // Cap to 8 entries per PID so one heavy process never starves visibility of other blocking PIDs
+    for (int i = 0; i < pidCount; i++) {
+        inspectPidOpenFilesOnMount(pids[i], normMount, mountLen, outList, maxCount, 8, &populated, &totalFound);
+        if (populated >= maxCount && !outTotalFound) break;
     }
 
+    if (outTotalFound) *outTotalFound = totalFound;
     if (heapPids) free(heapPids);
     return populated;
+}
+
+int DiskListOpenFileBlockers(const char *mountPath, DiskFileBlocker *outList, int maxCount) {
+    return DiskListOpenFileBlockersEx(mountPath, outList, maxCount, NULL);
 }
 
 int DiskListProcessOpenFilesOnMount(pid_t pid, const char *mountPath, DiskFileBlocker *outList, int maxCount) {
@@ -245,7 +325,7 @@ int DiskListProcessOpenFilesOnMount(pid_t pid, const char *mountPath, DiskFileBl
     if (mountLen == 0) return 0;
 
     int populated = 0;
-    inspectPidOpenFilesOnMount(pid, normMount, mountLen, outList, maxCount, &populated);
+    inspectPidOpenFilesOnMount(pid, normMount, mountLen, outList, maxCount, 0, &populated, NULL);
     return populated;
 }
 
@@ -294,9 +374,10 @@ bool DiskVerifyProcessForSignal(pid_t pid, const char *expectedName, bool requir
     return verifyProcessBsdInfo(pid, expectedName, requireCurrentUid, outIsZombie, NULL);
 }
 
-bool DiskVerifyBlockerForTermination(
+bool DiskVerifyBlockerForTerminationEx(
     pid_t pid,
     uint64_t expectedStartTimeSec,
+    uint32_t expectedStartTimeUsec,
     const char *expectedName,
     const char *mountPath,
     bool *outIsZombie
@@ -312,6 +393,9 @@ bool DiskVerifyBlockerForTermination(
     if (expectedStartTimeSec == 0 || (uint64_t)bsd.pbi_start_tvsec != expectedStartTimeSec) {
         return false;
     }
+    if (expectedStartTimeUsec > 0 && (uint32_t)bsd.pbi_start_tvusec != expectedStartTimeUsec) {
+        return false;
+    }
     if (mountPath && mountPath[0] != '\0') {
         DiskFileBlocker tmp;
         if (DiskListProcessOpenFilesOnMount(pid, mountPath, &tmp, 1) <= 0) {
@@ -319,6 +403,16 @@ bool DiskVerifyBlockerForTermination(
         }
     }
     return true;
+}
+
+bool DiskVerifyBlockerForTermination(
+    pid_t pid,
+    uint64_t expectedStartTimeSec,
+    const char *expectedName,
+    const char *mountPath,
+    bool *outIsZombie
+) {
+    return DiskVerifyBlockerForTerminationEx(pid, expectedStartTimeSec, 0, expectedName, mountPath, outIsZombie);
 }
 
 bool DiskIsSafeUserSpaceProcess(pid_t pid) {
@@ -334,6 +428,9 @@ bool DiskIsSafeUserSpaceProcess(pid_t pid) {
     char execPath[PROC_PIDPATHINFO_MAXSIZE] = {0};
     if (proc_pidpath(pid, execPath, sizeof(execPath)) <= 0) return false;
     if (strncmp(execPath, "/System/", 8) == 0 ||
+        strncmp(execPath, "/Library/Apple/", 15) == 0 ||
+        strncmp(execPath, "/usr/bin/", 9) == 0 ||
+        strncmp(execPath, "/bin/", 5) == 0 ||
         strncmp(execPath, "/usr/sbin/", 10) == 0 ||
         strncmp(execPath, "/usr/libexec/", 13) == 0 ||
         strncmp(execPath, "/sbin/", 6) == 0) {
@@ -342,16 +439,37 @@ bool DiskIsSafeUserSpaceProcess(pid_t pid) {
     return true;
 }
 
-int DiskSetProcessBackgroundIoPriority(pid_t pid, bool enable) {
+int DiskThrottleProcess(pid_t pid, bool enable, int *outMode) {
+    if (outMode) *outMode = 0;
     if (pid <= 0) return -EINVAL;
-    int res = setpriority(PRIO_DARWIN_PROCESS, (id_t)pid, enable ? PRIO_DARWIN_BG : 0);
-    if (res != 0) {
-        if (pid == getpid()) {
-            if (setpriority(PRIO_DARWIN_THREAD, 0, enable ? PRIO_DARWIN_BG : 0) == 0) {
-                return 0;
-            }
+
+    // On Darwin XNU, PRIO_DARWIN_BG on another PID requires root (geteuid() == 0);
+    // self PID or root can use full Darwin background I/O & CPU throttling (mode = 2).
+    if (geteuid() == 0 || pid == getpid()) {
+        int res = setpriority(PRIO_DARWIN_PROCESS, (id_t)pid, enable ? PRIO_DARWIN_BG : 0);
+        if (res == 0) {
+            if (outMode) *outMode = 2;
+            return 0;
         }
-        return -errno;
+        if (pid == getpid() && setpriority(PRIO_DARWIN_THREAD, 0, enable ? PRIO_DARWIN_BG : 0) == 0) {
+            if (outMode) *outMode = 2;
+            return 0;
+        }
+        if (geteuid() == 0) {
+            return -errno;
+        }
     }
-    return 0;
+
+    // Unprivileged fallback for same-UID user processes: lower CPU scheduling priority (nice +20, mode = 1)
+    int niceVal = enable ? 20 : 0;
+    if (setpriority(PRIO_PROCESS, (id_t)pid, niceVal) == 0) {
+        if (outMode) *outMode = 1;
+        return 0;
+    }
+    return -errno;
+}
+
+int DiskSetProcessBackgroundIoPriority(pid_t pid, bool enable) {
+    int mode = 0;
+    return DiskThrottleProcess(pid, enable, &mode);
 }

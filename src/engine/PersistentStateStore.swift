@@ -220,6 +220,14 @@ enum PersistentStateStore {
             if driveState.baselineUnsafeShutdowns == nil { driveState.baselineUnsafeShutdowns = hw.unsafeShutdowns }
             if driveState.baselineMediaErrors == nil { driveState.baselineMediaErrors = 0 }
             if driveState.baselineErrorLogEntries == nil { driveState.baselineErrorLogEntries = hw.errorInfoLogEntries }
+            if hw.smartSourceType == 2 && driveState.baselineAtaReallocatedSectors == nil {
+                driveState.baselineAtaReallocatedSectors = hw.ataReallocatedSectors
+            }
+            if driveState.firstSeenTimestamp == 0 {
+                driveState.firstSeenTimestamp = Date().timeIntervalSince1970
+                driveState.firstSeenPercentageUsed = hw.percentageUsed
+                driveState.firstSeenDataUnitsWritten = hw.dataUnitsWritten
+            }
 
             if let prevUnsafe = driveState.baselineUnsafeShutdowns, hw.unsafeShutdowns < prevUnsafe {
                 driveState.baselineUnsafeShutdowns = hw.unsafeShutdowns
