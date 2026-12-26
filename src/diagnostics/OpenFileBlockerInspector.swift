@@ -97,13 +97,10 @@ public final class OpenFileBlockerInspector {
     /// Restricts targets strictly to mounted external volumes under `/Volumes/<name>`.
     public func unmountVolume(mountPath: String, force: Bool = false, timeoutSeconds: TimeInterval = 15.0) -> SubprocessResult {
         let trimmed = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.hasPrefix("/"), !trimmed.hasPrefix("-") else {
-            return SubprocessResult(exitCode: 1, stdout: "", stderr: "Refused to unmount invalid mount path '\(mountPath)'.", timedOut: false)
+        guard PathSafety.isExternalSafeVolumePath(trimmed) else {
+            return SubprocessResult(exitCode: 1, stdout: "", stderr: "Refused by safety guard: unmount is restricted to verified external /Volumes/* mounts ('\(mountPath)').", timedOut: false)
         }
-        let normMount = (trimmed as NSString).standardizingPath
-        guard normMount.hasPrefix("/Volumes/"), normMount.count > "/Volumes/".count else {
-            return SubprocessResult(exitCode: 1, stdout: "", stderr: "Refused by safety guard: unmount is restricted to external /Volumes/* mounts ('\(normMount)').", timedOut: false)
-        }
+        let normMount = PathSafety.canonicalMountKey(trimmed)
 
         var args = ["unmount"]
         if force {
@@ -131,8 +128,8 @@ public final class OpenFileBlockerInspector {
 
     /// Evaluates whether a process blocking unmount can be safely terminated.
     public static func canSafelyTerminate(blocker: OpenFileBlocker, mountPath: String) -> Bool {
-        let normMount = (mountPath as NSString).standardizingPath
-        guard normMount.hasPrefix("/Volumes/"), normMount.count > "/Volumes/".count else { return false }
+        guard PathSafety.isExternalSafeVolumePath(mountPath) else { return false }
+        let normMount = PathSafety.canonicalMountKey(mountPath)
         guard !protectedProcessNames.contains(blocker.processName) else { return false }
         var isZombie = false
         return verifyBlockerLive(blocker, mountPath: normMount, isZombie: &isZombie)

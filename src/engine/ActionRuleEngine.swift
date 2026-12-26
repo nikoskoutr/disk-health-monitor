@@ -76,7 +76,7 @@ final class ActionRuleEngine: @unchecked Sendable {
             return snapshot.interconnectType.localizedCaseInsensitiveContains("Thunderbolt")
         case .specificTarget:
             let filter = rule.specificTargetFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !filter.isEmpty else { return true }
+            guard !filter.isEmpty else { return false }
             let cleanFilter = filter.hasPrefix("/dev/") ? String(filter.dropFirst(5)) : filter
             return snapshot.driveKey.caseInsensitiveCompare(filter) == .orderedSame
                 || snapshot.bsdName.caseInsensitiveCompare(cleanFilter) == .orderedSame
@@ -256,6 +256,16 @@ final class ActionRuleEngine: @unchecked Sendable {
                 ConfigManager.shared.log("[AutomationRule] Skipping pre-sleep rule '\(rule.name)': sleep deadline budget exhausted.")
                 break
             }
+            // Avoid duplicate unmount when Pre-Sleep External Drive Shield already handles external unmounts
+            if cfg.preSleepShieldEnabled && (rule.actionType == .preSleepShield || rule.actionType == .safeUnmountDrive) && !snapshot.isInternal {
+                continue
+            }
+            // Enforce rule cooldown on systemWillSleep rules
+            let scopedRuleKey = "\(rule.id):\(snapshot.driveKey)"
+            if let lastFired = DiskHealthMonitor.shared.lastRuleFiredTimestamp(forKey: scopedRuleKey),
+               (nowTs - lastFired) < rule.cooldownSeconds {
+                continue
+            }
             let (matched, reason) = Self.evaluateRuleCondition(
                 rule: rule,
                 snapshot: snapshot,
@@ -264,6 +274,7 @@ final class ActionRuleEngine: @unchecked Sendable {
                 isSleepNotificationEvent: true
             )
             guard matched else { continue }
+            DiskHealthMonitor.shared.markRuleFired(key: scopedRuleKey, timestamp: nowTs)
             let record = executeRuleAction(
                 rule: rule,
                 snapshot: snapshot,
@@ -500,8 +511,8 @@ final class ActionRuleEngine: @unchecked Sendable {
                 )
             }
             let html = TelegramNotifier.shared.formatReportHTML(snapshot: snapshot, title: "\(title) (\(triggerReason))")
-            TelegramNotifier.shared.sendMessageAsync(htmlText: html, disableNotification: false)
-            WebhookNotifier.shared.sendWebhookAsync(snapshot: snapshot, title: title, eventType: "automation_rule_triggered")
+            AlertCoordinator.shared.dispatchTelegramAsync(htmlText: html, disableNotification: false)
+            AlertCoordinator.shared.dispatchWebhookAsync(snapshot: snapshot, title: title, eventType: "automation_rule_triggered")
             return (.succeeded, "Dispatched alert notification for '\(rule.name)' (\(triggerReason)).")
 
         case .safeUnmountDrive:
@@ -522,6 +533,16 @@ final class ActionRuleEngine: @unchecked Sendable {
             return res.ok ? (.succeeded, "Unmounted '\(devTarget)': \(res.output)") : (.failed, "diskutil unmount failed: \(res.output)")
 
         case .safeEjectDrive:
+            // If scoped to a specific mount point (/Volumes/*), prefer unmounting that volume to avoid ejecting sibling partitions.
+            if rule.scope == .specificTarget,
+               rule.specificTargetFilter.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/Volumes/"),
+               !snapshot.mountPoint.isEmpty {
+                let res = OpenFileBlockerInspector.shared.unmountVolume(mountPath: snapshot.mountPoint, force: false, timeoutSeconds: clampTimeout(25.0))
+                let out = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                return res.exitCode == 0
+                    ? (.succeeded, "Unmounted scoped volume '\(snapshot.mountPoint)': \(out)")
+                    : (.failed, "diskutil unmount failed on '\(snapshot.mountPoint)': \(out)")
+            }
             let devPath = Self.normalizedDevPath(for: snapshot.bsdName)
             let target = !devPath.isEmpty ? devPath : snapshot.mountPoint
             guard !target.isEmpty else {

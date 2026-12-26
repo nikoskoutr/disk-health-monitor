@@ -358,6 +358,7 @@ enum ActionExecutionStatus: String, Codable, Sendable, Equatable {
     case succeeded = "SUCCESS"
     case dryRun = "DRY_RUN"
     case blockedBySafetyGuard = "SAFETY_BLOCKED"
+    case skipped = "SKIPPED"
     case failed = "FAILED"
 }
 

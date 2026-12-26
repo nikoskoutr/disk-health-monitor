@@ -161,9 +161,9 @@ final class ProcessIoInspector: @unchecked Sendable {
     /// Pinpoints and throttles the highest eligible disk I/O process actively writing to `mountPath` (PROC-03).
     func throttleRunawayProcess(forMount mountPath: String) -> (throttled: Bool, culprit: ProcessIoCulprit?, message: String) {
         let trimmed = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = (trimmed as NSString).standardizingPath
-        let isDataFirmlinkRoot = (normalized == "/" || normalized == "/System/Volumes/Data")
-        let isExternalVolume = normalized.hasPrefix("/Volumes/") && normalized.count > "/Volumes/".count
+        let normalized = PathSafety.canonicalMountKey(trimmed)
+        let isExternalVolume = PathSafety.isExternalSafeVolumePath(trimmed)
+        let isDataFirmlinkRoot = !isExternalVolume && (normalized == "/" || normalized == "/System/Volumes/Data")
         guard !trimmed.isEmpty, (isDataFirmlinkRoot || isExternalVolume) else {
             return (false, nil, "Throttling runaway processes on system volume '\(mountPath)' is prohibited for safety")
         }

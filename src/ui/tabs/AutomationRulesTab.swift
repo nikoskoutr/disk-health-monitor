@@ -685,6 +685,7 @@ struct AutomationRulesTab: View {
         case .succeeded: return .green
         case .dryRun: return .blue
         case .blockedBySafetyGuard: return .orange
+        case .skipped: return .secondary
         case .failed: return .red
         }
     }
@@ -694,6 +695,7 @@ struct AutomationRulesTab: View {
         case .succeeded: return "checkmark.circle.fill"
         case .dryRun: return "play.circle.fill"
         case .blockedBySafetyGuard: return "shield.lefthalf.filled.badge.checkmark"
+        case .skipped: return "minus.circle.fill"
         case .failed: return "exclamationmark.triangle.fill"
         }
     }

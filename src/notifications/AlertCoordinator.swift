@@ -44,6 +44,14 @@ final class AlertCoordinator: @unchecked Sendable {
         }
     }
 
+    func dispatchWebhookAsync(snapshot: DiskHealthSnapshot, title: String, eventType: String) {
+        let group = self.notificationGroup
+        group.enter()
+        WebhookNotifier.shared.sendWebhookAsync(snapshot: snapshot, title: title, eventType: eventType) { _ in
+            group.leave()
+        }
+    }
+
     /// Evaluates alert hysteresis, dispatches multi-channel notifications, plans declarative automation rules
     /// (returned to caller for execution outside `engineLock`), and schedules the daily digest for one drive.
     @discardableResult

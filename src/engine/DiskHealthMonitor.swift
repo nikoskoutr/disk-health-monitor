@@ -1291,6 +1291,19 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         AlertCoordinator.makeRuleScriptEnvironment(snapshot: snapshot, rule: rule, triggerReason: triggerReason)
     }
 
+    func lastRuleFiredTimestamp(forKey scopedRuleKey: String) -> TimeInterval? {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        return state.lastRuleFiredTimestampById[scopedRuleKey]
+    }
+
+    func markRuleFired(key scopedRuleKey: String, timestamp: TimeInterval) {
+        engineLock.lock()
+        state.lastRuleFiredTimestampById[scopedRuleKey] = timestamp
+        saveStateLocked()
+        engineLock.unlock()
+    }
+
     /// Simulates or live-executes an `ActionRule` against either a provided snapshot or a synthetic matching snapshot,
     /// recording the result in the persistent audit log.
     @discardableResult
@@ -1303,7 +1316,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let baseSnap = snapshotOverride ?? self.currentSnapshot
         let (simSnap, prevSev, simRates) = ActionRuleEngine.makeSyntheticMatchingSnapshot(for: rule, baseSnapshot: baseSnap)
         let targetSnap = snapshotOverride ?? simSnap
-        let (_, reason) = ActionRuleEngine.evaluateRuleCondition(
+        let (matched, reason) = ActionRuleEngine.evaluateRuleCondition(
             rule: rule,
             snapshot: targetSnap,
             previousSeverity: prevSev,
@@ -1311,13 +1324,31 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             isSleepNotificationEvent: (rule.triggerMetric == .systemWillSleep)
         )
 
-        let record = ActionRuleEngine.shared.executeRuleAction(
-            rule: rule,
-            snapshot: targetSnap,
-            triggerReason: reason,
-            nowTs: Date().timeIntervalSince1970,
-            dryRun: !executeLive || rule.dryRunOnly
-        )
+        let record: ActionExecutionRecord
+        if snapshotOverride != nil && !matched {
+            let nowTs = Date().timeIntervalSince1970
+            record = ActionExecutionRecord(
+                id: UUID().uuidString,
+                timestamp: nowTs,
+                formattedTime: isoTimestampFormatter.string(from: Date(timeIntervalSince1970: nowTs)),
+                ruleId: rule.id,
+                ruleName: rule.name,
+                driveKey: targetSnap.driveKey,
+                driveDisplayName: targetSnap.productName,
+                actionType: rule.actionType,
+                status: .skipped,
+                triggerReason: reason,
+                outputDetail: "Rule condition did not match provided snapshot; action skipped."
+            )
+        } else {
+            record = ActionRuleEngine.shared.executeRuleAction(
+                rule: rule,
+                snapshot: targetSnap,
+                triggerReason: reason,
+                nowTs: Date().timeIntervalSince1970,
+                dryRun: !executeLive || rule.dryRunOnly
+            )
+        }
 
         if persistAuditRecord {
             engineLock.lock()

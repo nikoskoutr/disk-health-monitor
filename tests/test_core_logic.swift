@@ -4995,6 +4995,136 @@ struct CoreLogicTestRunner {
             assertTrue(false, "Test 70 threw unexpected error: \(error)")
         }
 
+        // =========================================================================
+        // Swift Unit Test 71: M1-2 & M1-3 PathSafety, Prober Overlap & Fail-Closed Rules
+        // =========================================================================
+        print("Swift Unit Test 71: M1-2 & M1-3 PathSafety, Prober Overlap & Fail-Closed Rules...")
+        do {
+            // 71a. PathSafety rejects boot volume symlinks (e.g. /Volumes/Macintosh HD -> /)
+            assertTrue(!PathSafety.isExternalSafeVolumePath("/"), "Root '/' must not pass external volume guard")
+            assertTrue(!PathSafety.isExternalSafeVolumePath("/System/Volumes/Data"), "System Data volume must not pass external volume guard")
+            let tmpSymDir71 = (NSTemporaryDirectory() as NSString).appendingPathComponent("dhm_sym71_\(UUID().uuidString)")
+            try FileManager.default.createDirectory(atPath: tmpSymDir71, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(atPath: tmpSymDir71) }
+            let rootSym = (tmpSymDir71 as NSString).appendingPathComponent("BootAlias")
+            try FileManager.default.createSymbolicLink(atPath: rootSym, withDestinationPath: "/")
+            assertTrue(PathSafety.resolveRealPath(rootSym) == "/", "PathSafety.resolveRealPath must resolve symlink to '/'")
+            assertTrue(!PathSafety.isExternalSafeVolumePath(rootSym), "Symlink pointing to '/' must be rejected")
+            if FileManager.default.fileExists(atPath: "/Volumes/Macintosh HD") {
+                assertTrue(!PathSafety.isExternalSafeVolumePath("/Volumes/Macintosh HD"), "/Volumes/Macintosh HD symlink to '/' must be rejected")
+                let bootUnmount = OpenFileBlockerInspector.shared.unmountVolume(mountPath: "/Volumes/Macintosh HD", force: false)
+                assertTrue(bootUnmount.exitCode != 0, "OpenFileBlockerInspector.unmountVolume must reject /Volumes/Macintosh HD")
+            }
+            assertTrue(PathSafety.canonicalMountKey("/Volumes/ExternalDisk/") == "/Volumes/ExternalDisk", "canonicalMountKey must strip trailing slash")
+
+            // 71b. ParallelDriveProber overlapping healthy external probe must NOT falsely quarantine or zero fsMetrics
+            final class DelayedMockProvider: DiskTelemetryProvider, @unchecked Sendable {
+                var delaySec: TimeInterval = 0
+                var fs: FilesystemMountMetrics
+                init(fs: FilesystemMountMetrics) { self.fs = fs }
+                func readHardwareMetrics(query: String) -> DiskHardwareMetrics { DiskHardwareMetrics() }
+                func listAllDevices(maxCount: Int) -> [DiskHardwareMetrics] { [] }
+                func findMountPoint(forBsdName bsdName: String) -> String? { fs.mountPoint }
+                func inspectFilesystem(mountPath: String) -> FilesystemMountMetrics {
+                    if delaySec > 0 { Thread.sleep(forTimeInterval: delaySec) }
+                    return fs
+                }
+                func checkSubpaths(mountPoint: String, isMounted: Bool, requiredSubpaths: [String]) -> [String: Bool] { [:] }
+                func runCanaryProbe(targetMount: String, force: Bool, nowTs: TimeInterval) -> CanaryProbeResult {
+                    CanaryProbeResult(ok: true, latencyMs: 1.0, error: "")
+                }
+                func currentHostThermalState() -> ProcessInfo.ThermalState { .nominal }
+                func isDarkWakeActive() -> Bool { false }
+                func inspectApfsContainer(mountPath: String) -> ApfsContainerFleetMetrics? { nil }
+            }
+            let overlapMount = "/Volumes/HealthyOverlap71"
+            let overlapFs = FilesystemMountMetrics(isMounted: true, mountPoint: overlapMount, filesystemType: "apfs", totalBytes: 500_000_000_000, freeBytes: 250_000_000_000, usedBytes: 250_000_000_000, usedPercent: 50.0)
+            let delayedMock = DelayedMockProvider(fs: overlapFs)
+            ParallelDriveProber.shared.clearQuarantinedMount(overlapMount)
+            // Warm cache
+            _ = ParallelDriveProber.shared.probeAll(
+                targets: [DriveProbeTarget(driveKey: "ov71", mountPath: overlapMount, isInternal: false, runCanary: false)],
+                timeoutSeconds: 2.0, telemetry: delayedMock
+            )
+            // Launch overlapping probes
+            delayedMock.delaySec = 0.35
+            let overlapGroup = DispatchGroup()
+            var secondProbeResult: DriveProbeResult? = nil
+            let lock71 = NSLock()
+            overlapGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = ParallelDriveProber.shared.probeAll(
+                    targets: [DriveProbeTarget(driveKey: "ov71", mountPath: overlapMount, isInternal: false, runCanary: false)],
+                    timeoutSeconds: 2.0, telemetry: delayedMock
+                )
+                overlapGroup.leave()
+            }
+            Thread.sleep(forTimeInterval: 0.08)
+            overlapGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let r = ParallelDriveProber.shared.probeAll(
+                    targets: [DriveProbeTarget(driveKey: "ov71", mountPath: overlapMount, isInternal: false, runCanary: false)],
+                    timeoutSeconds: 2.0, telemetry: delayedMock
+                )
+                lock71.lock()
+                secondProbeResult = r["ov71"]
+                lock71.unlock()
+                overlapGroup.leave()
+            }
+            overlapGroup.wait()
+            assertTrue(secondProbeResult != nil, "Overlapping external probe must return a result")
+            assertTrue(secondProbeResult?.isQuarantined == false && secondProbeResult?.timedOut == false, "Overlapping healthy external probe must NOT falsely quarantine")
+            assertTrue(secondProbeResult?.fsMetrics.totalBytes == 500_000_000_000, "Overlapping external probe must preserve cached fsMetrics instead of zeroing")
+            assertTrue(!ParallelDriveProber.shared.isMountQuarantined(overlapMount), "Healthy overlapping mount must remain unquarantined")
+
+            // Trailing slash quarantine key canonicalization
+            ParallelDriveProber.shared.clearQuarantinedMount("/Volumes/SlashTest71/")
+            assertTrue(!ParallelDriveProber.shared.isMountQuarantined("/Volumes/SlashTest71"), "Canonical quarantine clear must handle trailing slash")
+
+            // 71c. ActionRuleEngine empty specificTargetFilter fails closed + simulateActionRule respects non-match
+            let blankFilterRule = ActionRule(
+                id: "rule_blank_71",
+                name: "Blank Specific Filter",
+                isEnabled: true,
+                scope: .specificTarget,
+                specificTargetFilter: "   ",
+                triggerMetric: .temperatureCelsius,
+                conditionOperator: .greaterThanOrEqual,
+                thresholdValue: 50.0,
+                requiredConsecutivePolls: 1,
+                cooldownSeconds: 300.0,
+                actionType: .safeUnmountDrive,
+                dryRunOnly: true
+            )
+            let snap71 = try JSONDecoder().decode(
+                DiskHealthSnapshot.self,
+                from: """
+                {"timestamp":1000,"driveKey":"EXT71","productName":"ExtSSD","bsdName":"disk9","serialNumber":"EXT71","mountPoint":"/Volumes/Ext71","isMounted":true,"isInternal":false,"smartValid":true,"temperatureCelsius":30,"overallSeverity":"HEALTHY","healthScore":100}
+                """.data(using: .utf8)!
+            )
+            assertTrue(!ActionRuleEngine.matchesScope(rule: blankFilterRule, snapshot: snap71), "Empty specificTargetFilter must fail closed (return false)")
+
+            let tempRule71 = ActionRule(
+                id: "rule_temp_71",
+                name: "Hot Drive Alert",
+                isEnabled: true,
+                scope: .allDrives,
+                triggerMetric: .temperatureCelsius,
+                conditionOperator: .greaterThanOrEqual,
+                thresholdValue: 75.0,
+                requiredConsecutivePolls: 1,
+                cooldownSeconds: 300.0,
+                actionType: .sendNotification,
+                dryRunOnly: true
+            )
+            let simNonMatch = DiskHealthMonitor.shared.simulateActionRule(tempRule71, on: snap71, executeLive: false, persistAuditRecord: false)
+            assertTrue(simNonMatch.status == .skipped, "simulateActionRule with non-matching snapshotOverride must return .skipped, got \(simNonMatch.status)")
+
+            print("  [OK] M1-2 & M1-3 PathSafety, Prober Overlap & Fail-Closed Rules (71a-71c) verified")
+        } catch {
+            assertTrue(false, "Test 71 threw unexpected error: \(error)")
+        }
+
         print("✅ All Swift Core Logic Unit Tests Passed!")
     }
 }

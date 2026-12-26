@@ -43,13 +43,16 @@ final class ParallelDriveProber: @unchecked Sendable {
     private let lock = NSLock()
     private var quarantinedUntilByMount: [String: TimeInterval] = [:]
     private var inFlightMounts = Set<String>()
-    private let probeQueue: OperationQueue = {
-        let q = OperationQueue()
-        q.name = "io.github.disk-health-monitor.parallel-prober"
-        q.maxConcurrentOperationCount = 4
-        q.qualityOfService = .utility
-        return q
-    }()
+    private var lastKnownFsByMount: [String: FilesystemMountMetrics] = [:]
+    private var leakedWorkerCount: Int = 0
+    private static let maxHealthyExternalWorkers = 4
+    private static let maxLeakedWorkersCeiling = 12
+    private let healthyExternalSemaphore = DispatchSemaphore(value: maxHealthyExternalWorkers)
+    private let externalDispatchQueue = DispatchQueue(
+        label: "io.github.disk-health-monitor.parallel-prober-external",
+        qos: .utility,
+        attributes: .concurrent
+    )
     /// Dedicated worker queue for protected internal mounts so hung external USB drives cannot starve `/`.
     private let protectedProbeQueue: OperationQueue = {
         let q = OperationQueue()
@@ -62,20 +65,22 @@ final class ParallelDriveProber: @unchecked Sendable {
     private init() {}
 
     private func isProtectedFromQuarantine(mountPath: String, isInternal: Bool) -> Bool {
-        return isInternal || mountPath == "/" || mountPath == "/System/Volumes/Data"
+        let key = PathSafety.canonicalMountKey(mountPath)
+        return isInternal || key == "/" || key == "/System/Volumes/Data" || PathSafety.isBootOrSystemVolumePath(mountPath)
     }
 
     /// Queries whether a mount path is currently quarantined by an active circuit breaker.
     func isMountQuarantined(_ mountPath: String) -> Bool {
-        guard !mountPath.isEmpty, mountPath != "/", mountPath != "/System/Volumes/Data" else { return false }
+        let key = PathSafety.canonicalMountKey(mountPath)
+        guard !key.isEmpty, key != "/", key != "/System/Volumes/Data" else { return false }
         let nowTs = Date().timeIntervalSince1970
         lock.lock()
         defer { lock.unlock() }
-        if let until = quarantinedUntilByMount[mountPath] {
+        if let until = quarantinedUntilByMount[key] {
             if nowTs < until {
                 return true
             }
-            quarantinedUntilByMount.removeValue(forKey: mountPath)
+            quarantinedUntilByMount.removeValue(forKey: key)
         }
         return false
     }
@@ -83,9 +88,10 @@ final class ParallelDriveProber: @unchecked Sendable {
     /// Clears a mount path from quarantine (e.g. upon DiskArbitration mount notification).
     /// Leaves `inFlightMounts` strictly owned by active worker `defer` blocks so live probes cannot double-launch.
     func clearQuarantinedMount(_ mountPath: String) {
-        guard !mountPath.isEmpty else { return }
+        let key = PathSafety.canonicalMountKey(mountPath)
+        guard !key.isEmpty else { return }
         lock.lock()
-        quarantinedUntilByMount.removeValue(forKey: mountPath)
+        quarantinedUntilByMount.removeValue(forKey: key)
         lock.unlock()
     }
 
@@ -102,8 +108,7 @@ final class ParallelDriveProber: @unchecked Sendable {
     ) -> [String: DriveProbeResult] {
         guard !targets.isEmpty else { return [:] }
 
-        let resultLock = NSLock()
-        var results: [String: DriveProbeResult] = [:]
+        let resultBox = LockedProbeResults()
         let isDarkWake = telemetry.isDarkWakeActive()
         let wallNow = Date().timeIntervalSince1970
 
@@ -112,52 +117,64 @@ final class ParallelDriveProber: @unchecked Sendable {
 
         for target in targets {
             let neverQuarantine = isProtectedFromQuarantine(mountPath: target.mountPath, isInternal: target.isInternal)
+            let mountKey = PathSafety.canonicalMountKey(target.mountPath)
 
             lock.lock()
-            let qUntil = quarantinedUntilByMount[target.mountPath] ?? 0
+            let qUntil = quarantinedUntilByMount[mountKey] ?? 0
             let isQuarantined = !neverQuarantine && (wallNow < qUntil)
             if !neverQuarantine && qUntil > 0 && wallNow >= qUntil {
-                quarantinedUntilByMount.removeValue(forKey: target.mountPath)
+                quarantinedUntilByMount.removeValue(forKey: mountKey)
             }
-            let alreadyInFlight = !target.mountPath.isEmpty && inFlightMounts.contains(target.mountPath)
-            if isQuarantined || alreadyInFlight {
+            let alreadyInFlight = !mountKey.isEmpty && inFlightMounts.contains(mountKey)
+            let cachedFs = lastKnownFsByMount[mountKey]
+            let leakedCeilingHit = !neverQuarantine && (leakedWorkerCount >= Self.maxLeakedWorkersCeiling)
+            if isQuarantined || alreadyInFlight || leakedCeilingHit {
                 lock.unlock()
-                // Never falsely quarantine protected internal drives on overlapping polls;
-                // only treat an in-flight external mount as quarantined if it was already hung/quarantined.
-                let markQuarantined = !neverQuarantine && (isQuarantined || alreadyInFlight)
-                let placeholderFs = FilesystemMountMetrics(
-                    isMounted: neverQuarantine && !target.mountPath.isEmpty,
-                    mountPoint: target.mountPath
-                )
-                resultLock.lock()
-                results[target.driveKey] = DriveProbeResult(
+                // Never falsely quarantine healthy mounts merely because another poll is currently in flight.
+                // Only treat an external mount as quarantined if the circuit breaker actually tripped.
+                let markQuarantined = !neverQuarantine && isQuarantined
+                let fallbackFs: FilesystemMountMetrics = {
+                    if !markQuarantined, let cached = cachedFs {
+                        return cached
+                    }
+                    return FilesystemMountMetrics(
+                        isMounted: (neverQuarantine || !markQuarantined) && !target.mountPath.isEmpty,
+                        mountPoint: target.mountPath
+                    )
+                }()
+                resultBox.set(target.driveKey, result: DriveProbeResult(
                     driveKey: target.driveKey,
-                    fsMetrics: placeholderFs,
+                    fsMetrics: fallbackFs,
                     canaryResult: nil,
                     timedOut: markQuarantined,
                     isQuarantined: markQuarantined,
                     canaryWasSkipped: true
-                )
-                resultLock.unlock()
+                ))
                 continue
             }
-            if !target.mountPath.isEmpty {
-                inFlightMounts.insert(target.mountPath)
+            if !mountKey.isEmpty {
+                inFlightMounts.insert(mountKey)
             }
             lock.unlock()
 
             let group = DispatchGroup()
             let didTimeOut = LockedFlag()
+            let releasedSlot = LockedFlag()
             group.enter()
             pendingGroups.append((target, group, didTimeOut))
 
-            let targetQueue = neverQuarantine ? protectedProbeQueue : probeQueue
-            targetQueue.addOperation { [weak self] in
+            let workBlock: @Sendable () -> Void = { [weak self] in
                 defer {
-                    if !target.mountPath.isEmpty {
+                    if !mountKey.isEmpty {
                         self?.lock.lock()
-                        self?.inFlightMounts.remove(target.mountPath)
+                        self?.inFlightMounts.remove(mountKey)
+                        if didTimeOut.get(), !neverQuarantine {
+                            self?.leakedWorkerCount = max(0, (self?.leakedWorkerCount ?? 1) - 1)
+                        }
                         self?.lock.unlock()
+                    }
+                    if !neverQuarantine && !releasedSlot.getAndSet(true) {
+                        self?.healthyExternalSemaphore.signal()
                     }
                     group.leave()
                 }
@@ -181,7 +198,7 @@ final class ParallelDriveProber: @unchecked Sendable {
 
                 var canaryRes: CanaryProbeResult? = nil
                 let mnt = fsMetrics.mountPoint.isEmpty ? target.mountPath : fsMetrics.mountPoint
-                // Sealed macOS root "/" has MNT_RDONLY, but CanaryProbeService safely redirects "/" to configDir
+                // Sealed macOS root "/" has MNT_RDONLY, but CanaryProbeService safely redirects "/" to Data volume
                 let mountAllowsCanary = !fsMetrics.isReadOnly || mnt == "/"
                 let shouldRunCanary = target.runCanary && fsMetrics.isMounted && mountAllowsCanary && !isSystemSleeping
                 let deferredForDarkWake = isDarkWake && !target.isInternal
@@ -189,13 +206,8 @@ final class ParallelDriveProber: @unchecked Sendable {
                     canaryRes = telemetry.runCanaryProbe(targetMount: mnt, force: forceCanary, nowTs: nowTs)
                 }
 
-                // Atomically check timeout under resultLock before mutating results or clearing quarantine
-                resultLock.lock()
-                if didTimeOut.get() {
-                    resultLock.unlock()
-                    return
-                }
-                results[target.driveKey] = DriveProbeResult(
+                // Atomically check timeout under resultBox before mutating results or clearing quarantine
+                let stored = resultBox.setIfNotTimedOut(target.driveKey, timedOutFlag: didTimeOut, result: DriveProbeResult(
                     driveKey: target.driveKey,
                     fsMetrics: fsMetrics,
                     subpathsStatus: subpathsStatus,
@@ -204,15 +216,40 @@ final class ParallelDriveProber: @unchecked Sendable {
                     timedOut: false,
                     isQuarantined: false,
                     canaryWasSkipped: canaryRes == nil
-                )
-                resultLock.unlock()
+                ))
+                if !stored { return }
 
-                if !target.mountPath.isEmpty {
+                if !mountKey.isEmpty {
                     self?.lock.lock()
+                    if fsMetrics.isMounted && fsMetrics.totalBytes > 0 {
+                        self?.lastKnownFsByMount[mountKey] = fsMetrics
+                    }
                     if !didTimeOut.get() {
-                        self?.quarantinedUntilByMount.removeValue(forKey: target.mountPath)
+                        self?.quarantinedUntilByMount.removeValue(forKey: mountKey)
                     }
                     self?.lock.unlock()
+                }
+            }
+
+            if neverQuarantine {
+                protectedProbeQueue.addOperation(workBlock)
+            } else {
+                externalDispatchQueue.async { [weak self] in
+                    guard let self = self else {
+                        group.leave()
+                        return
+                    }
+                    let waitStatus = self.healthyExternalSemaphore.wait(timeout: .now() + timeoutSeconds)
+                    if waitStatus == .timedOut {
+                        if !mountKey.isEmpty {
+                            self.lock.lock()
+                            self.inFlightMounts.remove(mountKey)
+                            self.lock.unlock()
+                        }
+                        group.leave()
+                        return
+                    }
+                    workBlock()
                 }
             }
         }
@@ -221,18 +258,19 @@ final class ParallelDriveProber: @unchecked Sendable {
         for (target, group, didTimeOut) in pendingGroups {
             let waitRes = group.wait(timeout: overallDeadline)
             if waitRes == .timedOut {
+                let mountKey = PathSafety.canonicalMountKey(target.mountPath)
                 let shouldQuarantine = !isProtectedFromQuarantine(mountPath: target.mountPath, isInternal: target.isInternal)
-                resultLock.lock()
-                didTimeOut.set(true)
-                let alreadyCompleted = (results[target.driveKey] != nil)
-                if !alreadyCompleted {
-                    // Protected internal drives keep isMounted = true on transient timeout so boot volume "/"
-                    // does not emit a false CRITICAL VOLUME_UNMOUNTED alert.
-                    let timeoutFs = FilesystemMountMetrics(
-                        isMounted: !shouldQuarantine && !target.mountPath.isEmpty,
-                        mountPoint: target.mountPath
-                    )
-                    results[target.driveKey] = DriveProbeResult(
+                lock.lock()
+                let cached = lastKnownFsByMount[mountKey]
+                lock.unlock()
+                let timeoutFs: FilesystemMountMetrics = (!shouldQuarantine ? cached : nil) ?? FilesystemMountMetrics(
+                    isMounted: !shouldQuarantine && !target.mountPath.isEmpty,
+                    mountPoint: target.mountPath
+                )
+                let alreadyCompleted = resultBox.markTimedOutIfAbsent(
+                    target.driveKey,
+                    timedOutFlag: didTimeOut,
+                    timeoutResult: DriveProbeResult(
                         driveKey: target.driveKey,
                         fsMetrics: timeoutFs,
                         canaryResult: nil,
@@ -240,22 +278,56 @@ final class ParallelDriveProber: @unchecked Sendable {
                         isQuarantined: shouldQuarantine,
                         canaryWasSkipped: true
                     )
-                }
-                resultLock.unlock()
+                )
 
-                if !alreadyCompleted && shouldQuarantine && !target.mountPath.isEmpty {
+                if !alreadyCompleted && shouldQuarantine && !mountKey.isEmpty {
                     lock.lock()
-                    quarantinedUntilByMount[target.mountPath] = Date().timeIntervalSince1970 + Self.quarantineTtlSeconds
+                    quarantinedUntilByMount[mountKey] = Date().timeIntervalSince1970 + Self.quarantineTtlSeconds
+                    leakedWorkerCount += 1
+                    let leakedNow = leakedWorkerCount
                     lock.unlock()
-                    ConfigManager.shared.log("CIRCUIT BREAKER (CONC-03): Drive '\(target.driveKey)' at '\(target.mountPath)' hung during I/O probe (> \(String(format: "%.1f", timeoutSeconds))s). Quarantined for \(Int(Self.quarantineTtlSeconds))s.")
+                    // Release semaphore slot so a D-state hung USB worker cannot starve healthy external probes
+                    healthyExternalSemaphore.signal()
+                    ConfigManager.shared.log("CIRCUIT BREAKER (CONC-03): Drive '\(target.driveKey)' at '\(mountKey)' hung during I/O probe (> \(String(format: "%.1f", timeoutSeconds))s). Quarantined for \(Int(Self.quarantineTtlSeconds))s (leaked D-state workers: \(leakedNow)/\(Self.maxLeakedWorkersCeiling)).")
                 }
             }
         }
 
-        resultLock.lock()
-        let finalResults = results
-        resultLock.unlock()
-        return finalResults
+        return resultBox.snapshot()
+    }
+}
+
+private final class LockedProbeResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var results: [String: DriveProbeResult] = [:]
+
+    func set(_ key: String, result: DriveProbeResult) {
+        lock.lock()
+        results[key] = result
+        lock.unlock()
+    }
+
+    func setIfNotTimedOut(_ key: String, timedOutFlag: LockedFlag, result: DriveProbeResult) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if timedOutFlag.get() { return false }
+        results[key] = result
+        return true
+    }
+
+    func markTimedOutIfAbsent(_ key: String, timedOutFlag: LockedFlag, timeoutResult: DriveProbeResult) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        timedOutFlag.set(true)
+        if results[key] != nil { return true }
+        results[key] = timeoutResult
+        return false
+    }
+
+    func snapshot() -> [String: DriveProbeResult] {
+        lock.lock()
+        defer { lock.unlock() }
+        return results
     }
 }
 
@@ -273,5 +345,13 @@ private final class LockedFlag: @unchecked Sendable {
         lock.lock()
         value = newValue
         lock.unlock()
+    }
+
+    func getAndSet(_ newValue: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let old = value
+        value = newValue
+        return old
     }
 }
