@@ -3080,7 +3080,8 @@ struct CoreLogicTestRunner {
             let extThermalOut = HostThermalAndVerifyRule().evaluate(context: extCtx)
             assertTrue(extThermalOut.issues.isEmpty, "External drive must not be penalized for internal Mac CPU thermal pressure")
 
-            // Internal drive MUST still report HOST_THERMAL_CRITICAL when hostThermalState == .critical
+            // Host thermal throttling is now evaluated once at the fleet level (FleetHealthRulePipeline),
+            // never duplicated per-drive on internal drives.
             var intHw = extHw
             intHw.isInternal = true
             let intCtx = HealthEvaluationContext(
@@ -3103,7 +3104,14 @@ struct CoreLogicTestRunner {
                 recentTemperatureSamples: []
             )
             let intThermalOut = HostThermalAndVerifyRule().evaluate(context: intCtx)
-            assertTrue(intThermalOut.issues.contains(where: { $0.code == "HOST_THERMAL_CRITICAL" }), "Internal drive must report HOST_THERMAL_CRITICAL under critical host thermal pressure")
+            assertTrue(intThermalOut.issues.isEmpty, "Per-drive HostThermalAndVerifyRule must not duplicate HOST_THERMAL_CRITICAL")
+            let fleetThermalIssues = FleetHealthRulePipeline.evaluateFleetIssues(
+                disks: [],
+                hostThermalState: .critical,
+                timeMachineStatus: nil,
+                config: DiskHealthConfig()
+            )
+            assertTrue(fleetThermalIssues.filter({ $0.code == "HOST_THERMAL_CRITICAL" }).count == 1, "FleetHealthRulePipeline must emit exactly one HOST_THERMAL_CRITICAL under critical host thermal pressure")
 
             // 48b. Internal NVMe minor errorInfoLogEntries (+1) without mediaErrors/criticalWarning must not false-alarm
             var baseDriveState = DriveBaselineState()
@@ -5486,6 +5494,185 @@ struct CoreLogicTestRunner {
             print("  [OK] M3-1..M3-3 Schema v2, Per-Drive Profiles, Offline Alerts & Snooze (75a-75d) verified")
         } catch {
             assertTrue(false, "Test 75 threw unexpected error: \(error)")
+        }
+
+        // ====================================================================
+        // Test 76: M3-4 & M3-5 Time Machine Freshness, Fleet Issues, Calendar Endurance, Rate Metrics, Digest & Redaction
+        // ====================================================================
+        do {
+            print("Swift Unit Test 76: M3-4 & M3-5 Time Machine, Fleet Issues, Calendar Endurance, Digest & Redaction...")
+            // 76a. TimeMachineMonitorService plist and timestamp parsers
+            let samplePlistXML = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+                <key>Destinations</key>
+                <array>
+                    <dict>
+                        <key>Name</key>
+                        <string>TM_NAS_Backup</string>
+                    </dict>
+                </array>
+            </dict>
+            </plist>
+            """
+            let names = TimeMachineMonitorService.parseDestinationNames(plistData: samplePlistXML.data(using: .utf8)!)
+            assertTrue(names == ["TM_NAS_Backup"], "Must parse Time Machine destination name from plist XML")
+            let tsClassic = TimeMachineMonitorService.parseLatestBackupTimestamp("/Volumes/TM/Backups.backupdb/Mac/2026-04-01-123000\n")
+            let tsApfs = TimeMachineMonitorService.parseLatestBackupTimestamp("2026-04-01-123000.backup\n")
+            assertTrue(tsClassic != nil && tsApfs != nil && tsClassic == tsApfs, "Classic and APFS .backup latestbackup formats must parse identically")
+
+            // 76b. FleetHealthRulePipeline: unconfigured no-op, stale WARNING, failing-drive CRITICAL escalation, single HOST_THERMAL_CRITICAL
+            let tmCfg = DiskHealthConfig() // default 72h
+            let unconfTm = TimeMachineStatus(isConfigured: false, destinationNames: [], latestBackupTimestamp: nil, ageHours: nil, lastCheckedTimestamp: 1000)
+            assertTrue(
+                FleetHealthRulePipeline.evaluateFleetIssues(disks: [], hostThermalState: .nominal, timeMachineStatus: unconfTm, config: tmCfg).isEmpty,
+                "Unconfigured Time Machine must emit zero fleet issues"
+            )
+
+            let staleTm = TimeMachineStatus(isConfigured: true, destinationNames: ["TM_NAS"], latestBackupTimestamp: 1000, ageHours: 96.0, lastCheckedTimestamp: 1000 + 96 * 3600)
+            let healthyDisk = DiskHealthSnapshot(
+                timestamp: 1_760_000_000, formattedTime: "2026-04-01 12:00:00", formattedShortTime: "12:00:00",
+                overallSeverity: .healthy, healthScore: 100, issues: [],
+                hardwareFound: true, vendorName: "Apple", productName: "SSD", productRevision: "",
+                bsdName: "disk0", serialNumber: "SN_TM_OK", usbSerialNumber: "SN_TM_OK",
+                interconnectType: "PCI-Express", protocolType: "NVMe", isInternal: true, isRemovable: false,
+                linkSpeedBps: 0, linkSpeedFormatted: "Internal", isMounted: true, mountPoint: "/",
+                filesystemType: "apfs", isReadOnly: false, totalBytes: 1_000_000_000_000, freeBytes: 500_000_000_000,
+                usedBytes: 500_000_000_000, usedPercent: 50.0, subpathsStatus: [:],
+                canaryOk: true, canaryLatencyMs: 1.0, canaryError: "",
+                smartValid: true, criticalWarning: 0, temperatureCelsius: 38, peakTemperatureCelsius: 40,
+                availableSpare: 100, availableSpareThreshold: 10, percentageUsed: 5, lifeRemainingPercent: 95,
+                totalTerabytesRead: 10, totalTerabytesWritten: 20, powerCycles: 10, powerOnHours: 1000,
+                unsafeShutdowns: 0, mediaErrors: 0, errorInfoLogEntries: 0, statsValid: true,
+                sessionBytesRead: 0, sessionBytesWritten: 0, operationsRead: 10, operationsWritten: 10,
+                errorsRead: 0, errorsWritten: 0, retriesRead: 0, retriesWritten: 0,
+                avgReadLatencyMs: 1, avgWriteLatencyMs: 1, readThroughputMBps: 0, writeThroughputMBps: 0,
+                lastVerifyResult: "Verified OK", lastVerifyOk: true
+            )
+            let warnFleet = FleetHealthRulePipeline.evaluateFleetIssues(
+                disks: [healthyDisk, healthyDisk],
+                hostThermalState: .critical,
+                timeMachineStatus: staleTm,
+                config: tmCfg
+            )
+            assertTrue(warnFleet.filter({ $0.code == "HOST_THERMAL_CRITICAL" }).count == 1, "HOST_THERMAL_CRITICAL must appear once across multi-disk fleet")
+            assertTrue(warnFleet.contains(where: { $0.code == "TM_BACKUP_STALE" && $0.severity == .warning }), "Stale Time Machine with healthy fleet must emit WARNING")
+
+            let failingDisk = DiskHealthSnapshot(
+                timestamp: 1000, formattedTime: "2026-04-01 12:00:00", formattedShortTime: "12:00:00",
+                overallSeverity: .critical, healthScore: 40,
+                issues: [HealthIssue(code: "MEDIA_ERRORS", severity: .critical, title: "Media Errors", detail: "2 media errors")],
+                hardwareFound: true, vendorName: "Samsung", productName: "T7", productRevision: "",
+                bsdName: "disk6", serialNumber: "SN_TM_FAIL", usbSerialNumber: "SN_TM_FAIL",
+                interconnectType: "USB", protocolType: "NVMe", isInternal: false, isRemovable: true,
+                linkSpeedBps: 10_000_000_000, linkSpeedFormatted: "10 Gbps", isMounted: true, mountPoint: "/Volumes/T7",
+                filesystemType: "apfs", isReadOnly: false, totalBytes: 1_000_000_000_000, freeBytes: 500_000_000_000,
+                usedBytes: 500_000_000_000, usedPercent: 50.0, subpathsStatus: [:],
+                canaryOk: true, canaryLatencyMs: 1.0, canaryError: "",
+                smartValid: true, criticalWarning: 0, temperatureCelsius: 38, peakTemperatureCelsius: 40,
+                availableSpare: 100, availableSpareThreshold: 10, percentageUsed: 5, lifeRemainingPercent: 95,
+                totalTerabytesRead: 10, totalTerabytesWritten: 20, powerCycles: 10, powerOnHours: 1000,
+                unsafeShutdowns: 0, mediaErrors: 2, errorInfoLogEntries: 2, statsValid: true,
+                sessionBytesRead: 0, sessionBytesWritten: 0, operationsRead: 10, operationsWritten: 10,
+                errorsRead: 0, errorsWritten: 0, retriesRead: 0, retriesWritten: 0,
+                avgReadLatencyMs: 1, avgWriteLatencyMs: 1, readThroughputMBps: 0, writeThroughputMBps: 0,
+                lastVerifyResult: "Verified OK", lastVerifyOk: true
+            )
+            let critFleet = FleetHealthRulePipeline.evaluateFleetIssues(
+                disks: [healthyDisk, failingDisk],
+                hostThermalState: .nominal,
+                timeMachineStatus: staleTm,
+                config: tmCfg
+            )
+            assertTrue(critFleet.contains(where: { $0.code == "TM_BACKUP_STALE" && $0.severity == .critical }), "Stale Time Machine while any drive has MEDIA_ERRORS must escalate to CRITICAL")
+
+            // 76c. TelemetryHistoryStore: 60-min drop window, archive-backed 24h TBW, and series(range:)
+            let h76Path = "\(ConfigManager.shared.configDir)/history_test76.json"
+            try? FileManager.default.removeItem(atPath: h76Path)
+            try? FileManager.default.removeItem(atPath: "\(h76Path).archive")
+            let h76Store = TelemetryHistoryStore(customFilePath: h76Path)
+            let base76: TimeInterval = 1_760_000_000.0
+            let mkSnap76: (TimeInterval, UInt64, Double) -> DiskHealthSnapshot = { ts, freeB, tbw in
+                DiskHealthSnapshot(
+                    timestamp: ts, formattedTime: "2026-04-01", formattedShortTime: "12:00",
+                    overallSeverity: .healthy, healthScore: 100, issues: [],
+                    hardwareFound: true, vendorName: "Test", productName: "NVMe76", productRevision: "",
+                    bsdName: "disk76", serialNumber: "SN_HIST76", usbSerialNumber: "SN_HIST76",
+                    interconnectType: "USB", protocolType: "NVMe", isInternal: false, isRemovable: true,
+                    linkSpeedBps: 10_000_000_000, linkSpeedFormatted: "10 Gbps", isMounted: true, mountPoint: "/Volumes/T76",
+                    filesystemType: "apfs", isReadOnly: false, totalBytes: 1_000_000_000_000, freeBytes: freeB,
+                    usedBytes: 1_000_000_000_000 - freeB, usedPercent: 50.0, subpathsStatus: [:],
+                    canaryOk: true, canaryLatencyMs: 1.0, canaryError: "",
+                    smartValid: true, criticalWarning: 0, temperatureCelsius: 40, peakTemperatureCelsius: 40,
+                    availableSpare: 100, availableSpareThreshold: 10, percentageUsed: 10, lifeRemainingPercent: 90,
+                    totalTerabytesRead: 5.0, totalTerabytesWritten: tbw, powerCycles: 5, powerOnHours: 500,
+                    unsafeShutdowns: 0, mediaErrors: 0, errorInfoLogEntries: 0, statsValid: true,
+                    sessionBytesRead: 0, sessionBytesWritten: 0, operationsRead: 10, operationsWritten: 10,
+                    errorsRead: 0, errorsWritten: 0, retriesRead: 0, retriesWritten: 0,
+                    avgReadLatencyMs: 1, avgWriteLatencyMs: 1, readThroughputMBps: 0, writeThroughputMBps: 0,
+                    lastVerifyResult: "Verified OK", lastVerifyOk: true
+                )
+            }
+            // Write a point 3 hours ago (old drop) + 30 min ago (stable) -> 60m drop must be 0.0 (not diluted over 3h)
+            h76Store.recordSnapshot(mkSnap76(base76 - 3 * 3600, 800_000_000_000, 10.0), force: true, persistToDisk: true)
+            h76Store.recordSnapshot(mkSnap76(base76 - 1800, 500_000_000_000, 10.5), force: true, persistToDisk: true)
+            let cur76 = mkSnap76(base76, 500_000_000_000, 10.6)
+            h76Store.recordSnapshot(cur76, force: true, persistToDisk: true)
+            let rates76 = h76Store.computeRateMetrics(for: cur76)
+            assertTrue(rates76.freeSpaceDropGBPerHour == 0.0, "60m freeSpaceDropGBPerHour must ignore a drop from 3h ago, got \(rates76.freeSpaceDropGBPerHour)")
+            assertTrue(abs(rates76.terabytesWrittenLast24h - 4.8) < 0.2, "24h TBW rate over 3h (+0.6 TB) should extrapolate ~4.8 TB/day, got \(rates76.terabytesWrittenLast24h)")
+            assertTrue(h76Store.series(forDriveKey: "SN_HIST76", range: .oneHour, nowTs: base76).count == 2, "1h range query must return only last 60m points")
+            assertTrue(h76Store.series(forDriveKey: "SN_HIST76", range: .twentyFourHours, nowTs: base76).count == 3, "24h range query must return all 3 points")
+
+            // 76d. Calendar-time endurance forecast vs <7d POH label + ActionRuleEngine true 24h trigger
+            var shortHistSnap = healthyDisk
+            shortHistSnap.firstSeenTimestamp = healthyDisk.timestamp - (2 * 86400) // <7 days
+            assertTrue(shortHistSnap.estimatedRemainingLifeFormatted.contains("per powered-on day"), "Forecast with <7d calendar history must label 'per powered-on day', got \(shortHistSnap.estimatedRemainingLifeFormatted)")
+
+            var longHistSnap = healthyDisk
+            longHistSnap.firstSeenTimestamp = healthyDisk.timestamp - (30 * 86400) // >=7 days
+            longHistSnap.rolling30dTerabytesWrittenPerDay = 1.0 // 20 TB at 5% -> 4 TB/% -> 380 TB left -> ~1.0 Year
+            let longEst = longHistSnap.estimatedRemainingLifeFormatted
+            assertTrue(!longEst.contains("powered-on") && longEst.contains("Years"), "Calendar-time forecast (>=7d) must project calendar years, got \(longEst)")
+
+            let tbwRule = ActionRule(name: "Daily TBW >= 2.0", scope: .allDrives, triggerMetric: .dailyTerabytesWritten, conditionOperator: .greaterThanOrEqual, thresholdValue: 2.0)
+            let lowRecentRates = HistoryRateMetrics(freeSpaceDropGBPerHour: 0.0, terabytesWrittenLast24h: 0.5)
+            assertTrue(
+                !ActionRuleEngine.evaluateRuleCondition(rule: tbwRule, snapshot: healthyDisk, historyRates: lowRecentRates).matched,
+                "dailyTerabytesWritten rule must use true 24h rate (0.5) when available instead of inflated lifetime POH average"
+            )
+
+            // 76e. Consolidated Daily Digest scheduling + Serial redaction + Redacted Diagnostic Export
+            var digestState = DiskPersistentState()
+            digestState.dailySummaryEnabled = true
+            digestState.lastDailySummaryDate = ""
+            var digestCfg = DiskHealthConfig()
+            digestCfg.dailyDigestHour = 9
+            var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+            comps.hour = 10
+            comps.minute = 0
+            let tenAmTs = Calendar.current.date(from: comps)!.timeIntervalSince1970
+            comps.hour = 8
+            let eightAmTs = Calendar.current.date(from: comps)!.timeIntervalSince1970
+            assertTrue(!AlertCoordinator.shouldSendDailyDigest(state: digestState, config: digestCfg, nowTs: eightAmTs), "Digest must not send before dailyDigestHour (8 < 9)")
+            assertTrue(AlertCoordinator.shouldSendDailyDigest(state: digestState, config: digestCfg, nowTs: tenAmTs), "Digest must fire immediately at/after dailyDigestHour on first run without 20h skip")
+
+            let tgRedacted = TelegramNotifier.shared.formatReportHTML(snapshot: failingDisk, title: "Test", redactSerials: true)
+            assertTrue(!tgRedacted.contains("SN_TM_FAIL") && tgRedacted.contains("[REDACTED]"), "Telegram formatReportHTML must redact serial when enabled")
+            let whRedacted = WebhookNotifier.buildPayload(snapshot: failingDisk, title: "Test", eventType: "health_alert", redactSerials: true)
+            let whDev = whRedacted["device"] as? [String: Any]
+            assertTrue((whDev?["serialNumber"] as? String) == "[REDACTED]", "Webhook buildPayload must redact serial when enabled")
+
+            var disabledCanarySnap = failingDisk
+            disabledCanarySnap.canaryStatus = .disabled
+            let redJson = DiagnosticExporter.shared.exportDiagnosticReportJSON(snapshot: disabledCanarySnap, redact: true)
+            assertTrue(!redJson.contains("SN_TM_FAIL") && redJson.contains("[REDACTED_SERIAL]") && redJson.contains("[REDACTED_HOST]"), "Redacted JSON export must strip serials and hostname")
+            let redHtml = DiagnosticExporter.shared.exportDiagnosticReportHTML(snapshot: disabledCanarySnap, redact: true)
+            assertTrue(!redHtml.contains("SN_TM_FAIL") && !redHtml.contains("FAILED (Canary disabled)") && redHtml.contains("Disabled"), "Redacted HTML export must strip serial and display clean CanaryStatus label")
+
+            print("  [OK] M3-4 & M3-5 Time Machine, Fleet Issues, Calendar Endurance, Digest & Redaction (76a-76e) verified")
         }
 
         print("✅ All Swift Core Logic Unit Tests Passed!")

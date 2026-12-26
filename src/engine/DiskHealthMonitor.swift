@@ -108,6 +108,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         self.lastSavedState = loaded
         self.publishedActionLog = loaded.recentActionExecutions
         self.publishedDailySummaryEnabled = loaded.dailySummaryEnabled
+        TelemetryHistoryStore.shared.preloadArchivesAsync()
     }
 
     /// Switches the currently inspected drive in the Menu Bar popover and Settings tabs.
@@ -1111,6 +1112,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         finalSnapshot.ataUncorrectableSectors = hw.ataUncorrectableSectors
         finalSnapshot.ataThresholdExceeded = hw.ataThresholdExceeded
         finalSnapshot.canaryStatus = prepared.canaryStatus
+        finalSnapshot.firstSeenTimestamp = driveState.firstSeenTimestamp
 
         // Update knownDrives registry whenever hardware is detected
         if hw.found && !driveKey.isEmpty {
@@ -1192,6 +1194,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             isSystemSleeping: sleepingAtStart,
             nowTs: nowTs
         )
+        let hostThermalState = provider.currentHostThermalState()
+        let timeMachineStatus: TimeMachineStatus? = (cfg.timeMachineStaleWarningHours > 0 && !sleepingAtStart)
+            ? provider.inspectTimeMachineStatus()
+            : nil
 
         // Phase B: Synchronized Delta, Rule, State & Alert Planning (Zero Blocking Subprocesses Under Lock)
         var pendingActions: [PlannedActionExecution] = []
@@ -1249,6 +1255,13 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             }
         }
 
+        let fleetIssues = FleetHealthRulePipeline.evaluateFleetIssues(
+            disks: snapshots,
+            hostThermalState: hostThermalState,
+            timeMachineStatus: timeMachineStatus,
+            config: cfg
+        )
+
         var worstSeverity: HealthSeverity = .healthy
         var worstScore: Int = snapshots.isEmpty ? 100 : Int.max
         var scoreSum: Int = 0
@@ -1263,6 +1276,14 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             scoreSum += snap.healthScore
             totalIssues += snap.issues.count
         }
+        for fIssue in fleetIssues {
+            if fIssue.severity.rank > worstSeverity.rank {
+                worstSeverity = fIssue.severity
+            }
+            let penalty = (fIssue.severity == .critical) ? 25 : 10
+            worstScore = max(0, worstScore - penalty)
+            totalIssues += 1
+        }
         let avgScore = snapshots.isEmpty ? 100 : (scoreSum / snapshots.count)
 
         let multi = MultiDiskHealthSnapshot(
@@ -1273,8 +1294,19 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             worstHealthScore: worstScore,
             averageHealthScore: avgScore,
             totalIssuesCount: totalIssues,
-            disks: snapshots
+            disks: snapshots,
+            fleetIssues: fleetIssues,
+            timeMachineStatus: timeMachineStatus
         )
+
+        if allowNotifications {
+            AlertCoordinator.shared.processFleetAlertsAndDigestLocked(
+                multiSnapshot: multi,
+                state: &self.state,
+                config: cfg,
+                nowTs: nowTs
+            )
+        }
 
         snapshotLock.lock()
         self.latestMultiSnapshotInternal = multi

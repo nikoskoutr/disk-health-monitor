@@ -217,7 +217,8 @@ final class WebhookNotifier {
             completion(false, nil, "Webhook not configured")
             return
         }
-        let payload = WebhookNotifier.buildPayload(snapshot: snapshot, title: title, eventType: eventType)
+        let redact = ConfigManager.shared.currentConfig.redactSerialsInExternalAlerts
+        let payload = WebhookNotifier.buildPayload(snapshot: snapshot, title: title, eventType: eventType, redactSerials: redact)
         postWebhook(rawUrl: webhookUrlStr, payload: payload, isTest: false) { ok, statusCode, retryAfter, msg in
             if ok {
                 ConfigManager.shared.log("Webhook notification sent successfully (HTTP \(statusCode)).")
@@ -245,7 +246,8 @@ final class WebhookNotifier {
         }
 
         let snap = DiskHealthMonitor.shared.currentSnapshot ?? DiskHealthMonitor.shared.evaluateHealth(forceCanary: false, allowNotifications: false, persistState: false)
-        let payload = WebhookNotifier.buildPayload(snapshot: snap, title: "Disk Health Monitor Webhook Test", eventType: "test_alert")
+        let redact = ConfigManager.shared.currentConfig.redactSerialsInExternalAlerts
+        let payload = WebhookNotifier.buildPayload(snapshot: snap, title: "Disk Health Monitor Webhook Test", eventType: "test_alert", redactSerials: redact)
         postWebhook(rawUrl: trimmed, payload: payload, isTest: true) { ok, _, _, msg in
             completion(ok, msg)
         }

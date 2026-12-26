@@ -84,15 +84,42 @@ final class DiagnosticExporter: @unchecked Sendable {
         let token = ConfigManager.shared.resolvedTelegramBotToken
         let webhook = ConfigManager.shared.resolvedWebhookUrl
         let sanitizedToken = TelegramNotifier.redactToken(suffixLines, token: token)
-        let sanitized = WebhookNotifier.redactWebhookUrl(sanitizedToken, webhookUrl: webhook)
+        let sanitizedWebhook = WebhookNotifier.redactWebhookUrl(sanitizedToken, webhookUrl: webhook)
+        let sanitized = ConfigManager.redactSensitiveLogText(sanitizedWebhook)
         return sanitized.components(separatedBy: .newlines).filter { !$0.isEmpty }
     }
 
-    func generateDiagnosticReport(snapshot: DiskHealthSnapshot? = nil) -> [String: Any] {
+    private static func redactUserPaths(_ text: String) -> String {
+        let userName = NSUserName()
+        var out = text
+        if !userName.isEmpty {
+            out = out.replacingOccurrences(of: "/Users/\(userName)", with: "/Users/[REDACTED]")
+        }
+        return out
+    }
+
+    func generateDiagnosticReport(snapshot: DiskHealthSnapshot? = nil, redact: Bool = false) -> [String: Any] {
         let snap = snapshot ?? DiskHealthMonitor.shared.evaluateHealth(forceCanary: true, allowNotifications: false, persistState: false)
+        let multi = DiskHealthMonitor.shared.currentMultiSnapshot
         let cfg = ConfigManager.shared.currentConfig
+        let stateSnapshot = DiskHealthMonitor.shared.persistentState
         let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
-        let hostName = ProcessInfo.processInfo.hostName
+        let hostName = redact ? "[REDACTED_HOST]" : ProcessInfo.processInfo.hostName
+
+        let maskSerial: (String) -> String = { s in
+            guard redact, !s.isEmpty else { return s }
+            return "[REDACTED_SERIAL]"
+        }
+        let maskPath: (String) -> String = { p in
+            redact ? Self.redactUserPaths(p) : p
+        }
+        let maskDriveKey: (String, String) -> String = { key, serial in
+            guard redact else { return key }
+            if !serial.isEmpty && key.contains(serial) {
+                return key.replacingOccurrences(of: serial, with: "[REDACTED_SERIAL]")
+            }
+            return key
+        }
 
         // Enumerate all detected block storage devices for topology diagnostics
         let rawDevices = IOKitTelemetryProvider.shared.listAllDevices(maxCount: 32)
@@ -104,23 +131,83 @@ final class DiagnosticExporter: @unchecked Sendable {
                 "bsdName": bsd,
                 "vendorName": cStringToSwift(d.vendorName),
                 "productName": cStringToSwift(d.productName),
-                "serialNumber": cStringToSwift(d.serialNumber),
+                "serialNumber": maskSerial(cStringToSwift(d.serialNumber)),
                 "interconnectType": cStringToSwift(d.interconnectType),
                 "protocolType": cStringToSwift(d.protocolType),
                 "isInternal": d.isInternal,
                 "isRemovable": d.isRemovable,
+                "isRotational": d.isRotational,
+                "rotationRateRpm": d.rotationRateRpm,
                 "linkSpeedBps": d.linkSpeedBps,
                 "smartValid": d.smartValid,
+                "temperatureValid": d.temperatureValid,
                 "temperatureCelsius": d.temperatureCelsius,
-                "mountPoint": mountPath
+                "mountPoint": maskPath(mountPath)
             ])
         }
 
         // Capture up to the last 100 lines of health.log
-        let recentLogLines = DiagnosticExporter.readLastLogLines(path: ConfigManager.shared.logFilePath, maxLines: 100)
+        let rawLogLines = DiagnosticExporter.readLastLogLines(path: ConfigManager.shared.logFilePath, maxLines: 100)
+        let recentLogLines = redact ? rawLogLines.map { line in
+            var cleaned = Self.redactUserPaths(line)
+            if !snap.serialNumber.isEmpty {
+                cleaned = cleaned.replacingOccurrences(of: snap.serialNumber, with: "[REDACTED_SERIAL]")
+            }
+            let realHost = ProcessInfo.processInfo.hostName
+            if !realHost.isEmpty {
+                cleaned = cleaned.replacingOccurrences(of: realHost, with: "[REDACTED_HOST]")
+            }
+            return cleaned
+        } : rawLogLines
+
+        let fleetIssuesList: [[String: Any]] = (multi?.fleetIssues ?? []).map { [
+            "code": $0.code,
+            "title": $0.title,
+            "detail": maskPath($0.detail),
+            "severity": $0.severity.rawValue
+        ] }
+
+        let timeMachinePayload: Any = {
+            guard let tm = multi?.timeMachineStatus else { return NSNull() }
+            return [
+                "isConfigured": tm.isConfigured,
+                "destinationNames": redact ? tm.destinationNames.map { _ in "[REDACTED_DEST]" } : tm.destinationNames,
+                "latestBackupTimestamp": tm.latestBackupTimestamp ?? NSNull(),
+                "ageHours": tm.ageHours ?? NSNull(),
+                "lastCheckedTimestamp": tm.lastCheckedTimestamp,
+                "errorMessage": tm.errorMessage ?? NSNull()
+            ] as [String: Any]
+        }()
+
+        let baselinesSummary: [String: Any] = {
+            let ds = stateSnapshot.getDriveState(key: snap.driveKey)
+            return [
+                "peakTemperatureCelsius": ds.peakTemperatureCelsius,
+                "baselineUnsafeShutdowns": ds.baselineUnsafeShutdowns ?? NSNull(),
+                "baselineErrorLogEntries": ds.baselineErrorLogEntries ?? NSNull(),
+                "baselineBusErrors": ds.baselineBusErrors ?? NSNull(),
+                "baselineBusResets": ds.baselineBusResets ?? NSNull(),
+                "firstSeenTimestamp": ds.firstSeenTimestamp,
+                "lastVerifyOk": ds.lastVerifyOk,
+                "lastVerifyResult": ds.lastVerifyResult
+            ]
+        }()
+
+        let recentActionsList: [[String: Any]] = stateSnapshot.recentActionExecutions.prefix(20).map { rec in
+            [
+                "timestamp": rec.timestamp,
+                "ruleName": rec.ruleName,
+                "actionType": rec.actionType.rawValue,
+                "status": rec.status.rawValue,
+                "driveKey": maskDriveKey(rec.driveKey, snap.serialNumber),
+                "triggerReason": maskPath(rec.triggerReason),
+                "outputDetail": maskPath(rec.outputDetail)
+            ]
+        }
 
         let report: [String: Any] = [
             "reportVersion": kAppVersion,
+            "redacted": redact,
             "timestamp": isoTimestampFormatter.string(from: Date()),
             "system": [
                 "osVersion": osVersion,
@@ -129,25 +216,28 @@ final class DiagnosticExporter: @unchecked Sendable {
                 "architecture": kAppArchShort
             ],
             "target": [
-                "volumePath": cfg.targetVolumePath ?? "auto",
+                "volumePath": maskPath(cfg.targetVolumePath ?? "auto"),
                 "deviceQuery": cfg.targetDeviceQuery ?? "auto",
+                "targetMode": cfg.targetMode.rawValue,
                 "monitorAllDisks": cfg.monitorAllDisks,
-                "monitoredTargets": cfg.monitoredTargets
+                "monitoredTargets": cfg.monitoredTargets.map(maskPath)
             ],
-            "monitoredFleet": (DiskHealthMonitor.shared.currentMultiSnapshot?.disks ?? [snap]).map { d in
+            "monitoredFleet": (multi?.disks ?? [snap]).map { d in
                 [
-                    "driveKey": d.driveKey,
+                    "driveKey": maskDriveKey(d.driveKey, d.serialNumber),
                     "bsdName": d.bsdName,
                     "vendorName": d.vendorName,
                     "productName": d.productName,
-                    "serialNumber": d.serialNumber,
-                    "mountPoint": d.mountPoint,
+                    "serialNumber": maskSerial(d.serialNumber),
+                    "mountPoint": maskPath(d.mountPoint),
                     "overallSeverity": d.overallSeverity.rawValue,
                     "healthScore": d.healthScore,
+                    "hasTemperature": d.hasTemperature,
                     "temperatureCelsius": d.temperatureCelsius,
                     "lifeRemainingPercent": d.lifeRemainingPercent,
                     "totalTerabytesWritten": d.totalTerabytesWritten,
                     "smartSourceType": d.smartSourceTypeFormatted,
+                    "canaryStatus": d.canaryStatus.rawValue,
                     "busErrorCount": d.busErrorCount,
                     "busResetCount": d.busResetCount,
                     "damagedExtentsCount": d.damagedExtents.count,
@@ -159,6 +249,8 @@ final class DiagnosticExporter: @unchecked Sendable {
                     "issuesCount": d.issues.count
                 ]
             },
+            "fleetIssues": fleetIssuesList,
+            "timeMachine": timeMachinePayload,
             "detectedDevices": detectedDevicesList,
             "hardware": [
                 "productName": snap.productName,
@@ -166,13 +258,15 @@ final class DiagnosticExporter: @unchecked Sendable {
                 "bsdName": snap.bsdName,
                 "interconnectType": snap.interconnectType,
                 "isInternal": snap.isInternal,
-                "serialNumber": snap.serialNumber,
+                "isRotational": snap.isRotational,
+                "rotationRateRpm": snap.rotationRateRpm,
+                "serialNumber": maskSerial(snap.serialNumber),
                 "linkSpeedBps": snap.linkSpeedBps,
                 "linkSpeedFormatted": snap.linkSpeedFormatted
             ],
             "filesystem": [
                 "isMounted": snap.isMounted,
-                "mountPoint": snap.mountPoint,
+                "mountPoint": maskPath(snap.mountPoint),
                 "filesystemType": snap.filesystemType,
                 "isReadOnly": snap.isReadOnly,
                 "totalBytes": snap.totalBytes,
@@ -184,9 +278,12 @@ final class DiagnosticExporter: @unchecked Sendable {
             ],
             "smart": [
                 "valid": snap.smartValid,
+                "hasTemperature": snap.hasTemperature,
                 "temperatureCelsius": snap.temperatureCelsius,
                 "temperatureKelvin": snap.temperatureKelvin,
                 "peakTemperatureCelsius": snap.peakTemperatureCelsius,
+                "warningTempThresholdC": snap.warningTempThresholdC,
+                "criticalTempThresholdC": snap.criticalTempThresholdC,
                 "lifeRemainingPercent": snap.lifeRemainingPercent,
                 "percentageUsed": snap.percentageUsed,
                 "availableSpare": snap.availableSpare,
@@ -205,7 +302,11 @@ final class DiagnosticExporter: @unchecked Sendable {
                 "unsafeShutdowns": snap.unsafeShutdowns,
                 "mediaErrors": snap.mediaErrors,
                 "errorInfoLogEntries": snap.errorInfoLogEntries,
-                "criticalWarning": snap.criticalWarning
+                "criticalWarning": snap.criticalWarning,
+                "ataReallocatedSectors": snap.ataReallocatedSectors,
+                "ataPendingSectors": snap.ataPendingSectors,
+                "ataUncorrectableSectors": snap.ataUncorrectableSectors,
+                "ataThresholdExceeded": snap.ataThresholdExceeded
             ],
             "driverStats": [
                 "valid": snap.statsValid,
@@ -222,6 +323,8 @@ final class DiagnosticExporter: @unchecked Sendable {
             ],
             "canary": [
                 "ok": snap.canaryOk,
+                "status": snap.canaryStatus.rawValue,
+                "statusLabel": snap.canaryStatus.displayLabel,
                 "latencyMs": snap.canaryLatencyMs,
                 "error": snap.canaryError
             ],
@@ -231,10 +334,12 @@ final class DiagnosticExporter: @unchecked Sendable {
                 "issues": snap.issues.map { [
                     "code": $0.code,
                     "title": $0.title,
-                    "detail": $0.detail,
+                    "detail": maskPath($0.detail),
                     "severity": $0.severity.rawValue
                 ]}
             ],
+            "baselines": baselinesSummary,
+            "recentActionExecutions": recentActionsList,
             "configuration": [
                 "pollIntervalSeconds": cfg.pollIntervalSeconds,
                 "alertCooldownSeconds": cfg.alertCooldownSeconds,
@@ -247,17 +352,21 @@ final class DiagnosticExporter: @unchecked Sendable {
                 "minExpectedUsbSpeedBps": cfg.minExpectedUsbSpeedBps,
                 "enableActiveCanary": cfg.enableActiveCanary,
                 "enableNativeNotifications": cfg.enableNativeNotifications,
+                "timeMachineStaleWarningHours": cfg.timeMachineStaleWarningHours,
+                "dailyDigestHour": cfg.dailyDigestHour,
+                "redactSerialsInExternalAlerts": cfg.redactSerialsInExternalAlerts,
                 "telegramBotToken": ConfigManager.shared.resolvedTelegramBotToken.isEmpty ? "None" : "•••••••• (Protected)",
                 "telegramChatId": ConfigManager.shared.resolvedTelegramChatId.isEmpty ? "None" : "•••••••• (Protected)",
                 "webhookUrl": ConfigManager.shared.resolvedWebhookUrl.isEmpty ? "None" : "•••••••• (Protected)",
-                "alertScriptPath": ConfigManager.shared.resolvedAlertScriptPath.isEmpty ? "None" : ConfigManager.shared.resolvedAlertScriptPath
+                "alertScriptPath": ConfigManager.shared.resolvedAlertScriptPath.isEmpty ? "None" : maskPath(ConfigManager.shared.resolvedAlertScriptPath)
             ],
             "damagedExtents": snap.damagedExtents.map { ext in
                 [
                     "logicalOffset": ext.logicalOffset,
                     "physicalOffset": ext.physicalLbaOffset,
                     "length": ext.contiguousBytes,
-                    "filePath": ext.filePath
+                    "errorCode": ext.errorCode,
+                    "filePath": maskPath(ext.filePath)
                 ]
             },
             "busIntegrity": [
@@ -283,7 +392,9 @@ final class DiagnosticExporter: @unchecked Sendable {
                             "bsdName": v.bsdName,
                             "volumeName": v.name,
                             "role": v.role,
-                            "usedBytes": v.usedBytes
+                            "usedBytes": v.usedBytes,
+                            "freeBytes": v.freeBytes,
+                            "isEncrypted": v.isEncrypted
                         ] as [String: Any]
                     }
                 ] as [String: Any]
@@ -293,8 +404,8 @@ final class DiagnosticExporter: @unchecked Sendable {
         return report
     }
 
-    func exportDiagnosticReportJSON(snapshot: DiskHealthSnapshot? = nil) -> String {
-        let rep = Self.sanitizeJSONObject(generateDiagnosticReport(snapshot: snapshot))
+    func exportDiagnosticReportJSON(snapshot: DiskHealthSnapshot? = nil, redact: Bool = false) -> String {
+        let rep = Self.sanitizeJSONObject(generateDiagnosticReport(snapshot: snapshot, redact: redact))
         if JSONSerialization.isValidJSONObject(rep),
            let data = try? JSONSerialization.data(withJSONObject: rep, options: [.prettyPrinted, .sortedKeys]),
            let str = String(data: data, encoding: .utf8) {
@@ -319,8 +430,8 @@ final class DiagnosticExporter: @unchecked Sendable {
         return nil
     }
 
-    func saveDiagnosticReportToFile(at path: String? = nil, snapshot: DiskHealthSnapshot? = nil) -> String? {
-        let jsonStr = exportDiagnosticReportJSON(snapshot: snapshot)
+    func saveDiagnosticReportToFile(at path: String? = nil, snapshot: DiskHealthSnapshot? = nil, redact: Bool = false) -> String? {
+        let jsonStr = exportDiagnosticReportJSON(snapshot: snapshot, redact: redact)
         return writeTimestampedReport(
             content: jsonStr,
             explicitPath: path,
@@ -330,12 +441,31 @@ final class DiagnosticExporter: @unchecked Sendable {
         )
     }
 
-    func exportDiagnosticReportHTML(snapshot: DiskHealthSnapshot? = nil) -> String {
+    func exportDiagnosticReportHTML(snapshot: DiskHealthSnapshot? = nil, redact: Bool = false) -> String {
         let snap = snapshot ?? DiskHealthMonitor.shared.currentSnapshot ?? DiskHealthMonitor.shared.evaluateHealth(forceCanary: true, allowNotifications: false, persistState: false)
         let multi: MultiDiskHealthSnapshot? = (snapshot != nil)
             ? DiskHealthMonitor.shared.currentMultiSnapshot
             : (DiskHealthMonitor.shared.currentMultiSnapshot ?? DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: false, persistState: false))
         let esc = DiagnosticExporter.escapeHTML
+        let maskSerial: (String) -> String = { s in
+            if redact && !s.isEmpty { return "[REDACTED_SERIAL]" }
+            return s.isEmpty ? "N/A" : s
+        }
+        let maskPath: (String) -> String = { p in
+            redact ? Self.redactUserPaths(p) : p
+        }
+        let canarySummaryHTML: String = {
+            switch snap.canaryStatus {
+            case .ok:
+                return String(format: "PASSED (%.2f ms)", snap.canaryLatencyMs)
+            case .fallbackReadDir:
+                return String(format: "Read-Only Dir Probe (%.2f ms)", snap.canaryLatencyMs)
+            case .disabled, .skippedReadOnly, .skippedSleep, .skippedRotational:
+                return esc(snap.canaryStatus.displayLabel)
+            case .failed:
+                return "FAILED (\(esc(snap.canaryError)))"
+            }
+        }()
         let badgeColor: String = {
             switch snap.overallSeverity {
             case .healthy: return "#10b981"
@@ -409,13 +539,13 @@ final class DiagnosticExporter: @unchecked Sendable {
         if !snap.damagedExtents.isEmpty {
             var extRows = ""
             for ext in snap.damagedExtents {
-                extRows += "<tr><td><code>\(esc(ext.filePath))</code></td><td>\(ext.logicalOffset)</td><td><code>0x\(String(ext.physicalLbaOffset, radix: 16))</code></td><td>\(ext.contiguousBytes) B</td></tr>\n"
+                extRows += "<tr><td><code>\(esc(maskPath(ext.filePath)))</code></td><td>\(ext.logicalOffset)</td><td><code>0x\(String(ext.physicalLbaOffset, radix: 16))</code></td><td>\(ext.contiguousBytes) B</td><td>errno \(ext.errorCode)</td></tr>\n"
             }
             damagedExtentsSection = """
             <div class="card">
               <h2>5. Pinpointed Bad Extents (Physical LBA Mapping)</h2>
               <table>
-                <tr><th>File Path</th><th>Logical Offset</th><th>Physical Byte Offset</th><th>Length</th></tr>
+                <tr><th>File Path</th><th>Logical Offset</th><th>Physical Byte Offset</th><th>Length</th><th>Error</th></tr>
                 \(extRows)
               </table>
             </div>
@@ -435,44 +565,52 @@ final class DiagnosticExporter: @unchecked Sendable {
           .badge { display: inline-block; padding: 6px 14px; border-radius: 999px; font-weight: 700; background: \(badgeColor); color: #fff; }
           table { width: 100%; border-collapse: collapse; margin-top: 8px; }
           th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #334155; font-size: 13px; }
-          th { color: #94a3b8; width: 32%; }
+          th { color: #94a3b8; }
+          .kv-table th { width: 32%; }
           code { background: #0f172a; padding: 2px 6px; border-radius: 4px; color: #38bdf8; }
-          @media print { body { background: #fff; color: #111; } .card { background: #fff; border-color: #ccc; } th { color: #444; } }
+          @media print {
+            body { background: #fff !important; color: #111 !important; }
+            .card { background: #fff !important; border-color: #cbd5e1 !important; }
+            h1, h2, p, td { color: #111 !important; }
+            th { color: #334155 !important; }
+            code { background: #f1f5f9 !important; color: #0f172a !important; }
+            th, td { border-bottom-color: #cbd5e1 !important; }
+          }
         </style>
         </head>
         <body>
           <div class="card">
             <h1>Universal Disk Health &amp; RMA Report</h1>
-            <p>Generated: <code>\(esc(snap.formattedTime))</code> • Architecture: <code>\(esc(kAppArchitecture))</code> • Version: <code>v\(esc(kAppVersion))</code></p>
+            <p>Generated: <code>\(esc(snap.formattedTime))</code> • Architecture: <code>\(esc(kAppArchitecture))</code> • Version: <code>v\(esc(kAppVersion))</code>\(redact ? " • <b>REDACTED</b>" : "")</p>
             <span class="badge">\(esc(snap.overallSeverity.rawValue)) — Score: \(snap.healthScore)/100</span>
           </div>
           \(fleetSection)
           <div class="card">
             <h2>1. Hardware &amp; Interconnect Identity</h2>
-            <table>
+            <table class="kv-table">
               <tr><th>Device Model</th><td>\(esc(snap.vendorName)) \(esc(snap.productName)) (Rev: \(esc(snap.productRevision.isEmpty ? "N/A" : snap.productRevision)))</td></tr>
-              <tr><th>Serial Number</th><td><code>\(esc(snap.serialNumber.isEmpty ? "N/A" : snap.serialNumber))</code></td></tr>
+              <tr><th>Serial Number</th><td><code>\(esc(maskSerial(snap.serialNumber)))</code></td></tr>
               <tr><th>BSD Identifier &amp; Bus</th><td><code>\(esc(snap.bsdName.isEmpty ? "offline" : snap.bsdName))</code> • \(esc(snap.interconnectType)) (\(esc(snap.linkSpeedFormatted)))</td></tr>
-              <tr><th>Volume Mount &amp; Capacity</th><td>\(snap.isMounted ? "<code>\(esc(snap.mountPoint))</code> (\(esc(snap.filesystemType)), \(snap.isReadOnly ? "Read-Only" : "R/W")) — \(formatBytes(snap.usedBytes)) used / \(formatBytes(snap.freeBytes)) available (Purgeable: \(formatBytes(snap.purgeableBytes)))" : "UNMOUNTED")</td></tr>
+              <tr><th>Volume Mount &amp; Capacity</th><td>\(snap.isMounted ? "<code>\(esc(maskPath(snap.mountPoint)))</code> (\(esc(snap.filesystemType)), \(snap.isReadOnly ? "Read-Only" : "R/W")) — \(formatBytes(snap.usedBytes)) used / \(formatBytes(snap.freeBytes)) available (Purgeable: \(formatBytes(snap.purgeableBytes)))" : "UNMOUNTED")</td></tr>
             </table>
           </div>
           <div class="card">
             <h2>2. NVMe S.M.A.R.T. &amp; Kernel Driver Telemetry</h2>
-            <table>
+            <table class="kv-table">
               <tr><th>Temperature</th><td>\(snap.hasTemperature ? (snap.smartValid ? "\(snap.temperatureCelsius)°C (Peak: \(snap.peakTemperatureCelsius)°C)" : "\(snap.temperatureCelsius)°C (Die Sensor)") : "N/A")</td></tr>
               <tr><th>SSD Wear &amp; Available Spare</th><td>\(snap.smartValid ? "\(snap.lifeRemainingPercent)% Life Remaining (Used: \(snap.percentageUsed)%, Available Spare: \(snap.availableSpare)% / Thresh: \(snap.availableSpareThreshold)%)" : "N/A")</td></tr>
               <tr><th>Lifetime Data Read / Written</th><td>\(snap.smartValid ? String(format: "%.2f TB Written (TBW) / %.2f TB Read", snap.totalTerabytesWritten, snap.totalTerabytesRead) : "N/A")</td></tr>
               <tr><th>Power Cycles / Hours / Unsafe</th><td>\(snap.smartValid ? "Cycles: \(snap.powerCycles) • POH: \(snap.powerOnHours)h • Unsafe Shutdowns: \(snap.unsafeShutdowns)" : "N/A")</td></tr>
               <tr><th>Media &amp; Driver I/O Errors</th><td>Media Errors: \(snap.mediaErrors) • Driver Errors: \(snap.errorsRead) R / \(snap.errorsWritten) W • Retries: \(snap.retriesRead) R / \(snap.retriesWritten) W</td></tr>
-              <tr><th>Active Canary &amp; FS Verification</th><td>Canary: \(snap.canaryOk ? String(format: "PASSED (%.2f ms)", snap.canaryLatencyMs) : "FAILED (\(esc(snap.canaryError)))") • Verify: \(esc(snap.lastVerifyResult))</td></tr>
+              <tr><th>Active Canary &amp; FS Verification</th><td>Canary: \(canarySummaryHTML) • Verify: \(esc(snap.lastVerifyResult))</td></tr>
             </table>
           </div>
           <div class="card">
             <h2>3. Bus Signal Integrity &amp; Endurance Forecasts</h2>
-            <table>
+            <table class="kv-table">
               <tr><th>SMART Source Type</th><td>\(esc(snap.smartSourceTypeFormatted))</td></tr>
               <tr><th>Bus PHY Errors &amp; Resets</th><td>PHY Errors: \(snap.busErrorCount) • Resets: \(snap.busResetCount) • Controller Unresponsive: \(snap.isControllerUnresponsive ? "YES" : "NO")</td></tr>
-              <tr><th>Rolling TBW Forecasts</th><td>7-Day: \(String(format: "%.3f TB/day", snap.rolling7dTerabytesWrittenPerDay)) • 30-Day: \(String(format: "%.3f TB/day", snap.rolling30dTerabytesWrittenPerDay))</td></tr>
+              <tr><th>Rolling TBW Forecasts</th><td>7-Day: \(String(format: "%.3f TB/day", snap.rolling7dTerabytesWrittenPerDay)) • 30-Day: \(String(format: "%.3f TB/day", snap.rolling30dTerabytesWrittenPerDay)) • Est. Life: \(esc(snap.estimatedRemainingLifeFormatted))</td></tr>
               <tr><th>Bounded p95 Operating Metrics</th><td>Write Latency: \(String(format: "%.2f ms", snap.p95WriteLatencyMs)) • Temperature: \(snap.p95TemperatureCelsius)°C</td></tr>
             </table>
           </div>
@@ -490,8 +628,8 @@ final class DiagnosticExporter: @unchecked Sendable {
         """
     }
 
-    func saveDiagnosticReportHTMLToFile(at path: String? = nil, snapshot: DiskHealthSnapshot? = nil) -> String? {
-        let htmlStr = exportDiagnosticReportHTML(snapshot: snapshot)
+    func saveDiagnosticReportHTMLToFile(at path: String? = nil, snapshot: DiskHealthSnapshot? = nil, redact: Bool = false) -> String? {
+        let htmlStr = exportDiagnosticReportHTML(snapshot: snapshot, redact: redact)
         return writeTimestampedReport(
             content: htmlStr,
             explicitPath: path,

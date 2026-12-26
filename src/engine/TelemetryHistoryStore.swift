@@ -45,6 +45,27 @@ struct RollingForecastMetrics: Sendable, Equatable {
     )
 }
 
+/// Supported time ranges for history queries and UI sparklines (v3.5.0+).
+enum HistoryTimeRange: String, CaseIterable, Sendable, Codable {
+    case oneHour = "1h"
+    case twentyFourHours = "24h"
+    case sevenDays = "7d"
+    case thirtyDays = "30d"
+    case ninetyDays = "90d"
+
+    var windowSeconds: TimeInterval {
+        switch self {
+        case .oneHour: return 3600.0
+        case .twentyFourHours: return 86_400.0
+        case .sevenDays: return 7.0 * 86_400.0
+        case .thirtyDays: return 30.0 * 86_400.0
+        case .ninetyDays: return 90.0 * 86_400.0
+        }
+    }
+
+    var displayLabel: String { rawValue }
+}
+
 /// Top-level JSON container stored in `~/.config/disk-health-monitor/history.json`.
 struct TelemetryHistoryContainer: Codable, Sendable, Equatable {
     var pointsByDriveKey: [String: [TelemetryHistoryPoint]] = [:]
@@ -184,6 +205,55 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         }
     }
 
+    /// Preloads 90-day hourly archive buckets on a background queue at startup so hot polling loops never do cold disk I/O under locks.
+    func preloadArchivesAsync(driveKeys: [String]? = nil) {
+        let nowTs = Date().timeIntervalSince1970
+        archivePruneQueue.async { [weak self] in
+            guard let self = self else { return }
+            let keys: [String]
+            if let explicit = driveKeys {
+                keys = explicit
+            } else {
+                self.lock.lock()
+                keys = Array(self.container.pointsByDriveKey.keys)
+                self.lock.unlock()
+            }
+            for key in keys {
+                self.lock.lock()
+                let alreadyLoaded = (self.archiveHourlyByDriveKey[key] != nil)
+                self.lock.unlock()
+                if !alreadyLoaded {
+                    let sanitizedKey = self.sanitizeArchiveKey(key)
+                    let filePath = "\(self.archiveDirectoryPath)/\(sanitizedKey).jsonl"
+                    let buckets = self.parseArchiveBucketsFromDisk(filePath: filePath, nowTs: nowTs)
+                    self.lock.lock()
+                    if self.archiveHourlyByDriveKey[key] == nil {
+                        self.archiveHourlyByDriveKey[key] = buckets
+                    }
+                    self.lock.unlock()
+                }
+            }
+        }
+    }
+
+    /// Returns a chronological array of historical telemetry points for a specific drive within `range`,
+    /// seamlessly merging 90-day hourly archive buckets with high-resolution ring-buffer samples.
+    func series(forDriveKey key: String, range: HistoryTimeRange, nowTs: TimeInterval = Date().timeIntervalSince1970) -> [TelemetryHistoryPoint] {
+        let cutoff = nowTs - range.windowSeconds
+        lock.lock()
+        let inMem = container.pointsByDriveKey[key] ?? []
+        let archive = loadArchiveHistoryLocked(for: key, nowTs: nowTs)
+        lock.unlock()
+
+        if range == .oneHour {
+            return inMem.filter { $0.timestamp >= cutoff && $0.timestamp <= nowTs + 60.0 }
+        }
+        let earliestInMem = inMem.first?.timestamp ?? Double.greatestFiniteMagnitude
+        let older = archive.filter { $0.timestamp >= cutoff && $0.timestamp < earliestInMem }
+        let recent = inMem.filter { $0.timestamp >= cutoff && $0.timestamp <= nowTs + 60.0 }
+        return older + recent
+    }
+
     /// Returns a chronological array of historical telemetry points for a specific drive.
     func points(forDriveKey key: String) -> [TelemetryHistoryPoint] {
         lock.lock()
@@ -191,34 +261,39 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         return container.pointsByDriveKey[key] ?? []
     }
 
-    /// Computes rate-of-change metrics (GB/hour free space drop and 24h TBW burn) for a drive.
+    /// Computes rate-of-change metrics (GB/hour free space drop over last 60m and 24h TBW burn) for a drive.
     func computeRateMetrics(for snapshot: DiskHealthSnapshot) -> HistoryRateMetrics {
+        let nowTs = snapshot.timestamp
         lock.lock()
-        let series = container.pointsByDriveKey[snapshot.driveKey] ?? []
+        let inMem = container.pointsByDriveKey[snapshot.driveKey] ?? []
+        let archive = loadArchiveHistoryLocked(for: snapshot.driveKey, nowTs: nowTs)
         lock.unlock()
 
-        let nowTs = snapshot.timestamp
-
-        // 1. Free Space Drop Rate (GB / hour) over the most recent 1m..6h window (no stale multi-day fallback)
+        // 1. Free Space Drop Rate (GB / hour) over the most recent 1m..60m window (never diluted across 6h)
         var freeSpaceDropGBPerHour = 0.0
-        if snapshot.isMounted, let baselinePoint = series.first(where: { (nowTs - $0.timestamp) <= 6 * 3600 && (nowTs - $0.timestamp) >= 60 }) {
-            let dtHours = (nowTs - baselinePoint.timestamp) / 3600.0
-            if dtHours >= (1.0 / 60.0) && baselinePoint.freeBytes > snapshot.freeBytes {
-                let droppedBytes = Double(baselinePoint.freeBytes - snapshot.freeBytes)
-                let droppedGB = droppedBytes / 1_000_000_000.0
-                freeSpaceDropGBPerHour = droppedGB / dtHours
+        if snapshot.isMounted {
+            let sixtyMinCandidates = inMem.filter { (nowTs - $0.timestamp) <= 3600.0 && (nowTs - $0.timestamp) >= 60.0 }
+            if let baselinePoint = sixtyMinCandidates.first {
+                let dtHours = (nowTs - baselinePoint.timestamp) / 3600.0
+                if dtHours >= (1.0 / 60.0) && baselinePoint.freeBytes > snapshot.freeBytes {
+                    let droppedBytes = Double(baselinePoint.freeBytes - snapshot.freeBytes)
+                    let droppedGB = droppedBytes / 1_000_000_000.0
+                    freeSpaceDropGBPerHour = droppedGB / dtHours
+                }
             }
         }
 
-        // 2. Terabytes Written in Last 24h (require >= 1h window for daily extrapolation to avoid short-burst spikes)
-        var tbw24h = snapshot.dailyTerabytesWritten
-        if snapshot.smartValid, let oldestIn24h = series.first(where: { (nowTs - $0.timestamp) <= 24 * 3600 && (nowTs - $0.timestamp) >= 3600 }) {
-            let dtDays = (nowTs - oldestIn24h.timestamp) / 86400.0
-            if dtDays > 0 && snapshot.totalTerabytesWritten >= oldestIn24h.totalTerabytesWritten {
-                let deltaTB = snapshot.totalTerabytesWritten - oldestIn24h.totalTerabytesWritten
-                let recentRate = deltaTB / dtDays
-                if recentRate > tbw24h {
-                    tbw24h = recentRate
+        // 2. Terabytes Written in Last 24h — merge archive hourly buckets when ring buffer covers < 24h
+        var tbw24h = 0.0
+        if snapshot.smartValid {
+            let earliestInMem = inMem.first?.timestamp ?? Double.greatestFiniteMagnitude
+            let merged24h = archive.filter { (nowTs - $0.timestamp) <= 24 * 3600 && $0.timestamp < earliestInMem }
+                + inMem.filter { (nowTs - $0.timestamp) <= 24 * 3600 }
+            if let oldestIn24h = merged24h.first(where: { (nowTs - $0.timestamp) <= 24 * 3600 && (nowTs - $0.timestamp) >= 3600 && $0.totalTerabytesWritten > 0 }) {
+                let dtDays = (nowTs - oldestIn24h.timestamp) / 86400.0
+                if dtDays > 0 && snapshot.totalTerabytesWritten >= oldestIn24h.totalTerabytesWritten {
+                    let deltaTB = snapshot.totalTerabytesWritten - oldestIn24h.totalTerabytesWritten
+                    tbw24h = deltaTB / dtDays
                 }
             }
         }
@@ -367,6 +442,22 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         return lines
     }
 
+    private func parseArchiveBucketsFromDisk(filePath: String, nowTs: TimeInterval) -> [TelemetryHistoryPoint] {
+        let cutoffTs = nowTs - (90.0 * 86400.0)
+        let rawLines = Self.readArchiveLinesLossy(atPath: filePath)
+        guard !rawLines.isEmpty else { return [] }
+
+        let decoder = JSONDecoder()
+        var byHour: [Int64: TelemetryHistoryPoint] = [:]
+        for lineData in rawLines {
+            guard let point = try? decoder.decode(TelemetryHistoryPoint.self, from: lineData),
+                  point.timestamp >= cutoffTs else { continue }
+            let bucket = Int64(point.timestamp / 3600.0)
+            byHour[bucket] = point
+        }
+        return byHour.values.sorted { $0.timestamp < $1.timestamp }
+    }
+
     private func loadArchiveHistoryLocked(for driveKey: String, nowTs: TimeInterval) -> [TelemetryHistoryPoint] {
         let cutoffTs = nowTs - (90.0 * 86400.0)
         if var cached = archiveHourlyByDriveKey[driveKey] {
@@ -378,23 +469,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         }
         let sanitizedKey = sanitizeArchiveKey(driveKey)
         let filePath = "\(archiveDirectoryPath)/\(sanitizedKey).jsonl"
-        let rawLines = Self.readArchiveLinesLossy(atPath: filePath)
-        guard !rawLines.isEmpty else {
-            archiveHourlyByDriveKey[driveKey] = []
-            return []
-        }
-
-        let decoder = JSONDecoder()
-        var byHour: [Int64: TelemetryHistoryPoint] = [:]
-
-        for lineData in rawLines {
-            guard let point = try? decoder.decode(TelemetryHistoryPoint.self, from: lineData),
-                  point.timestamp >= cutoffTs else { continue }
-            let bucket = Int64(point.timestamp / 3600.0)
-            byHour[bucket] = point
-        }
-
-        let sorted = byHour.values.sorted { $0.timestamp < $1.timestamp }
+        let sorted = parseArchiveBucketsFromDisk(filePath: filePath, nowTs: nowTs)
         archiveHourlyByDriveKey[driveKey] = sorted
         return sorted
     }

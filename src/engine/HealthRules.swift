@@ -625,15 +625,8 @@ struct HostThermalAndVerifyRule: HealthRule {
     func evaluate(context: HealthEvaluationContext) -> HealthRuleOutcome {
         var outcome = HealthRuleOutcome()
 
-        // Scope host CPU thermal throttling warning to internal system drives so external USB/TB drives
-        // are not penalized or alerted across a multi-disk fleet for an internal Mac thermal event.
-        if context.hardware.isInternal {
-            let (thermalIssue, thermalPenalty) = HostThermalAndVerifyRule.evaluateHostThermal(thermalState: context.hostThermalState)
-            if let issue = thermalIssue {
-                outcome.issues.append(issue)
-                outcome.scorePenalty += thermalPenalty
-            }
-        }
+        // Note: HOST_THERMAL_CRITICAL is evaluated once at the fleet level by FleetHealthRulePipeline
+        // so multi-drive Macs do not duplicate host CPU thermal warnings on every drive.
 
         if !context.driveState.lastVerifyOk {
             if VolumeVerifierService.isNonCorruptionVerifyFailure(context.driveState.lastVerifyResult) {
@@ -785,6 +778,68 @@ struct DamagedExtentsRule: HealthRule {
         }
 
         return outcome
+    }
+}
+
+// MARK: - Fleet-Level Health Rules (v3.5.0: Host Thermal & Time Machine Freshness)
+
+struct FleetHealthRulePipeline: Sendable {
+    private static let failingMediaIssueCodes: Set<String> = [
+        "SPARE_WARNING",
+        "SPARE_CRITICAL",
+        "MEDIA_ERRORS",
+        "SURFACE_READ_ERRORS",
+        "ATA_REALLOCATED_SECTORS",
+        "ATA_PENDING_SECTORS",
+        "ATA_UNCORRECTABLE_SECTORS",
+        "ATA_SMART_THRESHOLD_EXCEEDED"
+    ]
+
+    static func evaluateFleetIssues(
+        disks: [DiskHealthSnapshot],
+        hostThermalState: ProcessInfo.ThermalState,
+        timeMachineStatus: TimeMachineStatus?,
+        config: DiskHealthConfig
+    ) -> [HealthIssue] {
+        var issues: [HealthIssue] = []
+
+        if let thermalIssue = HostThermalAndVerifyRule.evaluateHostThermal(thermalState: hostThermalState).issue {
+            issues.append(thermalIssue)
+        }
+
+        if config.timeMachineStaleWarningHours > 0,
+           let tm = timeMachineStatus,
+           tm.isConfigured {
+            let thresholdHours = Double(config.timeMachineStaleWarningHours)
+            let isStale: Bool
+            let staleSummary: String
+            if let age = tm.ageHours {
+                isStale = age >= thresholdHours
+                let days = age / 24.0
+                staleSummary = days >= 1.0
+                    ? String(format: "Last Time Machine backup was %.1f days (%.0fh) ago (threshold: %dh).", days, age, config.timeMachineStaleWarningHours)
+                    : String(format: "Last Time Machine backup was %.1f hours ago (threshold: %dh).", age, config.timeMachineStaleWarningHours)
+            } else {
+                isStale = true
+                staleSummary = tm.errorMessage ?? "Time Machine is configured (\(tm.destinationNames.joined(separator: ", "))) but no completed backup timestamp could be verified."
+            }
+
+            if isStale {
+                let anyDriveFailing = disks.contains { snap in
+                    snap.issues.contains { failingMediaIssueCodes.contains($0.code) }
+                }
+                issues.append(HealthIssue(
+                    code: "TM_BACKUP_STALE",
+                    severity: anyDriveFailing ? .critical : .warning,
+                    title: anyDriveFailing ? "Time Machine Backup Stale While Drive Degrading" : "Time Machine Backup Overdue",
+                    detail: anyDriveFailing
+                        ? "\(staleSummary) Escalated to CRITICAL because at least one monitored drive reports active media/spare degradation."
+                        : staleSummary
+                ))
+            }
+        }
+
+        return issues
     }
 }
 

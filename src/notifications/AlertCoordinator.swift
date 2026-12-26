@@ -340,29 +340,97 @@ final class AlertCoordinator: @unchecked Sendable {
             forceDryRun: false
         )
 
-        if state.dailySummaryEnabled {
-            let digestScopedKey = "\(driveKey):DAILY_DIGEST"
-            let lastDigestTs = state.lastAlertTimestampByCode[digestScopedKey] ?? 0
-            if lastDigestTs == 0 {
-                state.lastAlertTimestampByCode[digestScopedKey] = nowTs
-                if state.lastDailySummaryDate.isEmpty {
-                    state.lastDailySummaryDate = dailyDigestDateFormatter.string(from: Date(timeIntervalSince1970: nowTs))
+        return plannedRules
+    }
+
+    /// Determines whether the consolidated daily fleet digest is due at `nowTs`.
+    static func shouldSendDailyDigest(state: DiskPersistentState, config cfg: DiskHealthConfig, nowTs: TimeInterval) -> Bool {
+        guard state.dailySummaryEnabled else { return false }
+        let nowDate = Date(timeIntervalSince1970: nowTs)
+        let currentHour = Calendar.current.component(.hour, from: nowDate)
+        guard currentHour >= cfg.dailyDigestHour else { return false }
+        let todayStr = dailyDigestDateFormatter.string(from: nowDate)
+        return state.lastDailySummaryDate != todayStr
+    }
+
+    /// Evaluates fleet-level alerts (HOST_THERMAL_CRITICAL, TM_BACKUP_STALE) and dispatches ONE consolidated
+    /// Daily Fleet Digest across Telegram, Webhook, and Alert Script when due.
+    func processFleetAlertsAndDigestLocked(
+        multiSnapshot: MultiDiskHealthSnapshot,
+        state: inout DiskPersistentState,
+        config cfg: DiskHealthConfig,
+        nowTs: TimeInterval
+    ) {
+        let group = self.notificationGroup
+        let cooldown = cfg.alertCooldownSeconds
+        let representativeSnap = multiSnapshot.primarySnapshot ?? multiSnapshot.disks.first
+
+        // 1. Fleet-level issues (deduplicated once across entire host/fleet)
+        if !multiSnapshot.fleetIssues.isEmpty {
+            var dueFleetIssues: [HealthIssue] = []
+            for issue in multiSnapshot.fleetIssues {
+                if Self.isIssueSnoozed(driveKey: "fleet", issueCode: issue.code, in: state, nowTs: nowTs) {
+                    continue
                 }
-            } else if (nowTs - lastDigestTs) >= 20 * 3600 {
-                let nowDate = Date(timeIntervalSince1970: nowTs)
-                if Calendar.current.component(.hour, from: nowDate) >= 9 {
-                    state.lastDailySummaryDate = dailyDigestDateFormatter.string(from: nowDate)
-                    state.lastAlertTimestampByCode[digestScopedKey] = nowTs
-                    let msg = TelegramNotifier.shared.formatReportHTML(snapshot: snapshot, title: "\(snapshot.productName) Daily Health Digest")
+                let key = "fleet:\(issue.code)"
+                let lastSent = state.lastAlertTimestampByCode[key] ?? 0
+                if (nowTs - lastSent) >= cooldown {
+                    state.lastAlertTimestampByCode[key] = nowTs
+                    dueFleetIssues.append(issue)
+                }
+            }
+            if !dueFleetIssues.isEmpty {
+                let isCrit = dueFleetIssues.contains { $0.severity == .critical }
+                let alertTitle = isCrit ? "Fleet Health CRITICAL Alert" : "Fleet Health Warning"
+                let body = dueFleetIssues.map { "• \($0.title): \($0.detail)" }.joined(separator: "\n")
+                ConfigManager.shared.log("Fleet alert triggered: \(alertTitle) — \(dueFleetIssues.map(\.code).joined(separator: ", "))")
+
+                if cfg.enableNativeNotifications {
                     group.enter()
-                    TelegramNotifier.shared.sendMessageAsync(htmlText: msg, disableNotification: true) { _ in
+                    MacOSNotifier.shared.postNotification(
+                        title: alertTitle,
+                        subtitle: "Fleet Status: \(multiSnapshot.overallSeverity.rawValue)",
+                        body: body,
+                        identifier: "disk-health-fleet-alert",
+                        isCritical: isCrit,
+                        playSound: true,
+                        driveKey: "fleet",
+                        issueCode: dueFleetIssues.first?.code
+                    ) {
                         group.leave()
                     }
+                }
+                let html = TelegramNotifier.shared.formatFleetDigestHTML(multiSnapshot: multiSnapshot, title: alertTitle)
+                if !ConfigManager.shared.resolvedTelegramBotToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    dispatchTelegramAsync(htmlText: html, disableNotification: !isCrit)
+                }
+                if let rep = representativeSnap {
+                    if !ConfigManager.shared.resolvedWebhookUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        dispatchWebhookAsync(snapshot: rep, title: alertTitle, eventType: "fleet_alert")
+                    }
+                    executeAlertScriptAsync(snapshot: rep, title: alertTitle, eventType: "fleet_alert")
                 }
             }
         }
 
-        return plannedRules
+        // 2. Consolidated single Fleet Daily Digest across all configured channels
+        if Self.shouldSendDailyDigest(state: state, config: cfg, nowTs: nowTs) {
+            let todayStr = dailyDigestDateFormatter.string(from: Date(timeIntervalSince1970: nowTs))
+            state.lastDailySummaryDate = todayStr
+            state.lastAlertTimestampByCode["fleet:DAILY_DIGEST"] = nowTs
+
+            let digestTitle = "Disk Health Monitor — Daily Fleet Digest"
+            let html = TelegramNotifier.shared.formatFleetDigestHTML(multiSnapshot: multiSnapshot, title: digestTitle)
+            if !ConfigManager.shared.resolvedTelegramBotToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                dispatchTelegramAsync(htmlText: html, disableNotification: true)
+            }
+            if let rep = representativeSnap {
+                if !ConfigManager.shared.resolvedWebhookUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    dispatchWebhookAsync(snapshot: rep, title: digestTitle, eventType: "daily_digest")
+                }
+                executeAlertScriptAsync(snapshot: rep, title: digestTitle, eventType: "daily_digest")
+            }
+        }
     }
 
     static func makeCleanAlertScriptEnvironment(snapshot: DiskHealthSnapshot, title: String, eventType: String) -> [String: String] {

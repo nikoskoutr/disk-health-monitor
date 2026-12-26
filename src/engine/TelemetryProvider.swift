@@ -63,6 +63,9 @@ protocol DiskTelemetryProvider: Sendable {
 
     /// Enumerates APFS container capacity and role metrics for the volume at `mountPath`.
     func inspectApfsContainer(mountPath: String) -> ApfsContainerFleetMetrics?
+
+    /// Inspects macOS Time Machine backup configuration and freshness (cached).
+    func inspectTimeMachineStatus() -> TimeMachineStatus?
 }
 
 extension DiskTelemetryProvider {
@@ -80,6 +83,10 @@ extension DiskTelemetryProvider {
 
     func inspectApfsContainer(mountPath: String) -> ApfsContainerFleetMetrics? {
         return IOKitTelemetryProvider.shared.inspectApfsContainer(mountPath: mountPath)
+    }
+
+    func inspectTimeMachineStatus() -> TimeMachineStatus? {
+        return IOKitTelemetryProvider.shared.inspectTimeMachineStatus()
     }
 }
 
@@ -252,6 +259,10 @@ struct IOKitTelemetryProvider: DiskTelemetryProvider {
             volumes: vols
         )
     }
+
+    func inspectTimeMachineStatus() -> TimeMachineStatus? {
+        return TimeMachineMonitorService.shared.inspectStatus()
+    }
 }
 
 final class MockTelemetryProvider: DiskTelemetryProvider, @unchecked Sendable {
@@ -362,5 +373,13 @@ final class MockTelemetryProvider: DiskTelemetryProvider, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return apfsContainerByMount[mountPath]
+    }
+
+    var mockTimeMachineStatus: TimeMachineStatus? = nil
+
+    func inspectTimeMachineStatus() -> TimeMachineStatus? {
+        lock.lock()
+        defer { lock.unlock() }
+        return mockTimeMachineStatus
     }
 }

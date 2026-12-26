@@ -220,7 +220,7 @@ final class ActionRuleEngine: @unchecked Sendable {
             return (ok, String(format: "Available Spare %.0f%% %@ %.0f%%", actual, op.rawValue, targetVal))
 
         case .dailyTerabytesWritten:
-            let actual = max(snapshot.dailyTerabytesWritten, historyRates.terabytesWrittenLast24h)
+            let actual = historyRates.terabytesWrittenLast24h > 0 ? historyRates.terabytesWrittenLast24h : snapshot.dailyTerabytesWritten
             let ok = op.evaluate(actual, targetVal)
             return (ok, String(format: "24h Write Rate %.2f TB/day %@ %.2f TB/day", actual, op.rawValue, targetVal))
 

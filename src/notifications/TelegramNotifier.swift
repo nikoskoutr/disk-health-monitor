@@ -211,7 +211,8 @@ final class TelegramNotifier {
             .replacingOccurrences(of: ">", with: "&gt;")
     }
 
-    func formatReportHTML(snapshot: DiskHealthSnapshot, title: String) -> String {
+    func formatReportHTML(snapshot: DiskHealthSnapshot, title: String, redactSerials: Bool? = nil) -> String {
+        let shouldRedactSerial = redactSerials ?? ConfigManager.shared.currentConfig.redactSerialsInExternalAlerts
         let statusLine = "\(snapshot.overallSeverity.emoji) <b>\(escapeHTML(title))</b>"
         let mountState = snapshot.isMounted
             ? "✅ Mounted (<code>\(escapeHTML(snapshot.mountPoint))</code>, \(snapshot.isReadOnly ? "⚠️ READ-ONLY" : "R/W"))"
@@ -239,13 +240,18 @@ final class TelegramNotifier {
             ? "POH: \(snapshot.powerOnHours)h | Cycles: \(snapshot.powerCycles) | Unsafe: \(snapshot.unsafeShutdowns) | Media Err: \(snapshot.mediaErrors)"
             : "N/A"
         let canaryStr: String
-        if snapshot.canaryOk {
+        switch snapshot.canaryStatus {
+        case .ok:
             canaryStr = String(format: "✅ OK (%.2f ms)", snapshot.canaryLatencyMs)
-        } else if snapshot.canaryError == "Canary disabled" || snapshot.canaryError == "Volume not mounted" {
-            canaryStr = "⚪️ Disabled"
-        } else {
+        case .fallbackReadDir:
+            canaryStr = String(format: "✅ Read-Only Dir Probe (%.2f ms)", snapshot.canaryLatencyMs)
+        case .disabled, .skippedReadOnly, .skippedSleep, .skippedRotational:
+            canaryStr = "⚪️ \(escapeHTML(snapshot.canaryStatus.displayLabel))"
+        case .failed:
             canaryStr = "❌ FAILED (\(escapeHTML(snapshot.canaryError)))"
         }
+
+        let serialDisplay = shouldRedactSerial ? "[REDACTED]" : (snapshot.serialNumber.isEmpty ? "N/A" : snapshot.serialNumber)
 
         var lines: [String] = [
             statusLine,
@@ -253,7 +259,7 @@ final class TelegramNotifier {
             "• <b>Status:</b> \(snapshot.overallSeverity.rawValue) (Score: \(snapshot.healthScore)/100)",
             "• <b>Device:</b> \(escapeHTML(snapshot.vendorName)) \(escapeHTML(snapshot.productName)) (<code>\(escapeHTML(snapshot.bsdName.isEmpty ? "offline" : snapshot.bsdName))</code>)",
             "• <b>Bus / Link:</b> \(escapeHTML(snapshot.interconnectType)) • \(escapeHTML(snapshot.linkSpeedFormatted))",
-            "• <b>Serial:</b> <code>\(escapeHTML(snapshot.serialNumber.isEmpty ? "N/A" : snapshot.serialNumber))</code>",
+            "• <b>Serial:</b> <code>\(escapeHTML(serialDisplay))</code>",
             "• <b>Volume:</b> \(mountState)",
             "• <b>Capacity:</b> \(capacityLine)",
             "• <b>Temperature:</b> \(smartTemp)",
@@ -273,6 +279,39 @@ final class TelegramNotifier {
             }
         }
 
+        return lines.joined(separator: "\n")
+    }
+
+    func formatFleetDigestHTML(multiSnapshot: MultiDiskHealthSnapshot, title: String = "Disk Health Monitor — Daily Fleet Digest", redactSerials: Bool? = nil) -> String {
+        let shouldRedact = redactSerials ?? ConfigManager.shared.currentConfig.redactSerialsInExternalAlerts
+        var lines: [String] = [
+            "\(multiSnapshot.overallSeverity.emoji) <b>\(escapeHTML(title))</b>",
+            "━━━━━━━━━━━━━━━━━━━━",
+            "• <b>Fleet Status:</b> \(multiSnapshot.overallSeverity.rawValue) • Worst Score: \(multiSnapshot.worstHealthScore)/100 • Avg: \(multiSnapshot.averageHealthScore)/100",
+            "• <b>Drives Monitored:</b> \(multiSnapshot.disks.count) • Active Findings: \(multiSnapshot.totalIssuesCount)"
+        ]
+        if let tm = multiSnapshot.timeMachineStatus, tm.isConfigured {
+            let tmAge = tm.ageHours.map { String(format: "%.1fh ago", $0) } ?? "Unknown"
+            lines.append("• <b>Time Machine:</b> \(escapeHTML(tm.destinationNames.joined(separator: ", "))) (Last backup: \(tmAge))")
+        }
+        lines.append("")
+        for d in multiSnapshot.disks {
+            let tempStr = d.hasTemperature ? "\(d.temperatureCelsius)°C" : "N/A"
+            let wearStr = d.smartValid ? "\(d.lifeRemainingPercent)% life" : "No SMART"
+            let freeStr = d.isMounted ? "\(formatBytes(d.freeBytes)) free" : "Unmounted"
+            let serTag = shouldRedact || d.serialNumber.isEmpty ? "" : " • <code>\(escapeHTML(d.serialNumber))</code>"
+            lines.append("\(d.overallSeverity.emoji) <b>\(escapeHTML(d.productName))</b> (<code>\(escapeHTML(d.bsdName))</code>\(serTag)) — Score \(d.healthScore) • \(tempStr) • \(wearStr) • \(freeStr)")
+            for issue in d.issues {
+                lines.append("   └ \(issue.severity.emoji) <b>\(escapeHTML(issue.title))</b>")
+            }
+        }
+        if !multiSnapshot.fleetIssues.isEmpty {
+            lines.append("")
+            lines.append("⚠️ <b>Fleet-Level Findings:</b>")
+            for issue in multiSnapshot.fleetIssues {
+                lines.append("  \(issue.severity.emoji) <b>\(escapeHTML(issue.title)):</b> \(escapeHTML(issue.detail))")
+            }
+        }
         return lines.joined(separator: "\n")
     }
 }

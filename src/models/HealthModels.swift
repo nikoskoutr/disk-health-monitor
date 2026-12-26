@@ -422,6 +422,7 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
     var ataUncorrectableSectors: UInt64 = 0
     var ataThresholdExceeded: Bool = false
     var canaryStatus: CanaryStatus = .ok
+    var firstSeenTimestamp: TimeInterval = 0
 
     init(
         timestamp: TimeInterval,
@@ -693,6 +694,7 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         } else {
             canaryStatus = .failed
         }
+        firstSeenTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .firstSeenTimestamp) ?? 0
     }
 
     var hasTemperature: Bool {
@@ -719,6 +721,24 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         if percentageUsed >= 100 {
             return "Depleted (< 1% left)"
         }
+        let formatDays: (Double) -> String = { remainingDays in
+            if remainingDays >= 3650 {
+                return "> 10 Years"
+            } else if remainingDays >= 365 {
+                return String(format: "~%.1f Years", remainingDays / 365.25)
+            } else if remainingDays >= 30 {
+                return String(format: "~%.0f Months", remainingDays / 30.44)
+            } else {
+                return String(format: "~%.0f Days", max(1.0, remainingDays))
+            }
+        }
+        let calendarAgeDays = firstSeenTimestamp > 0 ? max(0.0, (timestamp - firstSeenTimestamp) / 86400.0) : 0.0
+        if calendarAgeDays >= 7.0 && rolling30dTerabytesWrittenPerDay > 0.0001 && percentageUsed > 0 && totalTerabytesWritten > 0 {
+            let tbwPerPercent = totalTerabytesWritten / Double(percentageUsed)
+            let remainingTBW = tbwPerPercent * Double(max(0, 100 - Int(percentageUsed)))
+            let remainingCalendarDays = remainingTBW / rolling30dTerabytesWrittenPerDay
+            return formatDays(remainingCalendarDays)
+        }
         guard powerOnHours >= 24 else {
             return "Calibrating (< 24h POH)"
         }
@@ -728,15 +748,8 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         }
         let daysPerPercent = activeDays / Double(percentageUsed)
         let remainingDays = daysPerPercent * Double(max(0, 100 - Int(percentageUsed)))
-        if remainingDays >= 3650 {
-            return "> 10 Years"
-        } else if remainingDays >= 365 {
-            return String(format: "~%.1f Years", remainingDays / 365.25)
-        } else if remainingDays >= 30 {
-            return String(format: "~%.0f Months", remainingDays / 30.44)
-        } else {
-            return String(format: "~%.0f Days", max(1.0, remainingDays))
-        }
+        let base = formatDays(remainingDays)
+        return calendarAgeDays < 7.0 ? "\(base) (per powered-on day)" : base
     }
 }
 
@@ -913,6 +926,31 @@ extension DiskHealthSnapshot: Identifiable {
     }
 }
 
+struct TimeMachineStatus: Codable, Sendable, Equatable {
+    var isConfigured: Bool
+    var destinationNames: [String]
+    var latestBackupTimestamp: TimeInterval?
+    var ageHours: Double?
+    var lastCheckedTimestamp: TimeInterval
+    var errorMessage: String? = nil
+
+    init(
+        isConfigured: Bool = false,
+        destinationNames: [String] = [],
+        latestBackupTimestamp: TimeInterval? = nil,
+        ageHours: Double? = nil,
+        lastCheckedTimestamp: TimeInterval = 0,
+        errorMessage: String? = nil
+    ) {
+        self.isConfigured = isConfigured
+        self.destinationNames = destinationNames
+        self.latestBackupTimestamp = latestBackupTimestamp
+        self.ageHours = ageHours
+        self.lastCheckedTimestamp = lastCheckedTimestamp
+        self.errorMessage = errorMessage
+    }
+}
+
 struct MultiDiskHealthSnapshot: Codable, Sendable, Equatable {
     let timestamp: TimeInterval
     let formattedTime: String
@@ -922,6 +960,14 @@ struct MultiDiskHealthSnapshot: Codable, Sendable, Equatable {
     let averageHealthScore: Int
     let totalIssuesCount: Int
     let disks: [DiskHealthSnapshot]
+    var fleetIssues: [HealthIssue] = []
+    var timeMachineStatus: TimeMachineStatus? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case timestamp, formattedTime, formattedShortTime
+        case overallSeverity, worstHealthScore, averageHealthScore, totalIssuesCount
+        case disks, fleetIssues, timeMachineStatus
+    }
 
     init(
         timestamp: TimeInterval,
@@ -931,7 +977,9 @@ struct MultiDiskHealthSnapshot: Codable, Sendable, Equatable {
         worstHealthScore: Int,
         averageHealthScore: Int,
         totalIssuesCount: Int,
-        disks: [DiskHealthSnapshot]
+        disks: [DiskHealthSnapshot],
+        fleetIssues: [HealthIssue] = [],
+        timeMachineStatus: TimeMachineStatus? = nil
     ) {
         self.timestamp = timestamp
         self.formattedTime = formattedTime
@@ -941,6 +989,22 @@ struct MultiDiskHealthSnapshot: Codable, Sendable, Equatable {
         self.averageHealthScore = averageHealthScore
         self.totalIssuesCount = totalIssuesCount
         self.disks = disks
+        self.fleetIssues = fleetIssues
+        self.timeMachineStatus = timeMachineStatus
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        timestamp = try c.decode(TimeInterval.self, forKey: .timestamp)
+        formattedTime = try c.decode(String.self, forKey: .formattedTime)
+        formattedShortTime = try c.decode(String.self, forKey: .formattedShortTime)
+        overallSeverity = try c.decode(HealthSeverity.self, forKey: .overallSeverity)
+        worstHealthScore = try c.decode(Int.self, forKey: .worstHealthScore)
+        averageHealthScore = try c.decode(Int.self, forKey: .averageHealthScore)
+        totalIssuesCount = try c.decode(Int.self, forKey: .totalIssuesCount)
+        disks = try c.decode([DiskHealthSnapshot].self, forKey: .disks)
+        fleetIssues = try c.decodeIfPresent([HealthIssue].self, forKey: .fleetIssues) ?? []
+        timeMachineStatus = try c.decodeIfPresent(TimeMachineStatus.self, forKey: .timeMachineStatus)
     }
 
     var primarySnapshot: DiskHealthSnapshot? {
