@@ -3214,6 +3214,66 @@ func runHealthRulesTests() {
         let redactedResp = OpenMetricsServer.shared.routeRequest("GET /status.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
         assertTrue(redactedResp.contains("\"smartFreshness\" : \"cached\"") && redactedResp.contains("\"smartAgeSeconds\" : 1"), "Redacted /status.json must preserve smartFreshness and smartAgeSeconds")
 
+        // 81m. <15s Swift transient recovery preserves SATA/ATA SMART faults, temp thresholds, and protocolType
+        var ataLiveHw = makeMockDiskHardwareMetrics(
+            found: true,
+            bsdName: "disk81",
+            serialNumber: serial81,
+            productName: "AgeTestATA",
+            isInternal: false,
+            smartValid: true,
+            temperatureCelsius: 46,
+            availableSpare: 100,
+            percentageUsed: 12,
+            powerOnHours: 240,
+            unsafeShutdowns: 2,
+            mediaErrors: 0
+        )
+        ataLiveHw.smartSourceType = 2
+        ataLiveHw.smartFromCache = false
+        ataLiveHw.smartReadUptimeNs = baseNs + 700 * secNs
+        ataLiveHw.smartSampleAgeNs = 0
+        ataLiveHw.temperatureValid = true
+        ataLiveHw.warningTempThresholdC = 65
+        ataLiveHw.criticalTempThresholdC = 75
+        ataLiveHw.ataReallocatedSectors = 12
+        ataLiveHw.ataPendingSectors = 3
+        ataLiveHw.ataUncorrectableSectors = 1
+        ataLiveHw.ataThresholdExceeded = true
+        copyStringToTuple("ATA", &ataLiveHw.protocolType)
+        copyStringToTuple(uuid81, &ataLiveHw.mediaUUID)
+
+        var ataFailedHw = failedHw
+        ataFailedHw.productName = ataLiveHw.productName
+        ataFailedHw.warningTempThresholdC = 0
+        ataFailedHw.criticalTempThresholdC = 0
+        ataFailedHw.ataReallocatedSectors = 0
+        ataFailedHw.ataPendingSectors = 0
+        ataFailedHw.ataUncorrectableSectors = 0
+        ataFailedHw.ataThresholdExceeded = false
+        copyStringToTuple("", &ataFailedHw.protocolType)
+
+        mock.allDevices = [ataLiveHw]
+        mock.hardwareMetricsByQuery[mount81] = ataLiveHw
+        let ataLiveSnap = monitor.evaluateHealthAt(nowTs: baseTs + 700.0, uptimeNs: baseNs + 700 * secNs, telemetryProvider: mock)
+        assertTrue(ataLiveSnap.smartValid && ataLiveSnap.ataReallocatedSectors == 12 && ataLiveSnap.ataThresholdExceeded, "Live ATA sample must record fault counters")
+
+        mock.allDevices = [ataFailedHw]
+        mock.hardwareMetricsByQuery[mount81] = ataFailedHw
+        let ataRecoveredSnap = monitor.evaluateHealthAt(nowTs: baseTs + 710.0, uptimeNs: baseNs + 710 * secNs, telemetryProvider: mock)
+        assertTrue(ataRecoveredSnap.smartValid && ataRecoveredSnap.smartFreshness == .cached, "10s Swift fallback must recover ATA sample")
+        assertTrue(ataRecoveredSnap.ataReallocatedSectors == 12, "Swift recovery must preserve ataReallocatedSectors")
+        assertTrue(ataRecoveredSnap.ataPendingSectors == 3, "Swift recovery must preserve ataPendingSectors")
+        assertTrue(ataRecoveredSnap.ataUncorrectableSectors == 1, "Swift recovery must preserve ataUncorrectableSectors")
+        assertTrue(ataRecoveredSnap.ataThresholdExceeded, "Swift recovery must preserve ataThresholdExceeded")
+        assertTrue(ataRecoveredSnap.warningTempThresholdC == 65, "Swift recovery must preserve warningTempThresholdC")
+        assertTrue(ataRecoveredSnap.criticalTempThresholdC == 75, "Swift recovery must preserve criticalTempThresholdC")
+        assertTrue(ataRecoveredSnap.protocolType == "ATA", "Swift recovery must preserve protocolType (got '\(ataRecoveredSnap.protocolType)')")
+
+        let ataExpiredSnap = monitor.evaluateHealthAt(nowTs: baseTs + 716.0, uptimeNs: baseNs + 716 * secNs, telemetryProvider: mock)
+        assertTrue(!ataExpiredSnap.smartValid && ataExpiredSnap.smartFreshness == .unavailable, "Expired ATA fallback must report unavailable")
+        assertTrue(ataExpiredSnap.ataReallocatedSectors == 0 && !ataExpiredSnap.ataThresholdExceeded, "Expired ATA fallback must not retain stale ATA fault counters")
+
         print("  [OK] Actual SMART sample age, freshness, invalidation, HID visibility, trend exclusion & metrics verified")
     }
     testNoFreshnessExtension()

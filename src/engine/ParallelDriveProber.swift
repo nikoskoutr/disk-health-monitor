@@ -109,6 +109,21 @@ final class ParallelDriveProber: @unchecked Sendable {
         lock.unlock()
     }
 
+    private final class ProbeAttemptState: @unchecked Sendable {
+        // Guarded exclusively by ParallelDriveProber.lock
+        var acquiredSlot: Bool = false
+        var releasedSlot: Bool = false
+        var countedAsLeak: Bool = false
+        var workFinished: Bool = false
+        var abortedBeforeStart: Bool = false
+    }
+
+    func leakedWorkerCountForTesting() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return leakedWorkerCount
+    }
+
     /// Probes all targets concurrently up to `timeoutSeconds` per target.
     /// Any target exceeding the deadline returns an unresponsive placeholder while remaining
     /// targets complete cleanly within the timeout envelope.
@@ -125,8 +140,9 @@ final class ParallelDriveProber: @unchecked Sendable {
         let resultBox = LockedProbeResults()
         let isDarkWake = telemetry.isDarkWakeActive()
         let wallNow = Date().timeIntervalSince1970
+        let overallDeadline = DispatchTime.now() + timeoutSeconds
 
-        var pendingGroups: [(DriveProbeTarget, UInt64, DispatchGroup, LockedFlag, LockedFlag, LockedFlag)] = []
+        var pendingGroups: [(DriveProbeTarget, UInt64, DispatchGroup, LockedFlag, ProbeAttemptState)] = []
         pendingGroups.reserveCapacity(targets.count)
 
         for target in targets {
@@ -177,25 +193,31 @@ final class ParallelDriveProber: @unchecked Sendable {
 
             let group = DispatchGroup()
             let didTimeOut = LockedFlag()
-            let acquiredSlot = LockedFlag()
-            let releasedSlot = LockedFlag()
+            let attempt = ProbeAttemptState()
             group.enter()
-            pendingGroups.append((target, probeGen, group, didTimeOut, acquiredSlot, releasedSlot))
+            pendingGroups.append((target, probeGen, group, didTimeOut, attempt))
 
             let workBlock: @Sendable () -> Void = { [weak self] in
                 defer {
-                    if !mountKey.isEmpty {
-                        self?.lock.lock()
-                        if self?.inFlightStateByMount[mountKey]?.gen == probeGen {
-                            self?.inFlightStateByMount.removeValue(forKey: mountKey)
+                    var shouldSignal = false
+                    if let self = self {
+                        self.lock.lock()
+                        attempt.workFinished = true
+                        if !mountKey.isEmpty && self.inFlightStateByMount[mountKey]?.gen == probeGen {
+                            self.inFlightStateByMount.removeValue(forKey: mountKey)
                         }
-                        if didTimeOut.get(), !neverQuarantine {
-                            self?.leakedWorkerCount = max(0, (self?.leakedWorkerCount ?? 1) - 1)
+                        if !neverQuarantine && attempt.countedAsLeak {
+                            attempt.countedAsLeak = false
+                            self.leakedWorkerCount = max(0, self.leakedWorkerCount - 1)
                         }
-                        self?.lock.unlock()
-                    }
-                    if !neverQuarantine && acquiredSlot.get() && !releasedSlot.getAndSet(true) {
-                        self?.healthyExternalSemaphore.signal()
+                        if !neverQuarantine && attempt.acquiredSlot && !attempt.releasedSlot {
+                            attempt.releasedSlot = true
+                            shouldSignal = true
+                        }
+                        self.lock.unlock()
+                        if shouldSignal {
+                            self.healthyExternalSemaphore.signal()
+                        }
                     }
                     group.leave()
                 }
@@ -277,33 +299,98 @@ final class ParallelDriveProber: @unchecked Sendable {
                         group.leave()
                         return
                     }
-                    let waitStatus = self.healthyExternalSemaphore.wait(timeout: .now() + timeoutSeconds)
+                    let waitStatus = self.healthyExternalSemaphore.wait(timeout: overallDeadline)
                     if waitStatus == .timedOut {
-                        if !mountKey.isEmpty {
-                            self.lock.lock()
-                            if self.inFlightStateByMount[mountKey]?.gen == probeGen {
-                                self.inFlightStateByMount.removeValue(forKey: mountKey)
-                            }
-                            self.lock.unlock()
+                        var cachedFs: FilesystemMountMetrics? = nil
+                        self.lock.lock()
+                        attempt.workFinished = true
+                        cachedFs = self.lastKnownFsByMount[mountKey]
+                        if !mountKey.isEmpty && self.inFlightStateByMount[mountKey]?.gen == probeGen {
+                            self.inFlightStateByMount.removeValue(forKey: mountKey)
                         }
+                        self.lock.unlock()
+                        let fallbackFs = cachedFs ?? FilesystemMountMetrics(
+                            isMounted: !target.mountPath.isEmpty,
+                            mountPoint: target.mountPath
+                        )
+                        _ = resultBox.markTimedOutIfAbsent(
+                            target.driveKey,
+                            timedOutFlag: didTimeOut,
+                            timeoutResult: DriveProbeResult(
+                                driveKey: target.driveKey,
+                                fsMetrics: fallbackFs,
+                                canaryResult: nil,
+                                timedOut: true,
+                                isQuarantined: false,
+                                canaryWasSkipped: true
+                            )
+                        )
                         group.leave()
                         return
                     }
-                    _ = acquiredSlot.getAndSet(true)
+                    var shouldAbort = false
+                    var cachedFs: FilesystemMountMetrics? = nil
+                    self.lock.lock()
+                    if attempt.abortedBeforeStart || DispatchTime.now() >= overallDeadline {
+                        shouldAbort = true
+                        attempt.workFinished = true
+                        cachedFs = self.lastKnownFsByMount[mountKey]
+                        if !mountKey.isEmpty && self.inFlightStateByMount[mountKey]?.gen == probeGen {
+                            self.inFlightStateByMount.removeValue(forKey: mountKey)
+                        }
+                    } else {
+                        attempt.acquiredSlot = true
+                    }
+                    self.lock.unlock()
+                    if shouldAbort {
+                        let fallbackFs = cachedFs ?? FilesystemMountMetrics(
+                            isMounted: !target.mountPath.isEmpty,
+                            mountPoint: target.mountPath
+                        )
+                        _ = resultBox.markTimedOutIfAbsent(
+                            target.driveKey,
+                            timedOutFlag: didTimeOut,
+                            timeoutResult: DriveProbeResult(
+                                driveKey: target.driveKey,
+                                fsMetrics: fallbackFs,
+                                canaryResult: nil,
+                                timedOut: true,
+                                isQuarantined: false,
+                                canaryWasSkipped: true
+                            )
+                        )
+                        self.healthyExternalSemaphore.signal()
+                        group.leave()
+                        return
+                    }
                     workBlock()
                 }
             }
         }
 
-        let overallDeadline = DispatchTime.now() + timeoutSeconds
-        for (target, probeGen, group, didTimeOut, acquiredSlot, releasedSlot) in pendingGroups {
+        for (target, probeGen, group, didTimeOut, attempt) in pendingGroups {
             let waitRes = group.wait(timeout: overallDeadline)
             if waitRes == .timedOut {
                 let mountKey = PathSafety.canonicalMountKey(target.mountPath)
-                let shouldQuarantine = !isProtectedFromQuarantine(mountPath: target.mountPath, isInternal: target.isInternal)
+                let isProtected = isProtectedFromQuarantine(mountPath: target.mountPath, isInternal: target.isInternal)
                 lock.lock()
                 let cached = lastKnownFsByMount[mountKey]
+                let workerActive: Bool
+                if !isProtected {
+                    if attempt.acquiredSlot && !attempt.workFinished {
+                        workerActive = true
+                    } else {
+                        workerActive = false
+                        if !attempt.workFinished {
+                            attempt.abortedBeforeStart = true
+                        }
+                    }
+                } else {
+                    workerActive = false
+                }
                 lock.unlock()
+
+                let shouldQuarantine = !isProtected && workerActive
                 let timeoutFs: FilesystemMountMetrics = (!shouldQuarantine ? cached : nil) ?? FilesystemMountMetrics(
                     isMounted: !shouldQuarantine && !target.mountPath.isEmpty,
                     mountPoint: target.mountPath
@@ -321,27 +408,39 @@ final class ParallelDriveProber: @unchecked Sendable {
                     )
                 )
 
-                if !alreadyCompleted && shouldQuarantine && !mountKey.isEmpty {
+                if !alreadyCompleted && !isProtected && workerActive {
+                    var shouldSignalSemaphore = false
+                    var isCurrentGen = false
+                    var leakedNow = 0
+                    var recordedLeak = false
                     lock.lock()
-                    let isCurrentGen = (probeGenerationByMount[mountKey] ?? 0) == probeGen
-                    if isCurrentGen {
-                        quarantinedUntilByMount[mountKey] = Date().timeIntervalSince1970 + Self.quarantineTtlSeconds
-                    }
-                    if inFlightStateByMount[mountKey]?.gen == probeGen {
-                        if isCurrentGen {
-                            inFlightStateByMount[mountKey] = InFlightProbeState(gen: probeGen, timedOut: true)
-                        } else {
-                            inFlightStateByMount.removeValue(forKey: mountKey)
+                    if attempt.acquiredSlot && !attempt.workFinished {
+                        recordedLeak = true
+                        if !mountKey.isEmpty {
+                            isCurrentGen = (probeGenerationByMount[mountKey] ?? 0) == probeGen
+                            if isCurrentGen {
+                                quarantinedUntilByMount[mountKey] = Date().timeIntervalSince1970 + Self.quarantineTtlSeconds
+                                inFlightStateByMount[mountKey] = InFlightProbeState(gen: probeGen, timedOut: true)
+                            } else if inFlightStateByMount[mountKey]?.gen == probeGen {
+                                inFlightStateByMount.removeValue(forKey: mountKey)
+                            }
+                        }
+                        if !attempt.countedAsLeak {
+                            attempt.countedAsLeak = true
+                            leakedWorkerCount += 1
+                        }
+                        leakedNow = leakedWorkerCount
+                        // Release semaphore slot at most once so a D-state hung USB worker cannot starve healthy external probes or leak semaphore count
+                        if !attempt.releasedSlot {
+                            attempt.releasedSlot = true
+                            shouldSignalSemaphore = true
                         }
                     }
-                    leakedWorkerCount += 1
-                    let leakedNow = leakedWorkerCount
                     lock.unlock()
-                    // Release semaphore slot at most once so a D-state hung USB worker cannot starve healthy external probes or leak semaphore count
-                    if acquiredSlot.get() && !releasedSlot.getAndSet(true) {
+                    if shouldSignalSemaphore {
                         healthyExternalSemaphore.signal()
                     }
-                    if isCurrentGen {
+                    if recordedLeak && isCurrentGen {
                         ConfigManager.shared.log("CIRCUIT BREAKER (CONC-03): Drive '\(target.driveKey)' at '\(mountKey)' hung during I/O probe (> \(String(format: "%.1f", timeoutSeconds))s). Quarantined for \(Int(Self.quarantineTtlSeconds))s (leaked D-state workers: \(leakedNow)/\(Self.maxLeakedWorkersCeiling)).")
                     }
                 }

@@ -476,6 +476,7 @@ func runAlertCoordinatorTests() {
 
     testWakeDrain()
     testLateProbeAfterRemount()
+    testSemaphoreWaitTimeoutIsolation()
 }
 
 private func testWakeDrain() {
@@ -821,4 +822,96 @@ private func testLateProbeAfterRemount() {
     gEarly.wait()
     assertTrue(earlyCapture.getOverlap()?.fsMetrics.totalBytes == 4_000_000_000, "Late early-remount probe must not overwrite cached post-remount FS metrics (got \(earlyCapture.getOverlap()?.fsMetrics.totalBytes ?? 0))")
     print("  [OK] testLateProbeAfterRemount verified")
+}
+
+private func testSemaphoreWaitTimeoutIsolation() {
+    print("=== Swift Unit Test: testSemaphoreWaitTimeoutIsolation (5th Drive Timeout & Leak Count) ===")
+    let prober = ParallelDriveProber.shared
+    let runId = UUID().uuidString
+    let hungMounts = (1...4).map { "/Volumes/SemHung_\(runId)_\($0)" }
+    let queuedMount = "/Volumes/SemQueue_\(runId)"
+    defer {
+        for m in hungMounts { prober.clearQuarantinedMount(m) }
+        prober.clearQuarantinedMount(queuedMount)
+    }
+
+    final class HungPoolProvider: DiskTelemetryProvider, @unchecked Sendable {
+        private let lock = NSLock()
+        private var entered = 0
+        private var finished = 0
+        let allEntered = DispatchSemaphore(value: 0)
+        let releaseAll = DispatchSemaphore(value: 0)
+        let allFinished = DispatchSemaphore(value: 0)
+        func readHardwareMetrics(query: String) -> DiskHardwareMetrics { DiskHardwareMetrics() }
+        func listAllDevices(maxCount: Int) -> [DiskHardwareMetrics] { [] }
+        func findMountPoint(forBsdName bsdName: String) -> String? { nil }
+        func inspectFilesystem(mountPath: String) -> FilesystemMountMetrics {
+            lock.lock()
+            entered += 1
+            if entered == 4 { allEntered.signal() }
+            lock.unlock()
+            _ = releaseAll.wait(timeout: .now() + 5.0)
+            lock.lock()
+            finished += 1
+            if finished == 4 { allFinished.signal() }
+            lock.unlock()
+            return FilesystemMountMetrics(isMounted: true, mountPoint: mountPath, filesystemType: "apfs", totalBytes: 1_000_000_000, freeBytes: 500_000_000, usedBytes: 500_000_000, usedPercent: 50.0)
+        }
+        func checkSubpaths(mountPoint: String, isMounted: Bool, requiredSubpaths: [String]) -> [String: Bool] { [:] }
+        func runCanaryProbe(targetMount: String, force: Bool, nowTs: TimeInterval) -> CanaryProbeResult { CanaryProbeResult(ok: true, latencyMs: 1.0, error: "") }
+        func currentHostThermalState() -> ProcessInfo.ThermalState { .nominal }
+        func isDarkWakeActive() -> Bool { false }
+        func inspectApfsContainer(mountPath: String) -> ApfsContainerFleetMetrics? { nil }
+    }
+
+    final class FastQueuedProvider: DiskTelemetryProvider, @unchecked Sendable {
+        func readHardwareMetrics(query: String) -> DiskHardwareMetrics { DiskHardwareMetrics() }
+        func listAllDevices(maxCount: Int) -> [DiskHardwareMetrics] { [] }
+        func findMountPoint(forBsdName bsdName: String) -> String? { nil }
+        func inspectFilesystem(mountPath: String) -> FilesystemMountMetrics {
+            FilesystemMountMetrics(isMounted: true, mountPoint: mountPath, filesystemType: "apfs", totalBytes: 5_000_000_000, freeBytes: 2_500_000_000, usedBytes: 2_500_000_000, usedPercent: 50.0)
+        }
+        func checkSubpaths(mountPoint: String, isMounted: Bool, requiredSubpaths: [String]) -> [String: Bool] { [:] }
+        func runCanaryProbe(targetMount: String, force: Bool, nowTs: TimeInterval) -> CanaryProbeResult { CanaryProbeResult(ok: true, latencyMs: 1.0, error: "") }
+        func currentHostThermalState() -> ProcessInfo.ThermalState { .nominal }
+        func isDarkWakeActive() -> Bool { false }
+        func inspectApfsContainer(mountPath: String) -> ApfsContainerFleetMetrics? { nil }
+    }
+
+    let baselineLeaks = prober.leakedWorkerCountForTesting()
+    let hungProvider = HungPoolProvider()
+    let hungTargets = hungMounts.enumerated().map { idx, m in
+        DriveProbeTarget(driveKey: "sem_hung_\(idx + 1)", mountPath: m, isInternal: false, runCanary: false)
+    }
+    let queuedTarget = DriveProbeTarget(driveKey: "sem_5", mountPath: queuedMount, isInternal: false, runCanary: false)
+
+    let hungBatchDone = DispatchGroup()
+    hungBatchDone.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        _ = prober.probeAll(targets: hungTargets, timeoutSeconds: 0.6, telemetry: hungProvider)
+        hungBatchDone.leave()
+    }
+
+    assertTrue(hungProvider.allEntered.wait(timeout: .now() + 2.0) == .success, "All 4 hung external workers must occupy semaphore slots")
+
+    // 5th drive times out waiting on healthyExternalSemaphore while all 4 slots are held
+    let queuedRes = prober.probeAll(targets: [queuedTarget], timeoutSeconds: 0.15, telemetry: FastQueuedProvider())
+    assertTrue(queuedRes["sem_5"] != nil, "5th drive timing out on semaphore wait must be present in probeAll results (never omitted)")
+    assertTrue(queuedRes["sem_5"]?.timedOut == true, "5th drive timing out on semaphore wait must report timedOut == true")
+    assertTrue(queuedRes["sem_5"]?.isQuarantined == false, "5th drive waiting on busy pool must not be falsely quarantined")
+    assertTrue(!prober.isMountQuarantined(queuedMount), "5th drive mount must remain unquarantined")
+
+    hungBatchDone.wait()
+    let leaksWhileHung = prober.leakedWorkerCountForTesting() - baselineLeaks
+    assertTrue(leaksWhileHung == 4, "leakedWorkerCount must track only the 4 actually-hung workers, got \(leaksWhileHung)")
+
+    for _ in 0..<4 { hungProvider.releaseAll.signal() }
+    assertTrue(hungProvider.allFinished.wait(timeout: .now() + 2.0) == .success, "All 4 hung workers must exit after release")
+    let drainDeadline = Date().addingTimeInterval(1.0)
+    while prober.leakedWorkerCountForTesting() > baselineLeaks && Date() < drainDeadline {
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    let leaksAfterDrain = prober.leakedWorkerCountForTesting() - baselineLeaks
+    assertTrue(leaksAfterDrain == 0, "leakedWorkerCount must return to baseline after hung workers finish, got \(leaksAfterDrain)")
+    print("  [OK] testSemaphoreWaitTimeoutIsolation verified")
 }

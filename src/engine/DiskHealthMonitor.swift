@@ -64,6 +64,17 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     private var recentTemperatureSamples: [String: [(timestamp: TimeInterval, tempC: Int)]] = [:]
     private let defaultTelemetryProvider: any DiskTelemetryProvider = IOKitTelemetryProvider.shared
 
+    private static func writeCString<T>(_ value: String, into tuple: inout T) {
+        withUnsafeMutableBytes(of: &tuple) { buf in
+            buf.initializeMemory(as: UInt8.self, repeating: 0)
+            let bytes = Array(value.utf8)
+            let count = min(bytes.count, max(0, buf.count - 1))
+            for i in 0..<count {
+                buf[i] = bytes[i]
+            }
+        }
+    }
+
     private struct CachedSmartSampleOrigin {
         let mediaUUID: String?
         let serialNumber: String
@@ -71,9 +82,12 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let acquiredAtTs: TimeInterval
         let acquiredUptimeNs: UInt64
         let smartSourceType: UInt8
+        let protocolType: String
         let temperatureValid: Bool
         let temperatureCelsius: Int32
         let temperatureKelvin: Int32
+        let warningTempThresholdC: Int32
+        let criticalTempThresholdC: Int32
         let criticalWarning: UInt8
         let availableSpare: UInt8
         let availableSpareThreshold: UInt8
@@ -85,6 +99,47 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let unsafeShutdowns: UInt64
         let mediaErrors: UInt64
         let errorInfoLogEntries: UInt64
+        let ataReallocatedSectors: UInt64
+        let ataPendingSectors: UInt64
+        let ataUncorrectableSectors: UInt64
+        let ataThresholdExceeded: Bool
+
+        init(
+            hw: DiskHardwareMetrics,
+            mediaUUID: String?,
+            serialNumber: String,
+            bsdName: String,
+            acquiredAtTs: TimeInterval,
+            acquiredUptimeNs: UInt64
+        ) {
+            self.mediaUUID = mediaUUID
+            self.serialNumber = serialNumber
+            self.bsdName = bsdName
+            self.acquiredAtTs = acquiredAtTs
+            self.acquiredUptimeNs = acquiredUptimeNs
+            self.smartSourceType = hw.smartSourceType
+            self.protocolType = cStringToSwift(hw.protocolType)
+            self.temperatureValid = hw.temperatureValid
+            self.temperatureCelsius = hw.temperatureCelsius
+            self.temperatureKelvin = hw.temperatureKelvin
+            self.warningTempThresholdC = hw.warningTempThresholdC
+            self.criticalTempThresholdC = hw.criticalTempThresholdC
+            self.criticalWarning = hw.criticalWarning
+            self.availableSpare = hw.availableSpare
+            self.availableSpareThreshold = hw.availableSpareThreshold
+            self.percentageUsed = hw.percentageUsed
+            self.dataUnitsRead = hw.dataUnitsRead
+            self.dataUnitsWritten = hw.dataUnitsWritten
+            self.powerCycles = hw.powerCycles
+            self.powerOnHours = hw.powerOnHours
+            self.unsafeShutdowns = hw.unsafeShutdowns
+            self.mediaErrors = hw.mediaErrors
+            self.errorInfoLogEntries = hw.errorInfoLogEntries
+            self.ataReallocatedSectors = hw.ataReallocatedSectors
+            self.ataPendingSectors = hw.ataPendingSectors
+            self.ataUncorrectableSectors = hw.ataUncorrectableSectors
+            self.ataThresholdExceeded = hw.ataThresholdExceeded
+        }
     }
     private var lastLiveSmartOrigins: [String: CachedSmartSampleOrigin] = [:]
 
@@ -646,26 +701,12 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             if let originKey, acquiredUptimeNs > 0 {
                 engineLock.lock()
                 lastLiveSmartOrigins[originKey] = CachedSmartSampleOrigin(
+                    hw: hw,
                     mediaUUID: mediaUUID,
                     serialNumber: serialNumber,
                     bsdName: bsdName,
                     acquiredAtTs: acquiredAtTs,
-                    acquiredUptimeNs: acquiredUptimeNs,
-                    smartSourceType: hw.smartSourceType,
-                    temperatureValid: hw.temperatureValid,
-                    temperatureCelsius: hw.temperatureCelsius,
-                    temperatureKelvin: hw.temperatureKelvin,
-                    criticalWarning: hw.criticalWarning,
-                    availableSpare: hw.availableSpare,
-                    availableSpareThreshold: hw.availableSpareThreshold,
-                    percentageUsed: hw.percentageUsed,
-                    dataUnitsRead: hw.dataUnitsRead,
-                    dataUnitsWritten: hw.dataUnitsWritten,
-                    powerCycles: hw.powerCycles,
-                    powerOnHours: hw.powerOnHours,
-                    unsafeShutdowns: hw.unsafeShutdowns,
-                    mediaErrors: hw.mediaErrors,
-                    errorInfoLogEntries: hw.errorInfoLogEntries
+                    acquiredUptimeNs: acquiredUptimeNs
                 )
                 engineLock.unlock()
             }
@@ -718,26 +759,12 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                     || hw.smartReadUptimeNs > existing!.acquiredUptimeNs
                 if shouldUpdateOrigin {
                     lastLiveSmartOrigins[originKey] = CachedSmartSampleOrigin(
+                        hw: hw,
                         mediaUUID: mediaUUID,
                         serialNumber: serialNumber,
                         bsdName: bsdName,
                         acquiredAtTs: acquiredAtTs,
-                        acquiredUptimeNs: hw.smartReadUptimeNs,
-                        smartSourceType: hw.smartSourceType,
-                        temperatureValid: hw.temperatureValid,
-                        temperatureCelsius: hw.temperatureCelsius,
-                        temperatureKelvin: hw.temperatureKelvin,
-                        criticalWarning: hw.criticalWarning,
-                        availableSpare: hw.availableSpare,
-                        availableSpareThreshold: hw.availableSpareThreshold,
-                        percentageUsed: hw.percentageUsed,
-                        dataUnitsRead: hw.dataUnitsRead,
-                        dataUnitsWritten: hw.dataUnitsWritten,
-                        powerCycles: hw.powerCycles,
-                        powerOnHours: hw.powerOnHours,
-                        unsafeShutdowns: hw.unsafeShutdowns,
-                        mediaErrors: hw.mediaErrors,
-                        errorInfoLogEntries: hw.errorInfoLogEntries
+                        acquiredUptimeNs: hw.smartReadUptimeNs
                     )
                 }
             }
@@ -810,6 +837,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         hw.temperatureValid = origin.temperatureValid
         hw.temperatureCelsius = origin.temperatureCelsius
         hw.temperatureKelvin = origin.temperatureKelvin
+        hw.warningTempThresholdC = origin.warningTempThresholdC
+        hw.criticalTempThresholdC = origin.criticalTempThresholdC
         hw.criticalWarning = origin.criticalWarning
         hw.availableSpare = origin.availableSpare
         hw.availableSpareThreshold = origin.availableSpareThreshold
@@ -821,6 +850,13 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         if hw.unsafeShutdowns == 0 { hw.unsafeShutdowns = origin.unsafeShutdowns }
         if hw.mediaErrors == 0 { hw.mediaErrors = origin.mediaErrors }
         if hw.errorInfoLogEntries == 0 { hw.errorInfoLogEntries = origin.errorInfoLogEntries }
+        if hw.ataReallocatedSectors == 0 { hw.ataReallocatedSectors = origin.ataReallocatedSectors }
+        if hw.ataPendingSectors == 0 { hw.ataPendingSectors = origin.ataPendingSectors }
+        if hw.ataUncorrectableSectors == 0 { hw.ataUncorrectableSectors = origin.ataUncorrectableSectors }
+        if !hw.ataThresholdExceeded { hw.ataThresholdExceeded = origin.ataThresholdExceeded }
+        if cStringToSwift(hw.protocolType).isEmpty && !origin.protocolType.isEmpty {
+            Self.writeCString(origin.protocolType, into: &hw.protocolType)
+        }
         return (.cached, Double(elapsedNs) / 1_000_000_000.0)
     }
 
@@ -2297,10 +2333,36 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         // CLI exits immediately after this call. Commit the scan result before returning.
         engineLock.lock()
-        state = PersistentStateStore.updateState(currentState: state, lastSavedState: &lastSavedState) { stored in
+        let updateResult = PersistentStateStore.updateStateWithStatus(currentState: state, lastSavedState: &lastSavedState) { stored in
             PersistentStateStore.applyScanResult(res, driveKey: driveKey, to: &stored)
         }
+        if updateResult.committed {
+            state = updateResult.state
+        }
         engineLock.unlock()
+        guard updateResult.committed else {
+            ConfigManager.shared.log("ERROR: Failed to commit surface scan result for '\(driveKey)' to state.json.")
+            let note = " Durable state commit failed; scan result was not persisted."
+            let downgradedCoverage: ScanCoverage = (res.coverage == .complete) ? .partial : res.coverage
+            return .init(
+                ok: false,
+                summary: rewriteDowngradedSummary(res.summary, res.coverage, downgradedCoverage) + note,
+                filesScanned: res.filesScanned,
+                bytesScanned: res.bytesScanned,
+                readErrors: res.readErrors,
+                elapsedMs: res.elapsedMs,
+                damagedExtents: res.damagedExtents,
+                coverage: downgradedCoverage,
+                skippedPermissionFiles: res.skippedPermissionFiles,
+                skippedDatalessFiles: res.skippedDatalessFiles,
+                skippedFiles: res.skippedFiles,
+                traversalErrors: res.traversalErrors,
+                unexpectedEOFCount: res.unexpectedEOFCount,
+                wasCancelled: res.wasCancelled,
+                wasCapped: res.wasCapped,
+                identityChanged: res.identityChanged
+            )
+        }
         if res.readErrors > 0 {
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 _ = self?.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: true, persistState: true)

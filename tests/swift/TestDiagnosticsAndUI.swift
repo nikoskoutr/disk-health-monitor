@@ -1412,7 +1412,18 @@ func runDiagnosticsAndUITests() {
             assertTrue(!vm78.metricsServerRunning, "metricsServerRunning must be false after failed bind")
             vm78.updateMetricsServer(enabled: false, portString: "9102", bindAddress: "loopback", authToken: "")
 
-            // 78b. Target selection helper reflects unified config
+            // 78b. Target selection helper reflects unified config (restore all mutated target fields)
+            let savedCfg78 = ConfigManager.shared.currentConfig
+            defer {
+                ConfigManager.shared.updateConfig { cfg in
+                    cfg.monitorAllDisks = savedCfg78.monitorAllDisks
+                    cfg.monitoredTargets = savedCfg78.monitoredTargets
+                    cfg.selectedTargets = savedCfg78.selectedTargets
+                    cfg.targetVolumePath = savedCfg78.targetVolumePath
+                    cfg.targetDeviceQuery = savedCfg78.targetDeviceQuery
+                    cfg.targetMode = savedCfg78.targetMode
+                }
+            }
             ConfigManager.shared.updateTarget(volumePath: "/Volumes/TestM41", deviceQuery: nil)
             assertTrue(vm78.isTargetSelected("/Volumes/TestM41"), "isTargetSelected must match active targetVolumePath")
             assertTrue(!vm78.isTargetSelected("/Volumes/OtherDrive"), "isTargetSelected must return false for unselected target")
@@ -1794,8 +1805,33 @@ func runDiagnosticsAndUITests() {
         assertTrue(monitor.persistentState.getDriveState(key: driveKey).damagedExtents == originalDamage, "Uncertain post-scan identity must retain original drive damage")
         assertTrue(monitor.persistentState.acknowledgedFaults[ackKey] == 1, "Uncertain post-scan identity must retain original drive acknowledgement")
 
-        // 9. Complete clean scan clears both damagedExtents and SURFACE_READ_ERRORS acknowledgement
+        // 9a. State commit failure must downgrade clean scan, return ok == false, and preserve on-disk damage
         let stableProvider = SwappingIdentityProvider(beforeHw: hwA, afterHw: hwA, mountPath: cleanDir.path)
+        PersistentStateStore.forceWriteFailureForTesting = true
+        let commitFailRes: SurfaceScannerService.ScanResult
+        do {
+            defer { PersistentStateStore.forceWriteFailureForTesting = false }
+            commitFailRes = monitor.runSurfaceReadScan(
+                targetMount: cleanDir.path,
+                mode: .full,
+                telemetryProvider: stableProvider
+            )
+        }
+        assertTrue(!commitFailRes.ok, "Clean scan must return ok == false when state.json commit fails")
+        assertTrue(commitFailRes.coverage == .partial, "Clean scan with failed state commit must downgrade coverage to .partial, got \(commitFailRes.coverage)")
+        assertTrue(commitFailRes.summary.contains("Durable state commit failed"), "Summary must report state commit failure")
+        assertTrue(commitFailRes.summary.contains("PARTIAL [") && !commitFailRes.summary.contains("PASSED ["), "Failed-commit summary must not claim PASSED")
+        assertTrue(monitor.persistentState.getDriveState(key: driveKey).damagedExtents == originalDamage, "In-memory damage must remain intact when state commit fails")
+        assertTrue(monitor.persistentState.acknowledgedFaults[ackKey] == 1, "In-memory acknowledgement must remain intact when state commit fails")
+        if let diskData = try? Data(contentsOf: URL(fileURLWithPath: ConfigManager.shared.stateFilePath)),
+           let diskState = try? JSONDecoder().decode(DiskPersistentState.self, from: diskData) {
+            assertTrue(diskState.getDriveState(key: driveKey).damagedExtents == originalDamage, "On-disk state.json must preserve damagedExtents when commit fails")
+            assertTrue(diskState.acknowledgedFaults[ackKey] == 1, "On-disk state.json must preserve acknowledgement when commit fails")
+        } else {
+            assertTrue(false, "Expected readable on-disk state.json after forced write failure")
+        }
+
+        // 9b. Complete clean scan clears both damagedExtents and SURFACE_READ_ERRORS acknowledgement
         let baseBeforeClear = monitor.persistentState
         let completeRes = monitor.runSurfaceReadScan(
             targetMount: cleanDir.path,
