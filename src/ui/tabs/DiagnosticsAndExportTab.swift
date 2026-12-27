@@ -163,6 +163,9 @@ struct DiagnosticsAndExportTab: View {
                                     }
                                     .frame(width: 132)
                                 }
+                                .disabled(monitor.publishedSnapshot?.isMounted != true ||
+                                          monitor.publishedSnapshot?.mountPoint.isEmpty != false ||
+                                          monitor.publishedSnapshot?.isControllerUnresponsive == true)
                             }
                         }
 
@@ -259,11 +262,7 @@ struct DiagnosticsAndExportTab: View {
                 }
 
                 SettingsCard(title: "Open File Blockers & Safe Volume Unmount (DA-01)", icon: "eject.circle.fill", iconColor: .orange) {
-                    let activeTarget: String = {
-                        if let explicit = viewModel.inspectingBlockerTarget, !explicit.isEmpty { return explicit }
-                        if let mnt = monitor.publishedSnapshot?.mountPoint, !mnt.isEmpty { return mnt }
-                        return ""
-                    }()
+                    let activeTarget = monitor.publishedSnapshot.flatMap { $0.isMounted ? $0.mountPoint : nil } ?? ""
                     let isExternalMounted = !activeTarget.isEmpty && activeTarget != "/" && !activeTarget.hasPrefix("/System")
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .center) {
@@ -291,7 +290,7 @@ struct DiagnosticsAndExportTab: View {
                                         Text("Scan Blockers")
                                     }
                                 }
-                                .disabled(activeTarget.isEmpty || viewModel.isLoadingBlockers)
+                                .disabled(activeTarget.isEmpty || viewModel.isLoadingBlockers || viewModel.isUnmountingVolume)
 
                                 if isExternalMounted {
                                     Button(action: {
@@ -302,7 +301,7 @@ struct DiagnosticsAndExportTab: View {
                                             Text("Unmount")
                                         }
                                     }
-                                    .disabled(viewModel.isUnmountingVolume)
+                                    .disabled(viewModel.isUnmountingVolume || viewModel.isLoadingBlockers)
 
                                     Button(action: {
                                         if SettingsViewModel.confirmDestructiveAction(
@@ -319,7 +318,7 @@ struct DiagnosticsAndExportTab: View {
                                         }
                                         .foregroundColor(.red)
                                     }
-                                    .disabled(viewModel.isUnmountingVolume)
+                                    .disabled(viewModel.isUnmountingVolume || viewModel.isLoadingBlockers)
                                 }
                             }
                         }
@@ -340,8 +339,12 @@ struct DiagnosticsAndExportTab: View {
                             Text("Select a mounted volume to inspect open file descriptors.")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
+                        } else if viewModel.inspectingBlockerTarget != activeTarget {
+                            Text("Inspect this volume to check for open files.")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
                         } else if viewModel.openFileBlockers.isEmpty {
-                            Text(viewModel.isLoadingBlockers ? "Inspecting processes..." : "No open file blockers detected on '\(activeTarget)'.\(isExternalMounted ? " Volume is ready for safe eject." : "")")
+                            Text(viewModel.isLoadingBlockers ? "Inspecting processes..." : "No open file blockers detected on '\(activeTarget)'. Some processes may be inaccessible.")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                         } else {
@@ -404,11 +407,6 @@ struct DiagnosticsAndExportTab: View {
             }
             .padding(8)
         }
-        .onReceive(monitor.$selectedDashboardDriveKey.dropFirst()) { _ in
-            viewModel.inspectingBlockerTarget = nil
-            viewModel.openFileBlockers = []
-            viewModel.unmountStatusMessage = nil
-        }
     }
 
     private func blockerRow(_ blocker: OpenFileBlocker, activeTarget: String) -> some View {
@@ -441,6 +439,7 @@ struct DiagnosticsAndExportTab: View {
                         .foregroundColor(.red)
                 }
                 .buttonStyle(BorderlessButtonStyle())
+                .disabled(viewModel.isUnmountingVolume || viewModel.isLoadingBlockers)
             }
         }
         .padding(.vertical, 2)

@@ -148,7 +148,7 @@ Main Thread (@MainActor: reads publishedSnapshot / publishedMultiSnapshot / publ
   ├─> OpenMetricsServer.lock (NSLock, leaf lock for server lifecycle; local bindStateLock/stateLock per listener/connection)
   ├─> SingleInstanceLock.stateLock (NSLock, leaf lock for menubar.lock lifecycle)
   ├─> PowerManagementService.lock (NSLock, leaf lock for rootPowerPort / IOPMAssertion state; serial powerQueue)
-  ├─> SurfaceScannerService.lock (NSLock, leaf lock for scan cancellation & per-mount damaged extents)
+  ├─> SurfaceScanCancellationToken.lock (NSLock, leaf lock for cancellation only)
   ├─> Phase A Unlocked Pre-Probe (DiskHealthMonitor.collectPhaseATelemetry — runs OUTSIDE engineLock):
   │     ├─> ParallelDriveProber.lock (NSLock, protectedProbeQueue + external worker pool / inFlightMounts / quarantine TTL; local resultLock)
   │     ├─> TelemetryProvider / DiskHealthBridge.sSmartClientMutex (pthread_mutex_t) -> DiskHealthBridge.sStaticCacheMutex (pthread_mutex_t, leaf)
@@ -213,7 +213,7 @@ Main Thread (@MainActor: reads publishedSnapshot / publishedMultiSnapshot / publ
 # 1. Compile DiskHealthMonitor.app and ./disk-health CLI symlink
 ./build_and_install.sh
 
-# 2. Run full 5-stage verification suite (29 C tests + 912 Swift assertions + CLI + Exporters + Signing/0600)
+# 2. Run full 5-stage verification suite (29 C tests + 6 Swift suites + CLI + Exporters + Signing/0600)
 ./build_and_install.sh --test
 
 # 2b. Run full suite with AddressSanitizer + UndefinedBehaviorSanitizer on C bridge
@@ -279,12 +279,21 @@ clang -O2 -Wall -Wextra -Isrc/bridge -I. tests/test_disk_health_bridge.c .build-
 
 ## 6. KNOWN PITFALLS & FUTURE ROADMAP
 
+See the [v3.7–v4.0 release roadmap](docs/superpowers/roadmap.md) for proposed implementation plans, acceptance tests, migration and rollback. Build 19 remains the current baseline.
+
 ### What Must NEVER Be Done (Anti-Patterns)
 - **DO NOT** call `monitor.currentSnapshot`, `monitor.currentMultiSnapshot`, or `evaluateAllMonitoredDisks` synchronously on the main thread (`@MainActor` / SwiftUI `body` / `NSMenuDelegate.menuWillOpen`). Always read `monitor.publishedMultiSnapshot` and `monitor.publishedSnapshot`.
 - **DO NOT** use `Data.write(to:options:.atomic)` for config, state, secrets, or reports. Always use `AtomicFileWriter.writeRestricted(data:toPath:permissions: 0o600)`.
 - **DO NOT** remove the APFS subtree pruning check (`AppleAPFSContainerScheme`, `AppleAPFSContainer`, `AppleAPFSMedia`, `AppleAPFSVolume`) in `DiskHealthBridge.c`.
 - **DO NOT** restore `bsdName` from `sStaticCache` on cache hits in `DiskHealthBridge.c`; live `IOMedia` child traversal is required to detect BSD device renumbering after hot-replug.
 - **DO NOT** add Swift 5.9+ macro attributes (`@Observable`) or external packages; the project must compile with standalone `swiftc` and `clang`.
+
+### Build 19 review follow-up
+- The bridge rejects unresolved /dev/ paths, truncated mount and blocker paths, and erased ATA attribute slots. Vendor attributes remain supported.
+- Surface scans honor device selection. Cancelled and byte-limited scans retain damage. ScanResult replaces the per-mount damage cache. Scan errors are committed synchronously under the pre-scan drive key, including failures before any successful read. Only an uncapped successful full scan clears damage automatically.
+- Verification and automation reject unavailable targets. APFS actions require the actual mount root. Settings invalidates stale inspection results across selections and tabs, gates thinning, and flushes keyed edits on close.
+- Fleet evaluation reuses mount resolution and one host thermal reading per poll. Snooze replacements apply after state merge. Outbox retries reconcile only unchanged entries. Metrics listeners retain the validated startup token until restart or rotation.
+- Regression coverage extends bridge, engine, Settings, notification, metrics and CLI tests.
 
 ### Completed in `v3.2.0`
 1. **Controller Quarantine Circuit Breaker Integration (`CHG-01`)**: Connected `ParallelDriveProber.shared.isMountQuarantined` to `ControllerQuarantineRule` (`IO_CONTROLLER_UNRESPONSIVE`, -55 penalty) in `DiskHealthMonitor.swift` and `HealthRules.swift`; clears quarantine on volume remount in `AppDelegate.swift`.

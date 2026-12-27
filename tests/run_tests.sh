@@ -424,6 +424,15 @@ else
 fi
 
 set +e
+"${ROOT_DIR}/disk-health" --device disk99999999 --surface-scan quick > "${BUILD_CACHE}/missing_device.txt"
+MISSING_EXIT=$?
+set -e
+if [[ ${MISSING_EXIT} -ne 2 ]] || ! grep -q "disk99999999" "${BUILD_CACHE}/missing_device.txt"; then
+    echo "  [FAIL] Missing device must abort the scan without falling back to another volume"
+    exit 1
+fi
+
+set +e
 "${ROOT_DIR}/disk-health" --surface-scan quick > "${BUILD_CACHE}/surface_scan_output.txt"
 SURFACE_EXIT=$?
 set -e

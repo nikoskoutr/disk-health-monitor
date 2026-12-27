@@ -1149,7 +1149,11 @@ func parseCommandLine() {
         let shouldNotify = cli.has("--notify") && !cli.has("--no-alerts")
         if cli.has("--all") {
             let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: false)
-            let targets = multi.disks.filter { $0.isMounted && !$0.mountPoint.isEmpty }
+            let targets = multi.disks.filter { $0.isMounted && !$0.mountPoint.isEmpty && !$0.isControllerUnresponsive }
+            guard !targets.isEmpty else {
+                fputs("Verification aborted: No responsive mounted volumes.\n", stderr)
+                exit(2)
+            }
             var anyFailed = false
             for d in targets {
                 let sem = DispatchSemaphore(value: 0)

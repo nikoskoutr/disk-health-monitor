@@ -18,44 +18,19 @@ private let kSFDatalessFlag: UInt32 = 0x4000_0000       // SF_DATALESS (st_flags
 // MARK: - Surface Scanner Service
 
 /// Service providing non-destructive direct media read benchmarking and bad-sector detection.
-final class SurfaceScannerService: @unchecked Sendable {
+final class SurfaceScannerService: Sendable {
     /// Shared singleton instance.
     static let shared = SurfaceScannerService()
 
-    private let lock = NSLock()
-    private var damagedExtentsByMount: [String: [DamagedPhysicalExtent]] = [:]
-
-    init() {}
-
-    /// Returns recorded physical damaged extents for a specific mount point.
-    func damagedExtents(forMount mountPath: String) -> [DamagedPhysicalExtent] {
-        guard !mountPath.isEmpty else { return [] }
-        lock.lock()
-        defer { lock.unlock() }
-        let norm = (mountPath as NSString).standardizingPath
-        if let direct = damagedExtentsByMount[norm] {
-            return direct
-        }
-        return damagedExtentsByMount[mountPath] ?? []
-    }
-
-    func setDamagedExtents(_ extents: [DamagedPhysicalExtent], forMount mountPath: String) {
-        guard !mountPath.isEmpty else { return }
-        let capped = Array(extents.prefix(256))
-        let norm = (mountPath as NSString).standardizingPath
-        lock.lock()
-        if capped.isEmpty {
-            damagedExtentsByMount.removeValue(forKey: norm)
-            damagedExtentsByMount.removeValue(forKey: mountPath)
-        } else {
-            damagedExtentsByMount[norm] = capped
-            damagedExtentsByMount[mountPath] = capped
-        }
-        lock.unlock()
-    }
-
-    func clearDamagedExtents(forMount mountPath: String) {
-        setDamagedExtents([], forMount: mountPath)
+    struct ScanResult {
+        let ok: Bool
+        let summary: String
+        var filesScanned = 0
+        var bytesScanned: UInt64 = 0
+        var readErrors = 0
+        var elapsedMs: Double = 0
+        var damagedExtents: [DamagedPhysicalExtent] = []
+        var completedFullScan = false
     }
 
     /// Operational tiers for non-destructive surface scanning.
@@ -305,16 +280,16 @@ final class SurfaceScannerService: @unchecked Sendable {
         maxBytesToScan: UInt64? = nil,
         cancellationToken: SurfaceScanCancellationToken? = nil,
         progressHandler: ((SurfaceScanProgress) -> Void)? = nil
-    ) -> (ok: Bool, filesScanned: Int, bytesScanned: UInt64, readErrors: Int, elapsedMs: Double, summary: String) {
+    ) -> ScanResult {
         guard !mountPoint.isEmpty else {
-            return (false, 0, 0, 1, 0.0, "File read verification aborted: Target volume is not mounted.")
+            return ScanResult(ok: false, summary: "File read verification aborted: Target volume is not mounted.")
         }
 
         let scanRoots = Self.resolveScanRoots(mountPoint: mountPoint, mode: mode)
         let scanRootLabel = scanRoots.joined(separator: ", ")
 
         if ParallelDriveProber.shared.isMountQuarantined(mountPoint) {
-            return (false, 0, 0, 1, 0.0, "File read verification aborted: Storage controller on '\(mountPoint)' is unresponsive (quarantined).")
+            return ScanResult(ok: false, summary: "File read verification aborted: Storage controller on '\(mountPoint)' is unresponsive (quarantined).")
         }
 
         return PowerManagementService.shared.withPreventIdleSleepAssertion(reason: "DiskHealthMonitor \(mode.displayName)") {
@@ -361,14 +336,14 @@ final class SurfaceScannerService: @unchecked Sendable {
                     mode.shortLabel
                 )
                 ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
-                return (true, 0, 0, 0, 0.0, summary)
+                return ScanResult(ok: false, summary: summary)
             }
 
             if candidates.isEmpty {
                 let permNote = skippedPermissionFiles > 0 ? " (\(skippedPermissionFiles) TCC/permission-restricted paths skipped — grant Full Disk Access to verify protected directories)" : ""
                 let summary = "WARNING: File read verification (\(mode.shortLabel)) sampled 0 readable files on '\(scanRootLabel)'\(permNote)."
                 ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
-                return (false, 0, 0, 0, 0.0, summary)
+                return ScanResult(ok: false, summary: summary)
             }
 
             var filesScanned = 0
@@ -543,39 +518,20 @@ final class SurfaceScannerService: @unchecked Sendable {
 
             let permNote = skippedPermissionFiles > 0 ? ", \(skippedPermissionFiles) permission-restricted skipped" : ""
             if wasCancelled {
-                if !currentDamagedExtents.isEmpty {
-                    let normMount = (mountPoint as NSString).standardizingPath
-                    lock.lock()
-                    let merged = Self.mergeDamagedExtents(existing: self.damagedExtentsByMount[normMount] ?? [], incoming: currentDamagedExtents)
-                    self.damagedExtentsByMount[normMount] = merged
-                    self.damagedExtentsByMount[mountPoint] = merged
-                    lock.unlock()
-                }
                 let summary = String(
                     format: "CANCELLED [%@] after %d files (%@ read at %.1f MB/s in %.2f s, %d I/O errors%@)",
                     mode.shortLabel, filesScanned, formatBytes(bytesScanned), avgMBps, elapsedSec, readErrors, permNote
                 )
                 ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
-                return (readErrors == 0, filesScanned, bytesScanned, readErrors, elapsedMs, summary)
+                return ScanResult(ok: false, summary: summary, filesScanned: filesScanned, bytesScanned: bytesScanned,
+                                  readErrors: readErrors, elapsedMs: elapsedMs, damagedExtents: currentDamagedExtents)
             }
 
-            if filesScanned == 0 {
+            if filesScanned == 0 && readErrors == 0 {
                 let summary = "WARNING: File read verification (\(mode.shortLabel)) sampled 0 readable files on '\(scanRootLabel)'\(permNote.isEmpty ? " (insufficient regular files or read permissions)" : permNote)."
                 ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
-                return (false, 0, 0, readErrors, elapsedMs, summary)
+                return ScanResult(ok: false, summary: summary, elapsedMs: elapsedMs)
             }
-
-            lock.lock()
-            let normMount = (mountPoint as NSString).standardizingPath
-            if readErrors == 0 && mode == .full {
-                self.damagedExtentsByMount.removeValue(forKey: normMount)
-                self.damagedExtentsByMount.removeValue(forKey: mountPoint)
-            } else if !currentDamagedExtents.isEmpty {
-                let merged = Self.mergeDamagedExtents(existing: self.damagedExtentsByMount[normMount] ?? [], incoming: currentDamagedExtents)
-                self.damagedExtentsByMount[normMount] = merged
-                self.damagedExtentsByMount[mountPoint] = merged
-            }
-            lock.unlock()
 
             let ok = (readErrors == 0)
             let timeStr = elapsedMs >= 1000.0 ? String(format: "%.2f s", elapsedSec) : String(format: "%.1f ms", elapsedMs)
@@ -583,7 +539,9 @@ final class SurfaceScannerService: @unchecked Sendable {
                 ? String(format: "PASSED [%@] (%d files, %@ verified at %.1f MB/s in %@, 0 I/O errors%@)", mode.shortLabel, filesScanned, formatBytes(bytesScanned), avgMBps, timeStr, permNote)
                 : String(format: "FAILED [%@] (%d read errors across %d files, %@ verified%@)", mode.shortLabel, readErrors, filesScanned, formatBytes(bytesScanned), permNote)
             ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
-            return (ok, filesScanned, bytesScanned, readErrors, elapsedMs, summary)
+            return ScanResult(ok: ok, summary: summary, filesScanned: filesScanned, bytesScanned: bytesScanned,
+                              readErrors: readErrors, elapsedMs: elapsedMs, damagedExtents: currentDamagedExtents,
+                              completedFullScan: ok && mode == .full && maxBytesToScan == nil)
         }
     }
 

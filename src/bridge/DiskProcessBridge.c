@@ -113,8 +113,8 @@ int DiskSampleProcessIoMetrics(DiskProcessIoMetric *outArray, int maxCount) {
 
 static size_t normalizeMountPrefix(const char *mountPath, char *normOut, size_t normCap) {
     if (!mountPath || !normOut || normCap == 0) return 0;
-    strlcpy(normOut, mountPath, normCap);
-    size_t len = strlen(normOut);
+    size_t len = strlcpy(normOut, mountPath, normCap);
+    if (len >= normCap) return 0;
     while (len > 1 && normOut[len - 1] == '/') {
         normOut[--len] = '\0';
     }

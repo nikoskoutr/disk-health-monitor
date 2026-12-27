@@ -24,6 +24,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
     private var ipv6Listener: NWListener?
     private var currentPort: Int = defaultPort
     private var currentBindAddress: String = "loopback"
+    private var currentAuthToken: String?
     private var isRunning: Bool = false
     private var _lastStartError: String? = nil
     private var activeConnectionsCount: Int = 0
@@ -97,6 +98,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
 
             lock.lock()
             let alreadyMatching = isRunning && currentPort == Int(clampedPort) && currentBindAddress == effectiveBind
+            if alreadyMatching { currentAuthToken = token }
             lock.unlock()
             if alreadyMatching {
                 return true
@@ -133,6 +135,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
             self.ipv6Listener = listener6
             self.currentPort = Int(clampedPort)
             self.currentBindAddress = effectiveBind
+            self.currentAuthToken = token
             self.isRunning = true
             self._lastStartError = nil
             lock.unlock()
@@ -201,8 +204,9 @@ public final class OpenMetricsServer: @unchecked Sendable {
                 }
             }
 
-            newListener.newConnectionHandler = { [weak self] connection in
-                self?.handleConnection(connection)
+            newListener.newConnectionHandler = { [weak self, weak newListener] connection in
+                guard let newListener else { connection.cancel(); return }
+                self?.handleConnection(connection, listener: newListener)
             }
 
             newListener.start(queue: connectionQueue)
@@ -239,6 +243,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
         let wasRunning = isRunning || l4 != nil || l6 != nil
         isRunning = false
         currentPort = Self.defaultPort
+        currentAuthToken = nil
         lock.unlock()
 
         l4?.cancel()
@@ -248,7 +253,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
         }
     }
 
-    private func handleConnection(_ connection: NWConnection) {
+    private func handleConnection(_ connection: NWConnection, listener: NWListener) {
         lock.lock()
         if activeConnectionsCount >= Self.maxActiveConnections {
             lock.unlock()
@@ -259,10 +264,10 @@ public final class OpenMetricsServer: @unchecked Sendable {
         lock.unlock()
 
         connection.start(queue: connectionQueue)
-        receiveRequest(connection: connection)
+        receiveRequest(connection: connection, listener: listener)
     }
 
-    private func receiveRequest(connection: NWConnection) {
+    private func receiveRequest(connection: NWConnection, listener: NWListener) {
         let stateLock = NSLock()
         var finished = false
         var buffer = Data()
@@ -358,7 +363,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
                 }
 
                 let req = String(decoding: currentReqData, as: UTF8.self)
-                let fullResponse = self.routeRequest(req)
+                let fullResponse = self.routeRequest(req, listener: listener)
                 sendAndFinish(fullResponse)
             }
         }
@@ -367,7 +372,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
     }
 
     /// Routes an HTTP/1.1 request string with optional Bearer auth override (used by unit tests).
-    func routeRequest(_ req: String, authTokenOverride: String? = nil) -> String {
+    func routeRequest(_ req: String, authTokenOverride: String? = nil, listener: NWListener? = nil) -> String {
         if req.utf8.count > Self.maxRequestHeaderBytes &&
            !req.contains("\r\n\r\n") && !req.contains("\n\n") {
             return makeResponse(
@@ -406,8 +411,15 @@ public final class OpenMetricsServer: @unchecked Sendable {
             return makeResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: json, isHead: isHead)
         }
 
-        // Enforce Bearer authentication when configured
-        let expectedToken = (authTokenOverride ?? ConfigManager.shared.resolvedMetricsServerAuthToken)
+        // Keep the bind-time policy even if the Keychain later becomes inaccessible.
+        lock.lock()
+        let activeToken = currentAuthToken
+        let retired = listener.map { !isRunning || ($0 !== ipv4Listener && $0 !== ipv6Listener) } ?? false
+        lock.unlock()
+        if retired {
+            return makeResponse(status: "503 Service Unavailable", contentType: "text/plain", body: "", isHead: isHead)
+        }
+        let expectedToken = (authTokenOverride ?? activeToken ?? ConfigManager.shared.resolvedMetricsServerAuthToken)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !expectedToken.isEmpty {
             var providedToken: String? = nil

@@ -115,6 +115,10 @@ int main(void) {
     assert(bogusVol.found == false);
     DiskReadHardwareMetrics("disk99999", &bogusDev);
     assert(bogusDev.found == false);
+    DiskReadHardwareMetrics("/dev/", &bogusDev);
+    assert(!bogusDev.found);
+    DiskReadHardwareMetrics("/dev/isk0", &bogusDev);
+    assert(!bogusDev.found);
     printf("Nonexistent volume and device handled cleanly (found=0)\n");
 
     printf("\n=== Test 7: Null-Pointer & Zero-Length Buffer Boundary Safety ===\n");
@@ -196,8 +200,9 @@ int main(void) {
     assert(DiskFindMountForBlockDevice("disk0", zeroLenBuf, 0) == false);
 
     char oneLenBuf[16] = {'X', 'Y', 0};
-    assert(DiskFindMountForBlockDevice("disk0", oneLenBuf, 1) == true);
+    assert(DiskFindMountForBlockDevice("disk0", oneLenBuf, 1) == false);
     assert(oneLenBuf[0] == '\0');
+    assert(oneLenBuf[1] == 'Y');
 
     char twoLenBuf[16] = {0};
     assert(DiskFindMountForBlockDevice("disk0", twoLenBuf, 2) == true);
@@ -673,6 +678,15 @@ int main(void) {
     assert(ataOut.powerOnHours == 1000);
     assert(ataOut.powerCycles == 42);
     assert(ataOut.temperatureValid == true && ataOut.temperatureCelsius == 38);
+    memset(fakeAta, 0xff, sizeof(fakeAta));
+    memset(&ataOut, 0, sizeof(ataOut));
+    assert(!DiskParseAtaSmartData(fakeAta, &ataOut));
+    assert(!ataOut.smartValid);
+    // Vendor attributes can accompany a valid firmware threshold failure.
+    fakeAta[2] = 241;
+    ataOut.ataThresholdExceeded = true;
+    assert(DiskParseAtaSmartData(fakeAta, &ataOut));
+    assert(ataOut.smartValid && ataOut.ataThresholdExceeded);
 
     // 28b. DiskListApfsContainerVolumes resolves physical whole disk (disk0 -> synthesized APFS container)
     DiskApfsContainerMetrics rootApfs28;
@@ -692,6 +706,12 @@ int main(void) {
     assert(DiskPathMatchesMountForTest("/Users/nikos/file.txt", "/") == true);
     assert(DiskPathMatchesMountForTest("/Applications/App.app", "/System/Volumes/Data") == true);
     assert(DiskPathMatchesMountForTest("/Volumes/T7/movie.mov", "/Volumes/T7") == true);
+    char oversizedMount[1025];
+    memset(oversizedMount, '/', sizeof(oversizedMount));
+    memcpy(oversizedMount, "/Volumes/T7", strlen("/Volumes/T7"));
+    oversizedMount[1023] = 'X';
+    oversizedMount[1024] = '\0';
+    assert(!DiskPathMatchesMountForTest("/Volumes/T7/movie.mov", oversizedMount));
     int throttleMode = 0;
     int tRes = DiskThrottleProcess(getpid(), true, &throttleMode);
     assert(tRes == 0 && throttleMode >= 1);

@@ -98,10 +98,9 @@ final class SettingsViewModel: ObservableObject {
     private var snapshotRequestGen: Int = 0
     private var blockerRequestGen: Int = 0
     private let configCommitQueue = DispatchQueue(label: "io.github.disk-health-monitor.settings-commit", qos: .userInitiated)
-    private var pendingSliderWorkItem: DispatchWorkItem?
-    private var chatIdSaveWorkItem: DispatchWorkItem?
-    private var alertScriptSaveWorkItem: DispatchWorkItem?
-    private var requiredSubpathsSaveWorkItem: DispatchWorkItem?
+    private enum Edit: CaseIterable { case slider, chatID, script, subpaths, token, webhook }
+    private let debounceLock = NSLock()
+    private var pendingEdits: [Edit: (timer: DispatchWorkItem, save: () -> Void)] = [:]
 
     init() {
         applyConfigFieldsOnMain()
@@ -151,22 +150,9 @@ final class SettingsViewModel: ObservableObject {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        debounceLock.lock()
-        requiredSubpathsSaveWorkItem?.cancel()
-        var workRef: DispatchWorkItem?
-        let work = DispatchWorkItem { [weak self] in
+        scheduleSave(.subpaths, delay: 0.35) {
             ConfigManager.shared.updateConfig { $0.requiredSubpaths = parsed }
-            guard let self else { return }
-            self.debounceLock.lock()
-            if self.requiredSubpathsSaveWorkItem === workRef {
-                self.requiredSubpathsSaveWorkItem = nil
-            }
-            self.debounceLock.unlock()
         }
-        workRef = work
-        requiredSubpathsSaveWorkItem = work
-        debounceLock.unlock()
-        configCommitQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
     /// Presents a native macOS confirmation alert before destructive actions (Force Unmount, Kill, Delete Rule, Reset Baselines).
@@ -252,12 +238,23 @@ final class SettingsViewModel: ObservableObject {
         alertScriptTestResult = nil
         diagnosticsStatusMsg = nil
         keychainStatusMessage = nil
-        unmountStatusMessage = nil
-        snapshotThinningStatus = nil
+        showToken = false
+        showWebhookUrl = false
+        showMetricsAuthToken = false
         simulationBannerText = nil
         throttleStatusMessage = nil
         isEditingAutomationRule = false
         editingAutomationRuleId = nil
+        resetDriveInspections()
+    }
+
+    func resetDriveInspections() {
+        blockerRequestGen += 1
+        snapshotRequestGen += 1
+        isLoadingBlockers = false
+        isLoadingSnapshots = false
+        unmountStatusMessage = nil
+        snapshotThinningStatus = nil
         openFileBlockers = []
         inspectingBlockerTarget = nil
         apfsSnapshots = []
@@ -272,135 +269,52 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    /// Applies slider edits to in-memory config immediately for smooth dragging and debounces disk persistence off main thread.
-    func scheduleDebouncedConfigUpdate(_ updater: @escaping (inout DiskHealthConfig) -> Void) {
-        ConfigManager.shared.updateConfig(persist: false, updater)
-        debounceLock.lock()
-        pendingSliderWorkItem?.cancel()
-        var workRef: DispatchWorkItem?
-        let work = DispatchWorkItem { [weak self] in
-            ConfigManager.shared.persistCurrentConfig()
+    /// A timer claims its own edit once. Closing the window drains the same captured
+    /// values even if a config refresh has since replaced the displayed text.
+    private func scheduleSave(_ field: Edit, delay: TimeInterval = 0.3, save: @escaping () -> Void) {
+        weak var timerRef: DispatchWorkItem?
+        let timer = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.debounceLock.lock()
-            if self.pendingSliderWorkItem === workRef {
-                self.pendingSliderWorkItem = nil
-            }
+            let edit = self.pendingEdits[field]?.timer === timerRef ? self.pendingEdits.removeValue(forKey: field) : nil
             self.debounceLock.unlock()
+            edit?.save()
         }
-        workRef = work
-        pendingSliderWorkItem = work
+        timerRef = timer
+        debounceLock.lock()
+        pendingEdits.updateValue((timer, save), forKey: field)?.timer.cancel()
         debounceLock.unlock()
-        configCommitQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
+        configCommitQueue.asyncAfter(deadline: .now() + delay, execute: timer)
+    }
+
+    private func cancelSave(_ field: Edit) {
+        debounceLock.lock()
+        pendingEdits.removeValue(forKey: field)?.timer.cancel()
+        debounceLock.unlock()
+    }
+
+    func scheduleDebouncedConfigUpdate(_ updater: @escaping (inout DiskHealthConfig) -> Void) {
+        ConfigManager.shared.updateConfig(persist: false, updater)
+        scheduleSave(.slider, delay: 0.25) { ConfigManager.shared.persistCurrentConfig() }
     }
 
     func updateTelegramChatId(_ newValue: String) {
-        self.telegramChatIdText = newValue
-        debounceLock.lock()
-        chatIdSaveWorkItem?.cancel()
-        var workRef: DispatchWorkItem?
-        let work = DispatchWorkItem { [weak self] in
-            ConfigManager.shared.updateConfig { $0.telegramChatId = newValue }
-            guard let self else { return }
-            self.debounceLock.lock()
-            if self.chatIdSaveWorkItem === workRef {
-                self.chatIdSaveWorkItem = nil
-            }
-            self.debounceLock.unlock()
-        }
-        workRef = work
-        chatIdSaveWorkItem = work
-        debounceLock.unlock()
-        configCommitQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
+        telegramChatIdText = newValue
+        scheduleSave(.chatID) { ConfigManager.shared.updateConfig { $0.telegramChatId = newValue } }
     }
 
     func updateAlertScriptPath(_ newValue: String) {
-        self.alertScriptPathText = newValue
-        debounceLock.lock()
-        alertScriptSaveWorkItem?.cancel()
-        var workRef: DispatchWorkItem?
-        let work = DispatchWorkItem { [weak self] in
-            ConfigManager.shared.updateConfig { $0.alertScriptPath = newValue }
-            guard let self else { return }
-            self.debounceLock.lock()
-            if self.alertScriptSaveWorkItem === workRef {
-                self.alertScriptSaveWorkItem = nil
-            }
-            self.debounceLock.unlock()
-        }
-        workRef = work
-        alertScriptSaveWorkItem = work
-        debounceLock.unlock()
-        configCommitQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
-    }
-
-    private func cancelAllPendingDebouncedSaves() {
-        debounceLock.lock()
-        pendingSliderWorkItem?.cancel()
-        pendingSliderWorkItem = nil
-        chatIdSaveWorkItem?.cancel()
-        chatIdSaveWorkItem = nil
-        alertScriptSaveWorkItem?.cancel()
-        alertScriptSaveWorkItem = nil
-        tokenSaveWorkItem?.cancel()
-        tokenSaveWorkItem = nil
-        webhookSaveWorkItem?.cancel()
-        webhookSaveWorkItem = nil
-        requiredSubpathsSaveWorkItem?.cancel()
-        requiredSubpathsSaveWorkItem = nil
-        debounceLock.unlock()
+        alertScriptPathText = newValue
+        scheduleSave(.script) { ConfigManager.shared.updateConfig { $0.alertScriptPath = newValue } }
     }
 
     func flushPendingTextFieldCommitsAsync() {
-        let chatVal = self.telegramChatIdText
-        let scriptVal = self.alertScriptPathText
-        let tokVal = self.botToken
-        let hookVal = self.webhookUrl
-        let subpathsParsed = self.requiredSubpathsText
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-
         debounceLock.lock()
-        let hadSlider = (pendingSliderWorkItem != nil)
-        pendingSliderWorkItem?.cancel()
-        pendingSliderWorkItem = nil
-        let hadChat = (chatIdSaveWorkItem != nil)
-        chatIdSaveWorkItem?.cancel()
-        chatIdSaveWorkItem = nil
-        let hadScript = (alertScriptSaveWorkItem != nil)
-        alertScriptSaveWorkItem?.cancel()
-        alertScriptSaveWorkItem = nil
-        let hadToken = (tokenSaveWorkItem != nil)
-        tokenSaveWorkItem?.cancel()
-        tokenSaveWorkItem = nil
-        let hadWebhook = (webhookSaveWorkItem != nil)
-        webhookSaveWorkItem?.cancel()
-        webhookSaveWorkItem = nil
-        let hadSubpaths = (requiredSubpathsSaveWorkItem != nil)
-        requiredSubpathsSaveWorkItem?.cancel()
-        requiredSubpathsSaveWorkItem = nil
+        let edits = Edit.allCases.compactMap { pendingEdits.removeValue(forKey: $0) }
         debounceLock.unlock()
-
-        guard hadSlider || hadChat || hadScript || hadToken || hadWebhook || hadSubpaths else { return }
-        configCommitQueue.async {
-            if hadSlider {
-                ConfigManager.shared.persistCurrentConfig()
-            }
-            if hadChat {
-                ConfigManager.shared.updateConfig { $0.telegramChatId = chatVal }
-            }
-            if hadScript {
-                ConfigManager.shared.updateConfig { $0.alertScriptPath = scriptVal }
-            }
-            if hadSubpaths {
-                ConfigManager.shared.updateConfig { $0.requiredSubpaths = subpathsParsed }
-            }
-            if hadToken {
-                self.persistBotTokenSerialized(tokVal)
-            }
-            if hadWebhook {
-                self.persistWebhookUrlSerialized(hookVal)
-            }
+        for edit in edits {
+            edit.timer.cancel()
+            configCommitQueue.async { edit.save() }
         }
     }
 
@@ -527,27 +441,9 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    private let debounceLock = NSLock()
-    private var tokenSaveWorkItem: DispatchWorkItem?
-
     func updateBotToken(_ newValue: String) {
-        self.botToken = newValue
-        debounceLock.lock()
-        tokenSaveWorkItem?.cancel()
-        var workRef: DispatchWorkItem?
-        let work = DispatchWorkItem { [weak self] in
-            self?.persistBotTokenSerialized(newValue)
-            guard let self else { return }
-            self.debounceLock.lock()
-            if self.tokenSaveWorkItem === workRef {
-                self.tokenSaveWorkItem = nil
-            }
-            self.debounceLock.unlock()
-        }
-        workRef = work
-        tokenSaveWorkItem = work
-        debounceLock.unlock()
-        configCommitQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
+        botToken = newValue
+        scheduleSave(.token) { [weak self] in self?.persistBotTokenSerialized(newValue) }
     }
 
     private func persistBotTokenSerialized(_ val: String) {
@@ -561,36 +457,15 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func commitBotTokenNow(_ val: String) {
-        debounceLock.lock()
-        tokenSaveWorkItem?.cancel()
-        tokenSaveWorkItem = nil
-        debounceLock.unlock()
-
+        cancelSave(.token)
         configCommitQueue.sync {
             persistBotTokenSerialized(val)
         }
     }
 
-    private var webhookSaveWorkItem: DispatchWorkItem?
-
     func updateWebhookUrl(_ newValue: String) {
-        self.webhookUrl = newValue
-        debounceLock.lock()
-        webhookSaveWorkItem?.cancel()
-        var workRef: DispatchWorkItem?
-        let work = DispatchWorkItem { [weak self] in
-            self?.persistWebhookUrlSerialized(newValue)
-            guard let self else { return }
-            self.debounceLock.lock()
-            if self.webhookSaveWorkItem === workRef {
-                self.webhookSaveWorkItem = nil
-            }
-            self.debounceLock.unlock()
-        }
-        workRef = work
-        webhookSaveWorkItem = work
-        debounceLock.unlock()
-        configCommitQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
+        webhookUrl = newValue
+        scheduleSave(.webhook) { [weak self] in self?.persistWebhookUrlSerialized(newValue) }
     }
 
     private func persistWebhookUrlSerialized(_ val: String) {
@@ -605,11 +480,7 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func commitWebhookUrlNow(_ val: String) {
-        debounceLock.lock()
-        webhookSaveWorkItem?.cancel()
-        webhookSaveWorkItem = nil
-        debounceLock.unlock()
-
+        cancelSave(.webhook)
         configCommitQueue.sync {
             persistWebhookUrlSerialized(val)
         }
@@ -672,7 +543,10 @@ final class SettingsViewModel: ObservableObject {
     func runSurfaceScanAction() {
         guard !isRunningSurfaceScan else { return }
         let mode = selectedSurfaceScanMode
-        let targetMount = DiskHealthMonitor.shared.publishedSnapshot?.mountPoint
+        guard let disk = DiskHealthMonitor.shared.publishedSnapshot, disk.isMounted,
+              !disk.mountPoint.isEmpty, !disk.isControllerUnresponsive else { return }
+        let targetMount = disk.mountPoint
+        surfaceScanProgress = nil
         let token = DiskHealthMonitor.SurfaceScanCancellationToken()
         surfaceScanCancelToken = token
         isRunningSurfaceScan = true
@@ -812,7 +686,7 @@ final class SettingsViewModel: ObservableObject {
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
-            cancelAllPendingDebouncedSaves()
+            flushPendingTextFieldCommitsAsync()
             configCommitQueue.async { [weak self] in
                 let ok = ConfigManager.shared.importConfigFile(at: url)
                 let cfg = ConfigManager.shared.currentConfig
@@ -931,8 +805,10 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    func loadApfsSnapshots(mountPath: String = "/") {
-        let target = mountPath.isEmpty ? "/" : mountPath
+    func loadApfsSnapshots(mountPath target: String) {
+        guard !target.isEmpty, !isLoadingSnapshots else { return }
+        apfsSnapshots = []
+        snapshotThinningStatus = nil
         snapshotRequestGen += 1
         let gen = snapshotRequestGen
         apfsSnapshotsMount = target
@@ -947,11 +823,11 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    func thinApfsSnapshots(mountPath: String = "/", targetGB: UInt64 = 20) {
-        let target = mountPath.isEmpty ? "/" : mountPath
+    func thinApfsSnapshots(mountPath target: String, targetGB: UInt64 = 20) {
+        guard !isLoadingSnapshots, !target.isEmpty, target == apfsSnapshotsMount, !apfsSnapshots.isEmpty else { return }
+        isLoadingSnapshots = true
         snapshotRequestGen += 1
         let gen = snapshotRequestGen
-        apfsSnapshotsMount = target
         snapshotThinningStatus = "Thinning snapshots on '\(target)'..."
         DispatchQueue.global(qos: .userInitiated).async {
             let bytes = max(1, min(targetGB, 500)) * 1_000_000_000
@@ -959,6 +835,7 @@ final class SettingsViewModel: ObservableObject {
             let updated = ApfsSnapshotService.shared.listSnapshots(mountPath: target)
             DispatchQueue.main.async {
                 guard self.snapshotRequestGen == gen else { return }
+                self.isLoadingSnapshots = false
                 self.apfsSnapshots = updated
                 let detail = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
                 if res.isSuccess {
@@ -985,6 +862,7 @@ final class SettingsViewModel: ObservableObject {
         }
         blockerRequestGen += 1
         let gen = blockerRequestGen
+        openFileBlockers = []
         inspectingBlockerTarget = trimmed
         isLoadingBlockers = true
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1006,6 +884,9 @@ final class SettingsViewModel: ObservableObject {
             return
         }
         guard !isUnmountingVolume else { return }
+        blockerRequestGen += 1
+        let gen = blockerRequestGen
+        isLoadingBlockers = false
         isUnmountingVolume = true
         unmountStatusMessage = force ? "Force unmounting '\(norm)'..." : "Unmounting '\(norm)'..."
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1015,6 +896,7 @@ final class SettingsViewModel: ObservableObject {
             }
             DispatchQueue.main.async {
                 self.isUnmountingVolume = false
+                guard self.blockerRequestGen == gen else { return }
                 let out = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.unmountStatusMessage = res.isSuccess
                     ? "Volume '\(norm)' unmounted successfully."
@@ -1031,7 +913,7 @@ final class SettingsViewModel: ObservableObject {
 
     func terminateBlockerAction(_ blocker: OpenFileBlocker, mountPath: String) {
         let trimmed = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, inspectingBlockerTarget == trimmed, !isLoadingBlockers, !isUnmountingVolume else { return }
         blockerRequestGen += 1
         let gen = blockerRequestGen
         isLoadingBlockers = true

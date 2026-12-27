@@ -55,7 +55,7 @@ public final class ApfsSnapshotService {
     /// Validates and normalizes target path ensuring it is an absolute path, has no traversal
     /// path components, and resolves to a valid mounted APFS filesystem.
     public func validatedApfsMountPoint(_ path: String) -> String? {
-        let candidate = path.isEmpty ? "/" : path
+        let candidate = path
         guard candidate.hasPrefix("/"),
               !candidate.contains("\0"),
               !candidate.split(separator: "/").contains("..") else { return nil }
@@ -74,8 +74,8 @@ public final class ApfsSnapshotService {
             }
         }
 
-        // Must resolve to an APFS filesystem
-        guard fstype == "apfs" else { return nil }
+        // A stale mount directory can still exist on its parent filesystem.
+        guard fstype == "apfs", candidate == mountOn || candidate == mountOn + "/" else { return nil }
         return mountOn
     }
 

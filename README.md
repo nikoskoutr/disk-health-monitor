@@ -50,6 +50,8 @@ Directly built on **IOKit**, **DiskArbitration**, **CoreFoundation**, and **Secu
 
 ## System Architecture
 
+See the [v3.7–v4.0 implementation roadmap](docs/superpowers/roadmap.md) for proposed releases and verification criteria.
+
 > [!TIP]
 > For the comprehensive architectural specification including arc42 sections, C4 Model-as-Code diagrams, runtime sequence diagrams, lock hierarchies, and ADRs, consult the [System Architecture Specification](ARCHITECTURE.md).
 

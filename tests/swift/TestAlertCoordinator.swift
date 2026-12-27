@@ -374,6 +374,28 @@ func runAlertCoordinatorTests() {
             let drain2 = outbox72.drainDueItems(nowTs: t0 + 120.0, maxDurationSeconds: 5.0) { _ in (true, nil, "") }
             assertTrue(drain2.delivered == 1 && drain2.remaining == 0, "Drain at +120s must deliver remaining webhook item")
 
+            // Another process can replace the payload while the sender runs outside the file lock.
+            let writer = AlertOutboxStore(customFilePath: outboxPath72)
+            func enqueueUpdate(_ text: String, at time: TimeInterval) {
+                writer.enqueue(channel: .telegram, driveKey: "D1", issueCode: "MEDIA_ERRORS",
+                               title: text, eventType: "health_alert", htmlText: text, snapshotJSON: nil, nowTs: time)
+            }
+            enqueueUpdate("Initial", at: t0 + 130)
+            outbox72.drainDueItems(nowTs: t0 + 160) { _ in
+                enqueueUpdate("Second", at: t0 + 161)
+                return (true, nil, "")
+            }
+            assertTrue(writer.pendingItems(nowTs: t0 + 162).first?.htmlText == "Second",
+                       "Successful delivery must not delete a newer alert with the same key")
+            outbox72.drainDueItems(nowTs: t0 + 191) { _ in
+                enqueueUpdate("Third", at: t0 + 192)
+                return (false, 600, "Old failure")
+            }
+            let replacement = writer.pendingItems(nowTs: t0 + 193).first
+            assertTrue(replacement?.htmlText == "Third" && replacement?.attemptCount == 0 &&
+                       replacement?.nextAttemptAt == t0 + 222,
+                       "Failed delivery must not overwrite a newer alert's retry schedule")
+
             // 72d. Recovery clears issue cooldown immediately so re-failure after flap window alerts immediately
             var recState72 = DiskPersistentState()
             recState72.dailySummaryEnabled = false

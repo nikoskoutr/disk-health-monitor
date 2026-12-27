@@ -477,9 +477,17 @@ func runSecurityAndNetworkTests() {
             assertTrue(metricsText.contains("# TYPE disk_free_bytes gauge"), "Metrics must declare disk_free_bytes gauge")
 
             // Test server start / stop cycle on ephemeral port
-            server.start(port: 19108)
+            server.start(port: 19108, authTokenOverride: "initial-token")
             assertTrue(server.running, "Server must be running after start()")
             assertTrue(server.port == 19108, "Server port must match 19108")
+            let protectedRequest = "GET /metrics HTTP/1.1\r\n\r\n"
+            assertTrue(server.routeRequest(protectedRequest).contains("401 Unauthorized"),
+                       "Requests must enforce the token validated at bind time")
+            server.start(port: 19108, authTokenOverride: "rotated-token")
+            assertTrue(server.routeRequest("GET /metrics HTTP/1.1\r\nAuthorization: Bearer initial-token\r\n\r\n").contains("401 Unauthorized"),
+                       "Restarting on the same endpoint must revoke the previous token")
+            assertTrue(server.routeRequest("GET /metrics HTTP/1.1\r\nAuthorization: Bearer rotated-token\r\n\r\n").contains("200 OK"),
+                       "Restarting on the same endpoint must accept the new token")
             server.stop()
             assertTrue(!server.running, "Server must stop running after stop()")
 

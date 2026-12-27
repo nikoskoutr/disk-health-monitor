@@ -589,7 +589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.updateDiskCache()
                 }
                 let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: runForceCanary, allowNotifications: true)
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [runRefreshDiskCache] in
                     if runRefreshDiskCache {
                         if self.isMenuOpen {
                             self.pendingMenuRebuildAfterClose = true

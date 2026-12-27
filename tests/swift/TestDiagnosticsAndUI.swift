@@ -56,6 +56,13 @@ func runDiagnosticsAndUITests() {
         assertTrue(savedSecret == immediateToken, "SecretStore must contain immediately committed token")
         assertTrue(ConfigManager.shared.currentConfig.telegramBotToken == "REDACTED_IN_KEYCHAIN", "ConfigManager must redact committed token")
 
+        // Closing the window must commit the edit even if a queued UI refresh replaced the field.
+        vm.updateBotToken(debouncedToken)
+        vm.botToken = immediateToken
+        vm.flushPendingTextFieldCommitsAsync()
+        vm.commitWebhookUrlNow(vm.webhookUrl) // Drain the serial queue.
+        assertTrue(SecretStore.shared.getSecret(forKey: "telegramBotToken") == debouncedToken, "Flush must use the pending edit")
+
         // Clearing token
         vm.commitBotTokenNow("")
         let clearedSecret = SecretStore.shared.getSecret(forKey: "telegramBotToken")
@@ -912,11 +919,18 @@ func runDiagnosticsAndUITests() {
             assertTrue(probeRes["disk99"]?.canaryResult?.ok == true, "Probe result must reflect mock canary probe ok")
             assertTrue(probeRes["disk99"]?.timedOut == false, "Probe must not time out for mock provider")
 
-            let sss = SurfaceScannerService.shared
-            let extentsA = sss.damagedExtents(forMount: "/Volumes/DriveA")
-            let extentsB = sss.damagedExtents(forMount: "/Volumes/DriveB_Healthy")
-            assertTrue(extentsA.isEmpty, "DriveA should have empty extents initially")
-            assertTrue(extentsB.isEmpty, "DriveB must have empty extents (no fallback to another drive)")
+            var scanState = DiskPersistentState()
+            let damage = DamagedPhysicalExtent(filePath: "/Volumes/Backup/file", logicalOffset: 0,
+                                               physicalLbaOffset: 0, contiguousBytes: 4096, errorCode: EIO)
+            let failure = SurfaceScannerService.ScanResult(ok: false, summary: "First read failed",
+                                                          readErrors: 1, damagedExtents: [damage])
+            PersistentStateStore.applyScanResult(failure, driveKey: "A", to: &scanState)
+            let clean = SurfaceScannerService.ScanResult(ok: true, summary: "Passed", completedFullScan: true)
+            PersistentStateStore.applyScanResult(clean, driveKey: "B", to: &scanState)
+            assertTrue(scanState.getDriveState(key: "A").damagedExtents == [damage], "Drive A must retain first-read failure")
+            assertTrue(scanState.getDriveState(key: "B").damagedExtents.isEmpty, "Replacement drive must not inherit damage")
+            PersistentStateStore.applyScanResult(clean, driveKey: "A", to: &scanState)
+            assertTrue(scanState.getDriveState(key: "A").damagedExtents.isEmpty, "Full scan clears the original drive")
 
             let safeBlocker = OpenFileBlocker(pid: 99999, processName: "unresponsive_app", filePath: "/Volumes/External/data.raw", fd: 4)
             let systemBlocker = OpenFileBlocker(pid: 1, processName: "launchd", filePath: "/Volumes/External/data.raw", fd: 4)
@@ -1411,7 +1425,16 @@ func runDiagnosticsAndUITests() {
             vm78.throttleStatusMessage = "stale"
             vm78.isEditingAutomationRule = true
             vm78.editingAutomationRuleId = "rule-1"
+            vm78.showToken = true
+            vm78.showWebhookUrl = true
+            vm78.showMetricsAuthToken = true
+            vm78.isLoadingBlockers = true
+            vm78.isLoadingSnapshots = true
+            vm78.inspectingBlockerTarget = "/Volumes/Previous"
             vm78.resetTransientWindowState()
+            assertTrue(!vm78.showToken && !vm78.showWebhookUrl && !vm78.showMetricsAuthToken, "Credentials must reopen masked")
+            assertTrue(!vm78.isLoadingBlockers && !vm78.isLoadingSnapshots && vm78.inspectingBlockerTarget == nil,
+                       "Window close must invalidate pending drive inspections")
             assertTrue(
                 vm78.testResult == nil &&
                 vm78.webhookTestResult == nil &&

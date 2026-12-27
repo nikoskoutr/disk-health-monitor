@@ -316,7 +316,8 @@ bool DiskParseAtaSmartData(const uint8_t *raw512, DiskHardwareMetrics *outMetric
     for (int i = 0; i < 30; i++) {
         const uint8_t *attr = raw512 + 2 + (i * 12);
         uint8_t attrId = attr[0];
-        if (attrId == 0) continue;
+        // Skip empty and erased slots. Vendor attributes may still accompany a valid SMART status.
+        if (attrId == 0 || attrId == 0xff) continue;
         foundAnyAttr = true;
         // 6-byte little-endian raw value at bytes 5..10
         uint64_t raw48 = 0;
@@ -1356,6 +1357,9 @@ void DiskReadHardwareMetrics(const char *targetIdentifier, DiskHardwareMetrics *
         }
     }
 
+    // An unresolved device path must never select another disk through fuzzy matching.
+    if (targetIdentifier && strncmp(targetIdentifier, "/dev/", 5) == 0) return;
+
     // 3. If target is empty, NULL, or "auto": pick the first external device (or first internal if no external)
     bool isAuto = (!targetIdentifier || targetIdentifier[0] == '\0' || strcmp(targetIdentifier, "auto") == 0);
 
@@ -1371,11 +1375,6 @@ void DiskReadHardwareMetrics(const char *targetIdentifier, DiskHardwareMetrics *
     io_service_t matchedService = 0;
     io_service_t firstPhysicalService = 0;
     io_service_t substringService = 0;
-
-    const char *query = targetIdentifier;
-    if (query && strncmp(query, "/dev/", 5) == 0) {
-        query += 5;
-    }
 
     while ((service = IOIteratorNext(iter)) != 0) {
         // Lightweight identity check first (no NVMe SMART IPC on non-matching candidates)
@@ -1399,7 +1398,7 @@ void DiskReadHardwareMetrics(const char *targetIdentifier, DiskHardwareMetrics *
                 }
             } else {
                 // 1. Exact match on BSD Name or Serial Number takes immediate priority
-                if ((identity.bsdName[0] != '\0' && (strcasecmp(identity.bsdName, targetIdentifier) == 0 || strcasecmp(identity.bsdName, query) == 0)) ||
+                if ((identity.bsdName[0] != '\0' && strcasecmp(identity.bsdName, targetIdentifier) == 0) ||
                     (identity.serialNumber[0] != '\0' && strcasecmp(identity.serialNumber, targetIdentifier) == 0)) {
                     IOObjectRetain(service);
                     matchedService = service;
@@ -1411,7 +1410,7 @@ void DiskReadHardwareMetrics(const char *targetIdentifier, DiskHardwareMetrics *
                     ((identity.productName[0] != '\0' && strcasestr(identity.productName, targetIdentifier) != NULL) ||
                      (identity.vendorName[0] != '\0' && strcasestr(identity.vendorName, targetIdentifier) != NULL) ||
                      (identity.serialNumber[0] != '\0' && strcasestr(identity.serialNumber, targetIdentifier) != NULL) ||
-                     (strncmp(query, "disk", 4) != 0 && identity.bsdName[0] != '\0' && strcasestr(identity.bsdName, query) != NULL))) {
+                     (strncmp(targetIdentifier, "disk", 4) != 0 && identity.bsdName[0] != '\0' && strcasestr(identity.bsdName, targetIdentifier) != NULL))) {
                     IOObjectRetain(service);
                     substringService = service;
                 }
@@ -1477,7 +1476,7 @@ bool DiskFindMountForBlockDevice(const char *deviceBsdName, char *outMountPoint,
     if (count > allocMounts) {
         count = allocMounts;
     }
-    bool found = false;
+    const char *bestMount = NULL;
     int bestScore = -1;
     uint64_t bestCapacity = 0;
 
@@ -1548,19 +1547,15 @@ bool DiskFindMountForBlockDevice(const char *deviceBsdName, char *outMountPoint,
             }
         }
 
-        if (isExactSliceMatch || isSameDevice) {
-            if (candidateScore > bestScore || (candidateScore == bestScore && candidateCapacity > bestCapacity)) {
-                bestScore = candidateScore;
-                bestCapacity = candidateCapacity;
-                strlcpy(outMountPoint, mountPath, maxLen);
-                found = true;
-                if (candidateScore == 10) {
-                    break;
-                }
-            }
-        }
+        if (!isSameDevice) continue;
+        bestScore = candidateScore;
+        bestCapacity = candidateCapacity;
+        bestMount = mountPath;
+        if (isExactSliceMatch) break;
     }
 
+    bool found = bestMount && strlen(bestMount) < maxLen;
+    if (found) strlcpy(outMountPoint, bestMount, maxLen);
     if (fsList != stackFs) free(fsList);
     IOObjectRelease(targetDev);
     return found;

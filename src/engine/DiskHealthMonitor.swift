@@ -61,7 +61,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         return _isSystemSleeping
     }
     private var recentTemperatureSamples: [String: [(timestamp: TimeInterval, tempC: Int)]] = [:]
-    private var defaultTelemetryProvider: any DiskTelemetryProvider = IOKitTelemetryProvider.shared
+    private let defaultTelemetryProvider: any DiskTelemetryProvider = IOKitTelemetryProvider.shared
 
     private struct DriveThroughputSample {
         var bytesRead: UInt64 = 0
@@ -75,7 +75,6 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     private var throughputSamplesByDrive: [String: DriveThroughputSample] = [:]
 
     private struct PreparedTargetInput {
-        let targetMount: String
         let targetQuery: String
         let driveKeyHint: String
         let disambiguatedDriveKey: String?
@@ -86,12 +85,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     }
 
     private struct PreparedTargetTelemetry {
-        let targetMount: String
         let targetQuery: String
         let disambiguatedDriveKey: String?
         let hardware: DiskHardwareMetrics
         let mountToInspect: String
-        let isAutoDiscovered: Bool
         let fsMetrics: FilesystemMountMetrics
         let subpathsStatus: [String: Bool]
         let apfsContainer: ApfsContainerFleetMetrics?
@@ -331,8 +328,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let code = issueCode.isEmpty ? "*" : issueCode
         let until = Date().timeIntervalSince1970 + durationSeconds
         engineLock.lock()
-        state.snoozedAlerts["\(driveKey):\(code)"] = until
-        saveStateLocked(force: true)
+        state = PersistentStateStore.updateState(currentState: state, lastSavedState: &lastSavedState) {
+            $0.snoozedAlerts["\(driveKey):\(code)"] = until
+        }
         engineLock.unlock()
         ConfigManager.shared.log("Snoozed alert \(driveKey):\(code) for \(Int(durationSeconds / 60)) min.")
     }
@@ -376,7 +374,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             guard offlineSeconds >= grace else { return nil }
         } else {
             // Dirty disconnect past grace triggers CRITICAL; within grace still wait briefly for USB bus re-enumeration
-            guard offlineSeconds >= min(grace, 30.0) || offlineSeconds >= grace else { return nil }
+            guard offlineSeconds >= min(grace, 30.0) else { return nil }
         }
 
         let severity: HealthSeverity = (!observedCleanUnmount || profile.criticalIfMissing) ? .critical : .warning
@@ -481,9 +479,6 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             return []
         }()
         PersistentStateStore.resetBaselines(in: &self.state, activeSnapshots: activeSnapshots)
-        for snap in activeSnapshots where !snap.mountPoint.isEmpty {
-            SurfaceScannerService.shared.clearDamagedExtents(forMount: snap.mountPoint)
-        }
         self.recentTemperatureSamples.removeAll()
         saveStateLocked(force: true, replaceAll: true)
         ConfigManager.shared.log("Persistent baselines and health state reset for active fleet.")
@@ -572,7 +567,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         let bsdName = hw.found ? cStringToSwift(hw.bsdName) : ""
         var resolvedMount = targetMount
-        if resolvedMount.isEmpty && hw.found && !bsdName.isEmpty {
+        if !isAutoDiscovered && resolvedMount.isEmpty && hw.found && !bsdName.isEmpty {
             if let m = provider.findMountPoint(forBsdName: bsdName) {
                 resolvedMount = m
             }
@@ -585,7 +580,6 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let checkSub = shouldCheckSubpaths(cfg: cfg, mountPoint: mountToInspect)
 
         return PreparedTargetInput(
-            targetMount: targetMount,
             targetQuery: targetQuery,
             driveKeyHint: hint,
             disambiguatedDriveKey: disambiguatedDriveKey,
@@ -651,7 +645,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                         continue
                     }
                     inputs.append(prepareInput(
-                        targetMount: "",
+                        targetMount: mnt,
                         targetQuery: bsd,
                         disambiguatedDriveKey: key,
                         preloadedHardware: dev,
@@ -830,12 +824,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             }
 
             return PreparedTargetTelemetry(
-                targetMount: inp.targetMount,
                 targetQuery: inp.targetQuery,
                 disambiguatedDriveKey: inp.disambiguatedDriveKey,
                 hardware: inp.hardware,
                 mountToInspect: effectiveMount,
-                isAutoDiscovered: inp.isAutoDiscovered,
                 fsMetrics: fsMetrics,
                 subpathsStatus: subpathsStatus,
                 apfsContainer: apfsContainer,
@@ -857,7 +849,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         formattedTime: String,
         formattedShortTime: String,
         cfg: DiskHealthConfig,
-        provider: any DiskTelemetryProvider,
+        hostThermalState: ProcessInfo.ThermalState,
         pendingActions: inout [PlannedActionExecution],
         pendingScheduledVerify: inout (mount: String, key: String)?
     ) -> DiskHealthSnapshot {
@@ -938,14 +930,6 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         var driveState = state.getDriveState(key: driveKey, bsdName: bsdName, serial: serialNumber)
         PersistentStateStore.synchronizeBaselines(driveState: &driveState, hardware: hw, filesystem: fsMetrics)
-        let liveDamagedExtents = SurfaceScannerService.shared.damagedExtents(forMount: fsMetrics.mountPoint)
-        let mergedDamagedExtents = SurfaceScannerService.mergeDamagedExtents(
-            existing: driveState.damagedExtents,
-            incoming: liveDamagedExtents
-        )
-        if mergedDamagedExtents != driveState.damagedExtents {
-            driveState.damagedExtents = mergedDamagedExtents
-        }
         state.drives[driveKey] = driveState
 
         let effectiveCfg = cfg.effectiveThresholds(forDriveKey: driveKey, hardware: hw)
@@ -968,13 +952,13 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             hasIntervalReadLatency: hasIntervalReadLatency,
             hasIntervalWriteLatency: hasIntervalWriteLatency,
             inWakeGrace: inWakeGrace,
-            hostThermalState: provider.currentHostThermalState(),
+            hostThermalState: hostThermalState,
             driveState: driveState,
             recentTemperatureSamples: recentTemperatureSamples[driveKey] ?? [],
             apfsContainer: prepared.apfsContainer,
             isControllerUnresponsive: prepared.isQuarantined,
             driveKey: driveKey,
-            damagedExtents: mergedDamagedExtents,
+            damagedExtents: driveState.damagedExtents,
             acknowledgedFaults: state.acknowledgedFaults
         )
 
@@ -1103,7 +1087,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             isControllerUnresponsive: prepared.isQuarantined,
             busErrorCount: hw.busErrorCount,
             busResetCount: hw.busResetCount,
-            damagedExtents: mergedDamagedExtents,
+            damagedExtents: driveState.damagedExtents,
             apfsContainer: prepared.apfsContainer
         )
 
@@ -1150,7 +1134,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             }
         }
 
-        if allowNotifications && !sleepingNow && !isVerifyingInternal && pendingScheduledVerify == nil && cfg.scheduledVerifyIntervalHours > 0 && fsMetrics.isMounted {
+        if allowNotifications && !sleepingNow && !isVerifyingInternal && pendingScheduledVerify == nil &&
+           cfg.scheduledVerifyIntervalHours > 0 && fsMetrics.isMounted && !prepared.isQuarantined {
             let intervalSec = Double(cfg.scheduledVerifyIntervalHours) * 3600.0
             if (nowTs - driveState.lastVerifyTimestamp) >= intervalSec {
                 pendingScheduledVerify = (fsMetrics.mountPoint, driveKey)
@@ -1222,7 +1207,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 formattedTime: formattedTime,
                 formattedShortTime: formattedShortTime,
                 cfg: cfg,
-                provider: provider,
+                hostThermalState: hostThermalState,
                 pendingActions: &pendingActions,
                 pendingScheduledVerify: &pendingScheduledVerify
             )
@@ -1328,9 +1313,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         }
         let resolvedSelectedKey = selectedDashboardDriveKeyInternal
         let primary = snapshots.first(where: { $0.driveKey == resolvedSelectedKey }) ?? multi.primarySnapshot ?? snapshots.first
-        if let primary {
-            self.latestSnapshotInternal = primary
-        }
+        self.latestSnapshotInternal = primary
         snapshotLock.unlock()
 
         if persistState, let primary {
@@ -1362,16 +1345,14 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 self.selectedDashboardDriveKeyInternal = effectiveKey
             }
             let effectivePrimary = multi.disks.first(where: { $0.driveKey == effectiveKey }) ?? primary
-            if let effectivePrimary {
-                self.latestSnapshotInternal = effectivePrimary
-            }
+            self.latestSnapshotInternal = effectivePrimary
             self.snapshotLock.unlock()
 
             if self.selectedDashboardDriveKey != effectiveKey {
                 self.selectedDashboardDriveKey = effectiveKey
             }
             self.publishedMultiSnapshot = multi
-            if let effectivePrimary { self.publishedSnapshot = effectivePrimary }
+            self.publishedSnapshot = effectivePrimary
         }
         if Thread.isMainThread {
             publishSnapshots()
@@ -1498,6 +1479,16 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             resolvedSnap = self.evaluateHealth(forceCanary: false, allowNotifications: false)
         }
 
+        let snapMount = resolvedSnap.mountPoint
+        let cfgVol = ConfigManager.shared.currentConfig.targetVolumePath ?? ""
+        let target = targetMountOverride ?? [snapMount, cfgVol].first(where: { !$0.isEmpty })
+            ?? (resolvedSnap.hardwareFound && !resolvedSnap.bsdName.isEmpty ? "/dev/\(resolvedSnap.bsdName)" : "")
+        guard !target.isEmpty, !resolvedSnap.isControllerUnresponsive,
+              resolvedSnap.hardwareFound || resolvedSnap.isMounted else {
+            completion?(false, "Verification aborted: Selected drive is unavailable.")
+            return
+        }
+
         engineLock.lock()
         if isVerifyingInternal {
             engineLock.unlock()
@@ -1507,9 +1498,6 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         isVerifyingInternal = true
         engineLock.unlock()
 
-        let snapMount = resolvedSnap.mountPoint
-        let cfgVol = ConfigManager.shared.currentConfig.targetVolumePath ?? ""
-        let target = targetMountOverride ?? (!snapMount.isEmpty ? snapMount : (!cfgVol.isEmpty ? cfgVol : (!resolvedSnap.bsdName.isEmpty ? "/dev/\(resolvedSnap.bsdName)" : "/")))
         let capturedDriveKey = driveKeyOverride ?? resolvedSnap.driveKey
 
         if Thread.isMainThread {
@@ -1537,7 +1525,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
             ConfigManager.shared.log("Volume verification finished: ok=\(ok), result=\(summary)")
 
-            let fleet = self.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: !ok)
+            let fleet = self.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: sendTelegram && !ok)
             let updatedSnap = fleet.disks.first(where: { $0.driveKey == capturedDriveKey })
                 ?? fleet.primarySnapshot
                 ?? self.currentSnapshot
@@ -1699,33 +1687,50 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         maxBytesToScan: UInt64? = nil,
         cancellationToken: SurfaceScanCancellationToken? = nil,
         progressHandler: ((SurfaceScanProgress) -> Void)? = nil
-    ) -> (ok: Bool, filesScanned: Int, bytesScanned: UInt64, readErrors: Int, elapsedMs: Double, summary: String) {
+    ) -> SurfaceScannerService.ScanResult {
         let provider = self.defaultTelemetryProvider
-        let targetPath: String = {
-            if let explicit = targetMount, !explicit.isEmpty { return explicit }
-            if let cfgTarget = ConfigManager.shared.currentConfig.targetVolumePath, !cfgTarget.isEmpty { return cfgTarget }
-            if let snap = self.currentSnapshot, snap.isMounted, !snap.mountPoint.isEmpty, !snap.isControllerUnresponsive {
-                return snap.mountPoint
+        let cfg = ConfigManager.shared.currentConfig
+        let targetPath: String
+        if let mount = targetMount ?? cfg.targetVolumePath, !mount.isEmpty {
+            targetPath = mount
+        } else if let query = cfg.targetDeviceQuery, !query.isEmpty {
+            let hardware = provider.readHardwareMetrics(query: query)
+            let bsdName = cStringToSwift(hardware.bsdName)
+            guard hardware.found, let mount = provider.findMountPoint(forBsdName: bsdName) else {
+                return .init(ok: false, summary: "Surface scan aborted: No mounted volume for device '\(query)'.")
             }
-            if let multi = self.currentMultiSnapshot {
-                if let healthyInternal = multi.disks.first(where: { $0.isInternal && $0.isMounted && !$0.isControllerUnresponsive }) {
-                    return healthyInternal.mountPoint
-                }
-                if let healthyAny = multi.disks.first(where: { $0.isMounted && !$0.isControllerUnresponsive }) {
-                    return healthyAny.mountPoint
-                }
+            targetPath = mount
+        } else if let snap = currentSnapshot {
+            guard snap.isMounted, !snap.mountPoint.isEmpty, !snap.isControllerUnresponsive else {
+                return .init(ok: false, summary: "Surface scan aborted: Selected drive is unavailable.")
             }
-            return "/"
-        }()
+            targetPath = snap.mountPoint
+        } else {
+            targetPath = "/"
+        }
 
         if ParallelDriveProber.shared.isMountQuarantined(targetPath) {
-            return (false, 0, 0, 1, 0.0, "Surface scan aborted: Target volume '\(targetPath)' is quarantined due to unresponsive storage controller.")
+            return .init(ok: false, summary: "Surface scan aborted: Target volume '\(targetPath)' is quarantined due to unresponsive storage controller.")
         }
 
         let fsMetrics = provider.inspectFilesystem(mountPath: targetPath)
         guard fsMetrics.isMounted, !fsMetrics.mountPoint.isEmpty else {
-            return (false, 0, 0, 1, 0.0, "Surface scan aborted: Target volume '\(targetPath)' is not mounted.")
+            return .init(ok: false, summary: "Surface scan aborted: Target volume '\(targetPath)' is not mounted.")
         }
+
+        // Capture identity before I/O. A disconnect can remove the disk from the next poll.
+        let mount = fsMetrics.mountPoint
+        let driveKey: String = {
+            if let disk = currentMultiSnapshot?.disks.first(where: { $0.isMounted && $0.mountPoint == mount }) {
+                return disk.driveKey
+            }
+            let hardware = provider.readHardwareMetrics(query: mount)
+            return DiskHealthSnapshot.canonicalDriveKey(
+                serialNumber: cStringToSwift(hardware.serialNumber),
+                bsdName: cStringToSwift(hardware.bsdName),
+                mountPoint: mount
+            )
+        }()
 
         let res = SurfaceScannerService.shared.runSurfaceReadScan(
             mountPoint: fsMetrics.mountPoint,
@@ -1736,29 +1741,15 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             cancellationToken: cancellationToken,
             progressHandler: progressHandler
         )
-        let liveExtents = SurfaceScannerService.shared.damagedExtents(forMount: fsMetrics.mountPoint)
-        if res.ok && mode == .full && res.readErrors == 0 {
-            let normMount = (fsMetrics.mountPoint as NSString).standardizingPath
-            engineLock.lock()
-            let disksSnapshot: [DiskHealthSnapshot] = {
-                snapshotLock.lock()
-                defer { snapshotLock.unlock() }
-                return latestMultiSnapshotInternal?.disks ?? []
-            }()
-            let clearedKeys = disksSnapshot
-                .filter { ($0.mountPoint as NSString).standardizingPath == normMount }
-                .map(\.driveKey)
-            self.state = PersistentStateStore.updateState(currentState: self.state, lastSavedState: &self.lastSavedState) { st in
-                for key in clearedKeys {
-                    st.updateDriveState(key: key) { $0.damagedExtents = [] }
-                    st.acknowledgedFaults.removeValue(forKey: "\(key):SURFACE_READ_ERRORS")
-                }
-            }
-            engineLock.unlock()
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                _ = self?.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: true)
-            }
-        } else if res.readErrors > 0 || !liveExtents.isEmpty {
+        guard res.completedFullScan || !res.damagedExtents.isEmpty else { return res }
+
+        // CLI exits immediately after this call. Commit the scan result before returning.
+        engineLock.lock()
+        state = PersistentStateStore.updateState(currentState: state, lastSavedState: &lastSavedState) { stored in
+            PersistentStateStore.applyScanResult(res, driveKey: driveKey, to: &stored)
+        }
+        engineLock.unlock()
+        if res.readErrors > 0 {
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 _ = self?.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: true, persistState: true)
             }

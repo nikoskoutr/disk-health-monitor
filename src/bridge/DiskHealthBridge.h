@@ -147,7 +147,7 @@ int DiskListAllDevices(DiskHardwareMetrics *outArray, int maxCount);
  * @param deviceBsdName Darwin whole-disk BSD name (e.g. "disk0").
  * @param outMountPoint Output buffer to store resolved mount path (e.g. "/" or "/Volumes/T7").
  * @param maxLen Capacity of @p outMountPoint buffer in bytes.
- * @return True if a valid mount point was successfully resolved; false otherwise.
+ * @return True only if the complete mount path fits, including its terminating NUL.
  * @note Thread-safe. Implements stackFs[64] fast path to eliminate heap allocation.
  */
 bool DiskFindMountForBlockDevice(const char *deviceBsdName, char *outMountPoint, size_t maxLen);

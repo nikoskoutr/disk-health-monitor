@@ -77,10 +77,6 @@ struct StatisticsAndInsightsTab: View {
         .onReceive(monitor.$publishedMultiSnapshot.dropFirst()) { _ in
             viewModel.refreshHistoryCharts(for: activeDisks)
         }
-        .onReceive(monitor.$selectedDashboardDriveKey.dropFirst()) { _ in
-            viewModel.apfsSnapshots = []
-            viewModel.snapshotThinningStatus = nil
-        }
     }
 
     // MARK: - 1. Fleet Summary Card
@@ -313,11 +309,10 @@ struct StatisticsAndInsightsTab: View {
 
     @ViewBuilder
     private var apfsSnapshotsCard: some View {
-        let selectedDisk = activeDisks.first(where: { $0.driveKey == monitor.selectedDashboardDriveKey }) ?? activeDisks.first
-        let isMounted = selectedDisk?.isMounted == true && !(selectedDisk?.mountPoint.isEmpty ?? true)
-        let isApfs = selectedDisk?.filesystemType.lowercased() == "apfs" || (selectedDisk == nil)
-        let canManageSnapshots = isMounted && isApfs
-        let activeMount = isMounted ? selectedDisk!.mountPoint : (selectedDisk == nil ? "/" : "")
+        let selectedDisk = monitor.publishedSnapshot
+        let activeMount = selectedDisk?.mountPoint ?? ""
+        let canManageSnapshots = selectedDisk?.isMounted == true && !activeMount.isEmpty &&
+            selectedDisk?.filesystemType.lowercased() == "apfs"
 
         SettingsCard(title: "APFS Local Snapshots & Retention (Time Machine)", icon: "camera.metering.matrix", iconColor: .teal) {
             VStack(alignment: .leading, spacing: 10) {

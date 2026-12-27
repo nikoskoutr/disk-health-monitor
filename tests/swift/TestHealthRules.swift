@@ -282,6 +282,17 @@ func runHealthRulesTests() {
 
     do {
         print("=== Swift Unit Test 17: runVolumeVerification Re-Entrancy Guard (IMPROVE-V2-08) ===")
+        // The preceding test leaves an unmounted stub selected. Reject it before spawning diskutil.
+        var unavailable = false
+        monitor.runVolumeVerification(sendTelegram: false) { ok, message in
+            unavailable = !ok && message.contains("unavailable")
+        }
+        assertTrue(unavailable, "An absent target must not verify another volume")
+
+        // Exercise the real asynchronous guard with a synthetic mounted target, never a live disk.
+        let provider = MockTelemetryProvider()
+        provider.filesystemMetrics = FilesystemMountMetrics(isMounted: true, mountPoint: "/Volumes/__VerificationFixture__")
+        _ = monitor.evaluateHealth(allowNotifications: false, persistState: false, telemetryProvider: provider)
         let verifyGroup = DispatchGroup()
         var verifyResults: [String] = []
         let resultsLock = NSLock()
@@ -716,23 +727,27 @@ func runHealthRulesTests() {
         // 31d. IMPROVE-V10-05: Verify SettingsView custom target preservation
         let settingsVM = SettingsViewModel()
         settingsVM.refreshDiskList()
-        // Allow background thread to populate availableDisks
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        func waitForDisk(_ id: String) -> Bool {
+            let deadline = Date().addingTimeInterval(5)
+            while !settingsVM.availableDisks.contains(where: { $0.id == id }) {
+                guard Date() < deadline else { return false }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            return true
+        }
         cfgMgr.updateConfig { cfg in
             cfg.targetVolumePath = "/Volumes/OfflineCustomBackup"
             cfg.targetDeviceQuery = nil
         }
         settingsVM.refreshDiskList()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        assertTrue(settingsVM.availableDisks.contains(where: { $0.id == "/Volumes/OfflineCustomBackup" }), "availableDisks must contain offline targetVolumePath")
+        assertTrue(waitForDisk("/Volumes/OfflineCustomBackup"), "availableDisks must contain offline targetVolumePath")
 
         cfgMgr.updateConfig { cfg in
             cfg.targetVolumePath = nil
             cfg.targetDeviceQuery = "SERIAL9999CUSTOM"
         }
         settingsVM.refreshDiskList()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        assertTrue(settingsVM.availableDisks.contains(where: { $0.id == "SERIAL9999CUSTOM" }), "availableDisks must contain custom targetDeviceQuery")
+        assertTrue(waitForDisk("SERIAL9999CUSTOM"), "availableDisks must contain custom targetDeviceQuery")
 
         // 31e. IMPROVE-V10-05: Verify AppDelegate.populateSelectDiskMenu() handles offline volume & device queries
         let appDelegate = AppDelegate()
@@ -849,6 +864,22 @@ func runHealthRulesTests() {
         assertTrue(cancelToken.isCancelled == true, "CancellationToken must report isCancelled == true")
         let cancelledScanRes = monitor.runSurfaceReadScan(mode: .standard, maxBytesToScan: 10 * 1024 * 1024, cancellationToken: cancelToken)
         assertTrue(cancelledScanRes.summary.uppercased().contains("CANCELLED"), "Pre-cancelled surface scan must report cancellation in summary")
+
+        assertTrue(!cancelledScanRes.ok, "Cancellation must never count as successful verification")
+        do {
+            let scanner = SurfaceScannerService()
+            let mount = cfgMgr.configDir
+            let damage = DamagedPhysicalExtent(filePath: mount + "/fixture", logicalOffset: 0,
+                                               physicalLbaOffset: 0, contiguousBytes: 512, errorCode: EIO)
+            var scanState = DiskPersistentState()
+            scanState.updateDriveState(key: "drive") { $0.damagedExtents = [damage] }
+            let limited = scanner.runSurfaceReadScan(mountPoint: mount, totalBytes: 4096,
+                                                     freeBytes: 0, mode: .full, maxBytesToScan: 1)
+            assertTrue(limited.bytesScanned == 1, "Bounded scan should read its one-byte budget")
+            PersistentStateStore.applyScanResult(limited, driveKey: "drive", to: &scanState)
+            assertTrue(scanState.drives["drive"]?.damagedExtents == [damage],
+                       "A byte-limited scan cannot clear existing damage")
+        }
 
         // 32e. COMP-05: Custom Alert Script Execution Hook
         let tempScriptPath = "\(cfgMgr.configDir)/test_alert_hook.sh"
@@ -2563,6 +2594,10 @@ func runHealthRulesTests() {
         // 79c. Crit #1: Transactional unsnoozeAlert survives state.json reload without merge resurrection
         monitor.snoozeAlert(driveKey: "REV79_DRV", issueCode: "DISK_SPACE_WARNING", durationSeconds: 3600)
         assertTrue(monitor.persistentState.snoozedAlerts["REV79_DRV:DISK_SPACE_WARNING"] != nil, "Snooze must be persisted before unsnooze")
+        monitor.snoozeAlert(driveKey: "REV79_DRV", issueCode: "DISK_SPACE_WARNING", durationSeconds: 10)
+        let shorter = PersistentStateStore.loadState().snoozedAlerts["REV79_DRV:DISK_SPACE_WARNING"]
+        assertTrue(shorter == monitor.persistentState.snoozedAlerts["REV79_DRV:DISK_SPACE_WARNING"],
+                   "Shortening a snooze must survive reload")
         monitor.unsnoozeAlert(driveKey: "REV79_DRV", issueCode: "DISK_SPACE_WARNING")
         let reloadedAfterUnsnooze = PersistentStateStore.loadState()
         assertTrue(reloadedAfterUnsnooze.snoozedAlerts["REV79_DRV:DISK_SPACE_WARNING"] == nil, "unsnoozeAlert must delete snooze on disk without merge resurrection")

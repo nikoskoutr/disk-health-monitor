@@ -588,7 +588,10 @@ final class ActionRuleEngine: @unchecked Sendable {
                 : (.failed, "tmutil startbackup failed: \(res.output)")
 
         case .thinApfsSnapshots:
-            let mountTarget = snapshot.mountPoint.isEmpty ? "/" : snapshot.mountPoint
+            let mountTarget = snapshot.mountPoint
+            guard snapshot.isMounted, !mountTarget.isEmpty else {
+                return (.failed, "Cannot thin snapshots on an unmounted drive.")
+            }
             let res = ApfsSnapshotService.shared.thinSnapshots(
                 mountPath: mountTarget,
                 targetPurgeBytes: 10_737_418_240,
@@ -602,7 +605,10 @@ final class ActionRuleEngine: @unchecked Sendable {
 
         case .runVolumeVerification:
             let devPath = Self.normalizedDevPath(for: snapshot.bsdName)
-            let mountTarget = !snapshot.mountPoint.isEmpty ? snapshot.mountPoint : (!devPath.isEmpty ? devPath : "/")
+            let mountTarget = snapshot.isMounted ? snapshot.mountPoint : devPath
+            guard snapshot.hardwareFound, !mountTarget.isEmpty, !snapshot.isControllerUnresponsive else {
+                return (.failed, "Cannot verify an unavailable drive.")
+            }
             DispatchQueue.global(qos: .utility).async {
                 DiskHealthMonitor.shared.runVolumeVerification(
                     targetMountOverride: mountTarget,
@@ -613,11 +619,14 @@ final class ActionRuleEngine: @unchecked Sendable {
             return (.succeeded, "Initiated asynchronous diskutil verifyVolume on '\(mountTarget)'.")
 
         case .runQuickSurfaceScan:
-            let scanTarget = snapshot.mountPoint.isEmpty ? nil : snapshot.mountPoint
+            let scanTarget = snapshot.mountPoint
+            guard snapshot.isMounted, !scanTarget.isEmpty, !snapshot.isControllerUnresponsive else {
+                return (.failed, "Cannot scan an unavailable drive.")
+            }
             DispatchQueue.global(qos: .utility).async {
                 _ = DiskHealthMonitor.shared.runSurfaceReadScan(targetMount: scanTarget, mode: .quick)
             }
-            return (.succeeded, "Initiated asynchronous Quick F_NOCACHE surface scan on '\(scanTarget ?? "default")'.")
+            return (.succeeded, "Initiated asynchronous Quick F_NOCACHE surface scan on '\(scanTarget)'.")
 
         case .exportHtmlReport:
             if let savedPath = DiagnosticExporter.shared.saveDiagnosticReportHTMLToFile(at: nil, snapshot: snapshot) {

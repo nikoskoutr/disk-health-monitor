@@ -328,6 +328,8 @@ func runActionRuleEngineTests() {
 
             // Path validation and safety clamping
             assertTrue(svc.validatedApfsMountPoint("/") != nil, "Root must validate as APFS mount point")
+            assertTrue(svc.validatedApfsMountPoint("") == nil, "An empty mount must never implicitly target root")
+            assertTrue(svc.validatedApfsMountPoint("/usr/bin") == nil, "An ordinary directory must not select its parent filesystem")
             assertTrue(svc.validatedApfsMountPoint("../traversal") == nil, "Traversal path must be rejected")
             assertTrue(svc.validatedApfsMountPoint("/nonexistent/mount/path/404") == nil, "Nonexistent path must be rejected")
 

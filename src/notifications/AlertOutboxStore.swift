@@ -165,9 +165,6 @@ final class AlertOutboxStore: @unchecked Sendable {
                 )
                 items.append(newItem)
             }
-            if items.count > Self.maxItems {
-                items = Array(items.suffix(Self.maxItems))
-            }
             saveItemsLocked(items)
         }
     }
@@ -186,40 +183,41 @@ final class AlertOutboxStore: @unchecked Sendable {
 
         guard !snapshotItems.isEmpty else { return (0, 0) }
 
-        var deliveredKeys = Set<String>()
-        var updatedFailures: [String: (nextAttemptAt: TimeInterval, attemptCount: Int, error: String)] = [:]
+        var outcomes: [(original: AlertOutboxItem, replacement: AlertOutboxItem?)] = []
         var deliveredCount = 0
-
         for item in snapshotItems {
             if ProcessInfo.processInfo.systemUptime >= deadline { break }
             guard item.nextAttemptAt <= nowTs else { continue }
             let result = sender(item)
             if result.ok {
-                deliveredKeys.insert(item.dedupKey)
+                outcomes.append((item, nil))
                 deliveredCount += 1
             } else {
-                let nextAttempt = item.attemptCount + 1
-                let delay = Self.backoffDelay(forAttempt: nextAttempt, retryAfterSeconds: result.retryAfterSeconds)
-                updatedFailures[item.dedupKey] = (nowTs + delay, nextAttempt, result.error)
+                var retry = item
+                if retry.attemptCount < Int.max { retry.attemptCount += 1 }
+                retry.nextAttemptAt = nowTs + Self.backoffDelay(forAttempt: retry.attemptCount, retryAfterSeconds: result.retryAfterSeconds)
+                retry.lastError = result.error
+                outcomes.append((item, retry))
             }
         }
 
-        var remainingCount = 0
+        guard !outcomes.isEmpty else { return (0, snapshotItems.count) }
         lock.lock()
-        withFileLock {
+        defer { lock.unlock() }
+        let remainingCount = withFileLock {
             var latest = loadItemsLocked(nowTs: nowTs)
-            latest.removeAll { deliveredKeys.contains($0.dedupKey) }
-            for i in latest.indices {
-                if let upd = updatedFailures[latest[i].dedupKey] {
-                    latest[i].nextAttemptAt = upd.nextAttemptAt
-                    latest[i].attemptCount = upd.attemptCount
-                    latest[i].lastError = upd.error
+            for (original, replacement) in outcomes {
+                // Another writer may have replaced the same key while delivery ran unlocked.
+                guard let index = latest.firstIndex(of: original) else { continue }
+                if let replacement {
+                    latest[index] = replacement
+                } else {
+                    latest.remove(at: index)
                 }
             }
-            remainingCount = latest.count
             saveItemsLocked(latest)
+            return latest.count
         }
-        lock.unlock()
         return (deliveredCount, remainingCount)
     }
 }

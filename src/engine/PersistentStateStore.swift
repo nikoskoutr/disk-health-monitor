@@ -326,6 +326,20 @@ enum PersistentStateStore {
         }
     }
 
+    /// A mount can be reused by another disk. Apply evidence only to the original drive.
+    static func applyScanResult(_ result: SurfaceScannerService.ScanResult, driveKey: String, to state: inout DiskPersistentState) {
+        if !result.damagedExtents.isEmpty {
+            state.updateDriveState(key: driveKey) { drive in
+                drive.damagedExtents = SurfaceScannerService.mergeDamagedExtents(
+                    existing: drive.damagedExtents, incoming: result.damagedExtents
+                )
+            }
+        } else if result.completedFullScan {
+            state.updateDriveState(key: driveKey) { $0.damagedExtents = [] }
+            state.acknowledgedFaults.removeValue(forKey: "\(driveKey):SURFACE_READ_ERRORS")
+        }
+    }
+
     /// Resets per-drive error baselines, cooldowns, and alert severity counters across the active fleet.
     static func resetBaselines(in state: inout DiskPersistentState, activeSnapshots: [DiskHealthSnapshot]) {
         if !activeSnapshots.isEmpty {
