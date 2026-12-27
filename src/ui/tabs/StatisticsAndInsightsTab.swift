@@ -57,13 +57,16 @@ struct StatisticsAndInsightsTab: View {
                 // 6. 90-Day Rolling Forecasts & Long-Term Trend Model (HIST-01)
                 rollingForecastCard
 
-                // 7. APFS Container Space-Sharing & Volume Roles (APFS-03)
+                // 7. Advisory Sustained Change Detection (v3.8)
+                sustainedTrendsCard
+
+                // 8. APFS Container Space-Sharing & Volume Roles (APFS-03)
                 apfsContainerCard
 
-                // 8. APFS Local Snapshots (APFS-02)
+                // 9. APFS Local Snapshots (APFS-02)
                 apfsSnapshotsCard
 
-                // 9. Per-Drive Raw S.M.A.R.T. Register Breakdown
+                // 10. Per-Drive Raw S.M.A.R.T. Register Breakdown
                 smartRegisterBreakdownCard
             }
             .padding(.bottom, 16)
@@ -591,7 +594,99 @@ struct StatisticsAndInsightsTab: View {
         .background(RoundedRectangle(cornerRadius: 6).fill(color.opacity(0.08)))
     }
 
-    // MARK: - 7. APFS Container Space-Sharing & Volume Roles (APFS-03)
+    // MARK: - 7. Advisory Sustained Change Detection (v3.8)
+
+    @ViewBuilder
+    private var sustainedTrendsCard: some View {
+        SettingsCard(title: "Sustained Change Trends (Advisory)", icon: "waveform.path.ecg.rectangle", iconColor: .indigo) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Advisory baseline comparison (3 consecutive UTC hours vs. prior 30-day median/MAD). Does not alter hard-rule severity or exit codes.")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+
+                ForEach(activeDisks) { disk in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
+                                .font(.system(size: 12, weight: .semibold))
+                            Spacer()
+                            if let assessment = disk.trendAssessment {
+                                trendStatusBadge(
+                                    status: assessment.overallStatus,
+                                    confidence: assessment.overallConfidence
+                                )
+                            } else {
+                                trendStatusBadge(status: .calibrating, confidence: .calibrating)
+                            }
+                        }
+
+                        if let assessment = disk.trendAssessment {
+                            VStack(spacing: 4) {
+                                ForEach(assessment.allMetrics) { result in
+                                    HStack(spacing: 8) {
+                                        Text(result.metric.displayLabel)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .frame(width: 110, alignment: .leading)
+                                        if let band = result.workloadBand {
+                                            Text(band)
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundColor(.secondary)
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(Color.secondary.opacity(0.14))
+                                                .cornerRadius(4)
+                                        }
+                                        Text(result.status.displayLabel)
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundColor(trendColor(result.status))
+                                        Text("• \(result.confidence.displayLabel)")
+                                            .font(.system(size: 10))
+                                            .foregroundColor(.secondary)
+                                        Spacer()
+                                        Text(result.detail)
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                            .padding(6)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.03)))
+                        } else {
+                            Text("Calibrating — awaiting baseline history.")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary)
+                        }
+
+                        if disk.id != activeDisks.last?.id {
+                            Divider().padding(.top, 4)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func trendStatusBadge(status: TrendState, confidence: TrendConfidence) -> some View {
+        let color = trendColor(status)
+        return Text("\(status.displayLabel) (\(confidence.displayLabel))")
+            .font(.system(size: 10, weight: .bold))
+            .foregroundColor(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(color.opacity(0.14)))
+    }
+
+    private func trendColor(_ status: TrendState) -> Color {
+        switch status {
+        case .calibrating: return .secondary
+        case .stable: return .green
+        case .degrading: return .orange
+        }
+    }
+
+    // MARK: - 8. APFS Container Space-Sharing & Volume Roles (APFS-03)
 
     @ViewBuilder
     private var apfsContainerCard: some View {

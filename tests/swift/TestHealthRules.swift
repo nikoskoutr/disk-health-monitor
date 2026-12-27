@@ -3278,4 +3278,352 @@ func runHealthRulesTests() {
     }
     testNoFreshnessExtension()
 
+    // ====================================================================
+    // Test 82 (v3.8 Task 2): Sustained Change Detection (TrendAssessment)
+    // ====================================================================
+    func testSustainedShift() {
+        print("Swift Unit Test 82: Sustained Change Detection (v3.8 Task 2)...")
+        let todayUtcStart = floor(Date().timeIntervalSince1970 / 86_400.0) * 86_400.0
+        let baseDayStart: TimeInterval = todayUtcStart - 3.0 * 86_400.0 // Exact UTC midnight 3 days ago (inside 90d archive window)
+
+        func makePt(
+            hourOffset: Int,
+            tempC: Int = 35,
+            readLatMs: Double = 2.0,
+            writeLatMs: Double = 3.0,
+            readMBps: Double = 500.0,
+            writeMBps: Double = 400.0,
+            duration: TimeInterval? = 10.0,
+            readOps: UInt64? = 2_000,   // 200 ops/s (100-999 band)
+            writeOps: UInt64? = 500,    // 50 ops/s (1-99 band)
+            smartFreshness: SmartFreshness? = .live,
+            temperatureValid: Bool? = true,
+            temperatureFromHid: Bool? = nil,
+            sessionId: String? = "sess-1",
+            probeFailed: Bool? = nil
+        ) -> TelemetryHistoryPoint {
+            TelemetryHistoryPoint(
+                timestamp: baseDayStart + Double(hourOffset) * 3600.0 + 300.0,
+                overallSeverity: .healthy,
+                healthScore: 100,
+                temperatureCelsius: tempC,
+                freeBytes: 500_000_000_000,
+                usedPercent: 50.0,
+                totalTerabytesWritten: 10.0,
+                avgReadLatencyMs: readLatMs,
+                avgWriteLatencyMs: writeLatMs,
+                smartFreshness: smartFreshness,
+                temperatureValid: temperatureValid,
+                temperatureFromHid: temperatureFromHid,
+                readThroughputMBps: readMBps,
+                writeThroughputMBps: writeMBps,
+                intervalDurationSeconds: duration,
+                intervalReadOps: readOps,
+                intervalWriteOps: writeOps,
+                percentageUsed: 5,
+                sessionId: sessionId,
+                probeFailed: probeFailed
+            )
+        }
+
+        // 24 baseline hours across 3 distinct UTC calendar days: day 0 (0..7), day 1 (24..31), day 2 (48..55)
+        let baselineHours: [Int] = Array(0...7) + Array(24...31) + Array(48...55)
+        let baseTempHistory = baselineHours.map { makePt(hourOffset: $0, tempC: 35) }
+
+        // Detection window ends at hour 60 -> reserved hours are 58, 59, 60; baseline is strictly < 58
+        let singleTempHistory = baseTempHistory + [
+            makePt(hourOffset: 58, tempC: 35),
+            makePt(hourOffset: 59, tempC: 35)
+        ]
+        let singleTemp = TrendAssessment.evaluate(history: singleTempHistory, current: makePt(hourOffset: 60, tempC: 44)).temperature
+        assertTrue(singleTemp.status != .degrading, "Single 44C reading must not be degrading, got \(singleTemp.status)")
+        assertTrue(singleTemp.status == .stable, "Single 44C after two 35C hours must be stable, got \(singleTemp.status)")
+
+        let threeTempHistory = baseTempHistory + [
+            makePt(hourOffset: 58, tempC: 44),
+            makePt(hourOffset: 59, tempC: 44)
+        ]
+        let threeTemp = TrendAssessment.evaluate(history: threeTempHistory, current: makePt(hourOffset: 60, tempC: 44)).temperature
+        assertTrue(threeTemp.status == .degrading, "Three consecutive 44C readings must be degrading, got \(threeTemp.status)")
+        assertTrue(threeTemp.mad == 0.0, "Flat 35C baseline must report MAD == 0.0 without division by zero, got \(String(describing: threeTemp.mad))")
+        assertTrue(threeTemp.median == 35.0 && threeTemp.threshold == 43.0, "Flat 35C baseline must set median=35.0, threshold=43.0")
+        assertTrue(threeTemp.confidence == .limited, "24h / 3d baseline must have limited confidence, got \(threeTemp.confidence)")
+
+        // Sparse: 23 hours over 3 days, AND 24 hours over only 2 UTC days
+        let sparseCountHistory = Array(baseTempHistory.dropLast()) + [
+            makePt(hourOffset: 58, tempC: 44),
+            makePt(hourOffset: 59, tempC: 44)
+        ]
+        let sparseTemp = TrendAssessment.evaluate(history: sparseCountHistory, current: makePt(hourOffset: 60, tempC: 44)).temperature
+        assertTrue(sparseTemp.status == .calibrating, "23 baseline hours must be calibrating, got \(sparseTemp.status)")
+
+        let twoDayHours = Array(0...11) + Array(24...35)
+        let twoDayHistory = twoDayHours.map { makePt(hourOffset: $0, tempC: 35) } + [
+            makePt(hourOffset: 58, tempC: 44),
+            makePt(hourOffset: 59, tempC: 44)
+        ]
+        let twoDayTemp = TrendAssessment.evaluate(history: twoDayHistory, current: makePt(hourOffset: 60, tempC: 44)).temperature
+        assertTrue(twoDayTemp.status == .calibrating, "24 hours over only 2 UTC days must be calibrating, got \(twoDayTemp.status)")
+
+        // Missing hour in 3-hour window (hour 58 absent) -> calibrating
+        let gappedHistory = baseTempHistory + [makePt(hourOffset: 59, tempC: 44)]
+        let gappedTemp = TrendAssessment.evaluate(history: gappedHistory, current: makePt(hourOffset: 60, tempC: 44)).temperature
+        assertTrue(gappedTemp.status == .calibrating, "Gap in 3-hour window must return calibrating, got \(gappedTemp.status)")
+
+        // Non-zero MAD: alternating 30, 35, 40 -> median 35, MAD 5, threshold 35 + max(20, 8) = 55
+        let noisyTemps = baselineHours.enumerated().map { idx, h in
+            makePt(hourOffset: h, tempC: idx % 3 == 0 ? 30 : (idx % 3 == 1 ? 35 : 40))
+        }
+        let noisyBelow = TrendAssessment.evaluate(
+            history: noisyTemps + [makePt(hourOffset: 58, tempC: 44), makePt(hourOffset: 59, tempC: 44)],
+            current: makePt(hourOffset: 60, tempC: 44)
+        ).temperature
+        assertTrue(noisyBelow.status == .stable && noisyBelow.threshold == 55.0, "44C with MAD=5 (threshold 55C) must remain stable")
+        let noisyAt = TrendAssessment.evaluate(
+            history: noisyTemps + [makePt(hourOffset: 58, tempC: 55), makePt(hourOffset: 59, tempC: 55)],
+            current: makePt(hourOffset: 60, tempC: 55)
+        ).temperature
+        assertTrue(noisyAt.status == .degrading, "55C with MAD=5 (threshold 55C) must be degrading")
+
+        // Duplicate same-hour entries and future/current-hour entries in history
+        let dupAndFuture = baseTempHistory + [
+            makePt(hourOffset: 0, tempC: 35),
+            makePt(hourOffset: 60, tempC: 90),
+            makePt(hourOffset: 61, tempC: 90),
+            makePt(hourOffset: 58, tempC: 44),
+            makePt(hourOffset: 59, tempC: 44)
+        ]
+        let dupRes = TrendAssessment.evaluate(history: dupAndFuture, current: makePt(hourOffset: 60, tempC: 44)).temperature
+        assertTrue(dupRes.baselineSampleCount == 24, "Same-hour duplicate must count once and future/current hours must be excluded, got \(dupRes.baselineSampleCount)")
+        assertTrue(dupRes.status == .degrading, "Valid baseline with excluded future rows must still detect degrading")
+
+        // Read latency channel (100-999 ops/s band): baseline 2.0ms, shift to 8.0ms (>= 2+5 = 7.0ms)
+        let baseRLat = baselineHours.map { makePt(hourOffset: $0, readLatMs: 2.0, duration: 10.0, readOps: 2_000) }
+        let singleRLat = TrendAssessment.evaluate(
+            history: baseRLat + [makePt(hourOffset: 58, readLatMs: 2.0, duration: 10.0, readOps: 2_000), makePt(hourOffset: 59, readLatMs: 2.0, duration: 10.0, readOps: 2_000)],
+            current: makePt(hourOffset: 60, readLatMs: 8.0, duration: 10.0, readOps: 2_000)
+        ).readLatency
+        let threeRLat = TrendAssessment.evaluate(
+            history: baseRLat + [makePt(hourOffset: 58, readLatMs: 8.0, duration: 10.0, readOps: 2_000), makePt(hourOffset: 59, readLatMs: 8.0, duration: 10.0, readOps: 2_000)],
+            current: makePt(hourOffset: 60, readLatMs: 8.0, duration: 10.0, readOps: 2_000)
+        ).readLatency
+        let sparseRLat = TrendAssessment.evaluate(
+            history: Array(baseRLat.dropLast()) + [makePt(hourOffset: 58, readLatMs: 8.0, duration: 10.0, readOps: 2_000), makePt(hourOffset: 59, readLatMs: 8.0, duration: 10.0, readOps: 2_000)],
+            current: makePt(hourOffset: 60, readLatMs: 8.0, duration: 10.0, readOps: 2_000)
+        ).readLatency
+        assertTrue(singleRLat.status != .degrading, "Single read latency spike must not be degrading")
+        assertTrue(threeRLat.status == .degrading, "Three read latency shifts must be degrading, got \(threeRLat.status)")
+        assertTrue(threeRLat.workloadBand == "100-999 ops/s", "Expected 100-999 ops/s band, got \(String(describing: threeRLat.workloadBand))")
+        assertTrue(sparseRLat.status == .calibrating, "Sparse read latency baseline must be calibrating")
+
+        // Write latency channel (1-99 ops/s band): baseline 3.0ms, shift to 9.0ms (>= 3+5 = 8.0ms)
+        let baseWLat = baselineHours.map { makePt(hourOffset: $0, writeLatMs: 3.0, duration: 10.0, writeOps: 500) }
+        let singleWLat = TrendAssessment.evaluate(
+            history: baseWLat + [makePt(hourOffset: 58, writeLatMs: 3.0, duration: 10.0, writeOps: 500), makePt(hourOffset: 59, writeLatMs: 3.0, duration: 10.0, writeOps: 500)],
+            current: makePt(hourOffset: 60, writeLatMs: 9.0, duration: 10.0, writeOps: 500)
+        ).writeLatency
+        let threeWLat = TrendAssessment.evaluate(
+            history: baseWLat + [makePt(hourOffset: 58, writeLatMs: 9.0, duration: 10.0, writeOps: 500), makePt(hourOffset: 59, writeLatMs: 9.0, duration: 10.0, writeOps: 500)],
+            current: makePt(hourOffset: 60, writeLatMs: 9.0, duration: 10.0, writeOps: 500)
+        ).writeLatency
+        let sparseWLat = TrendAssessment.evaluate(
+            history: Array(baseWLat.dropLast()) + [makePt(hourOffset: 58, writeLatMs: 9.0, duration: 10.0, writeOps: 500), makePt(hourOffset: 59, writeLatMs: 9.0, duration: 10.0, writeOps: 500)],
+            current: makePt(hourOffset: 60, writeLatMs: 9.0, duration: 10.0, writeOps: 500)
+        ).writeLatency
+        assertTrue(singleWLat.status != .degrading, "Single write latency spike must not be degrading")
+        assertTrue(threeWLat.status == .degrading, "Three write latency shifts must be degrading, got \(threeWLat.status)")
+        assertTrue(threeWLat.workloadBand == "1-99 ops/s", "Expected 1-99 ops/s band, got \(String(describing: threeWLat.workloadBand))")
+        assertTrue(sparseWLat.status == .calibrating, "Sparse write latency baseline must be calibrating")
+
+        // Read throughput channel (>=1000 ops/s band): baseline 500 MB/s, 40% drop threshold = 300 MB/s
+        let baseRThr = baselineHours.map { makePt(hourOffset: $0, readMBps: 500.0, duration: 10.0, readOps: 12_000) }
+        let singleRThr = TrendAssessment.evaluate(
+            history: baseRThr + [makePt(hourOffset: 58, readMBps: 500.0, duration: 10.0, readOps: 12_000), makePt(hourOffset: 59, readMBps: 500.0, duration: 10.0, readOps: 12_000)],
+            current: makePt(hourOffset: 60, readMBps: 250.0, duration: 10.0, readOps: 12_000)
+        ).readThroughput
+        let threeRThr = TrendAssessment.evaluate(
+            history: baseRThr + [makePt(hourOffset: 58, readMBps: 250.0, duration: 10.0, readOps: 12_000), makePt(hourOffset: 59, readMBps: 250.0, duration: 10.0, readOps: 12_000)],
+            current: makePt(hourOffset: 60, readMBps: 250.0, duration: 10.0, readOps: 12_000)
+        ).readThroughput
+        let sparseRThr = TrendAssessment.evaluate(
+            history: Array(baseRThr.dropLast()) + [makePt(hourOffset: 58, readMBps: 250.0, duration: 10.0, readOps: 12_000), makePt(hourOffset: 59, readMBps: 250.0, duration: 10.0, readOps: 12_000)],
+            current: makePt(hourOffset: 60, readMBps: 250.0, duration: 10.0, readOps: 12_000)
+        ).readThroughput
+        assertTrue(singleRThr.status != .degrading, "Single read throughput drop must not be degrading")
+        assertTrue(threeRThr.status == .degrading, "Three read throughput drops must be degrading, got \(threeRThr.status)")
+        assertTrue(threeRThr.workloadBand == ">=1000 ops/s", "Expected >=1000 ops/s band, got \(String(describing: threeRThr.workloadBand))")
+        assertTrue(threeRThr.threshold == 300.0, "500 MB/s baseline must set drop threshold to 300.0 MB/s")
+        assertTrue(sparseRThr.status == .calibrating, "Sparse read throughput baseline must be calibrating")
+
+        // Throughput minor drop (30% < 40%) stays stable
+        let minorRThr = TrendAssessment.evaluate(
+            history: baseRThr + [makePt(hourOffset: 58, readMBps: 350.0, duration: 10.0, readOps: 12_000), makePt(hourOffset: 59, readMBps: 350.0, duration: 10.0, readOps: 12_000)],
+            current: makePt(hourOffset: 60, readMBps: 350.0, duration: 10.0, readOps: 12_000)
+        ).readThroughput
+        assertTrue(minorRThr.status == .stable, "30% read throughput drop must remain stable")
+
+        // Mismatched workload band and idle bin (<1 ops/s) return calibrating
+        let wrongBandRThr = TrendAssessment.evaluate(
+            history: baseRThr + [makePt(hourOffset: 58, readMBps: 100.0, duration: 10.0, readOps: 2_000), makePt(hourOffset: 59, readMBps: 100.0, duration: 10.0, readOps: 2_000)],
+            current: makePt(hourOffset: 60, readMBps: 100.0, duration: 10.0, readOps: 2_000)
+        ).readThroughput
+        assertTrue(wrongBandRThr.status == .calibrating, "Different workload band must not compare against >=1000 ops/s baseline")
+
+        let idleRThr = TrendAssessment.evaluate(
+            history: baseRThr + [makePt(hourOffset: 58, readMBps: 1.0, duration: 10.0, readOps: 5), makePt(hourOffset: 59, readMBps: 1.0, duration: 10.0, readOps: 5)],
+            current: makePt(hourOffset: 60, readMBps: 1.0, duration: 10.0, readOps: 5)
+        ).readThroughput
+        assertTrue(idleRThr.status == .calibrating, "Idle bin (<1 ops/s) must be ignored")
+
+        // Write throughput channel (100-999 ops/s band): baseline 400 MB/s, drop to 200 MB/s (<= 240)
+        let baseWThr = baselineHours.map { makePt(hourOffset: $0, writeMBps: 400.0, duration: 10.0, writeOps: 5_000) }
+        let singleWThr = TrendAssessment.evaluate(
+            history: baseWThr + [makePt(hourOffset: 58, writeMBps: 400.0, duration: 10.0, writeOps: 5_000), makePt(hourOffset: 59, writeMBps: 400.0, duration: 10.0, writeOps: 5_000)],
+            current: makePt(hourOffset: 60, writeMBps: 200.0, duration: 10.0, writeOps: 5_000)
+        ).writeThroughput
+        let threeWThr = TrendAssessment.evaluate(
+            history: baseWThr + [makePt(hourOffset: 58, writeMBps: 200.0, duration: 10.0, writeOps: 5_000), makePt(hourOffset: 59, writeMBps: 200.0, duration: 10.0, writeOps: 5_000)],
+            current: makePt(hourOffset: 60, writeMBps: 200.0, duration: 10.0, writeOps: 5_000)
+        ).writeThroughput
+        let sparseWThr = TrendAssessment.evaluate(
+            history: Array(baseWThr.dropLast()) + [makePt(hourOffset: 58, writeMBps: 200.0, duration: 10.0, writeOps: 5_000), makePt(hourOffset: 59, writeMBps: 200.0, duration: 10.0, writeOps: 5_000)],
+            current: makePt(hourOffset: 60, writeMBps: 200.0, duration: 10.0, writeOps: 5_000)
+        ).writeThroughput
+        assertTrue(singleWThr.status != .degrading, "Single write throughput drop must not be degrading")
+        assertTrue(threeWThr.status == .degrading, "Three write throughput drops must be degrading, got \(threeWThr.status)")
+        assertTrue(sparseWThr.status == .calibrating, "Sparse write throughput baseline must be calibrating")
+
+        // Zero / non-finite intervalDurationSeconds and session split inside 3-hour window
+        let zeroDt = TrendAssessment.evaluate(
+            history: baseWThr + [makePt(hourOffset: 58, writeMBps: 50.0, duration: 0.0, writeOps: 5_000), makePt(hourOffset: 59, writeMBps: 50.0, duration: 0.0, writeOps: 5_000)],
+            current: makePt(hourOffset: 60, writeMBps: 50.0, duration: 0.0, writeOps: 5_000)
+        ).writeThroughput
+        assertTrue(zeroDt.status == .calibrating, "Zero interval duration must return calibrating without division by zero")
+
+        let infDt = TrendAssessment.evaluate(
+            history: baseWThr + [makePt(hourOffset: 58, writeMBps: 50.0, duration: .infinity, writeOps: 5_000), makePt(hourOffset: 59, writeMBps: 50.0, duration: .infinity, writeOps: 5_000)],
+            current: makePt(hourOffset: 60, writeMBps: 50.0, duration: .infinity, writeOps: 5_000)
+        ).writeThroughput
+        assertTrue(infDt.status == .calibrating, "Non-finite interval duration must return calibrating")
+
+        let splitSession = TrendAssessment.evaluate(
+            history: baseWThr + [makePt(hourOffset: 58, writeMBps: 200.0, duration: 10.0, writeOps: 5_000, sessionId: "sess-1"), makePt(hourOffset: 59, writeMBps: 200.0, duration: 10.0, writeOps: 5_000, sessionId: "sess-2")],
+            current: makePt(hourOffset: 60, writeMBps: 200.0, duration: 10.0, writeOps: 5_000, sessionId: "sess-2")
+        )
+        assertTrue(splitSession.writeThroughput.status == .calibrating, "Session break inside 3-hour window must return calibrating for I/O metrics")
+
+        // Flat zero throughput baseline must not falsely degrade
+        let zeroThrBase = baselineHours.map { makePt(hourOffset: $0, writeMBps: 0.0, duration: 10.0, writeOps: 5_000) }
+        let zeroThrRes = TrendAssessment.evaluate(
+            history: zeroThrBase + [makePt(hourOffset: 58, writeMBps: 0.0, duration: 10.0, writeOps: 5_000), makePt(hourOffset: 59, writeMBps: 0.0, duration: 10.0, writeOps: 5_000)],
+            current: makePt(hourOffset: 60, writeMBps: 0.0, duration: 10.0, writeOps: 5_000)
+        ).writeThroughput
+        assertTrue(zeroThrRes.status == .stable, "Flat 0 MB/s throughput baseline must stay stable, got \(zeroThrRes.status)")
+
+        // Critical temperature during calibration must still trigger TEMP_CRITICAL and hard-rule penalty
+        let savedConfig = cfgMgr.currentConfig
+        defer {
+            cfgMgr.updateConfig { cfg in cfg = savedConfig }
+            monitor.noteSystemDidWake(at: Date().timeIntervalSince1970 - 20.0)
+            monitor.clearCurrentSnapshotForTesting()
+            TelemetryHistoryStore.shared.clearAll(persistToDisk: false)
+        }
+        monitor.noteSystemDidWake(at: baseDayStart - 60.0)
+        let mount82 = "/Volumes/TrendTest82"
+        cfgMgr.updateConfig { cfg in
+            cfg.monitorAllDisks = false
+            cfg.targetMode = .selected
+            cfg.monitoredTargets = []
+            cfg.selectedTargets = []
+            cfg.targetVolumePath = mount82
+            cfg.targetDeviceQuery = nil
+            cfg.enableActiveCanary = false
+            cfg.enableNativeNotifications = false
+            cfg.enableActionRulesEngine = false
+            cfg.requiredSubpaths = []
+            cfg.tempWarningCelsius = 58
+            cfg.tempCriticalCelsius = 70
+        }
+        var hotHw = makeMockDiskHardwareMetrics(
+            found: true,
+            bsdName: "disk82",
+            serialNumber: "TREND82SN",
+            productName: "TrendTestSSD",
+            isInternal: false,
+            smartValid: true,
+            temperatureCelsius: 95,
+            powerOnHours: 100
+        )
+        hotHw.temperatureValid = true
+        hotHw.smartFromCache = false
+        hotHw.smartReadUptimeNs = 2_000_000_000_000
+        copyStringToTuple("82820000-0000-0000-0000-000000000082", &hotHw.mediaUUID)
+        let mock82 = MockTelemetryProvider()
+        mock82.allDevices = [hotHw]
+        mock82.hardwareMetricsByQuery[mount82] = hotHw
+        mock82.filesystemMetricsByMount[mount82] = FilesystemMountMetrics(
+            isMounted: true, mountPoint: mount82, filesystemType: "apfs",
+            totalBytes: 1_000_000_000_000, freeBytes: 500_000_000_000, usedBytes: 500_000_000_000, usedPercent: 50.0
+        )
+        monitor.clearCurrentSnapshotForTesting()
+        TelemetryHistoryStore.shared.clearAll(persistToDisk: false)
+        let hotSnap = monitor.evaluateHealthAt(
+            nowTs: baseDayStart + 60.0 * 3600.0,
+            uptimeNs: 2_000_000_000_000,
+            forceCanary: false,
+            allowNotifications: false,
+            persistState: false,
+            telemetryProvider: mock82
+        )
+        assertTrue(hotSnap.issues.contains(where: { $0.code == "TEMP_CRITICAL" }), "Critical temperature during calibration must still trigger TEMP_CRITICAL")
+        assertTrue(hotSnap.overallSeverity == .critical, "TEMP_CRITICAL during calibration must keep overallSeverity == .critical")
+        assertTrue(hotSnap.healthScore <= 65, "TEMP_CRITICAL penalty must remain intact, got score \(hotSnap.healthScore)")
+        assertTrue(hotSnap.trendAssessment?.temperature.status == .calibrating, "Cold history must produce calibrating trendAssessment")
+
+        // End-to-end DiskHealthMonitor -> TelemetryHistoryStore.baselinePoints -> TrendAssessment
+        let trendKey = hotSnap.driveKey
+        let archiveDir = "\(cfgMgr.configDir)/history"
+        try? FileManager.default.createDirectory(atPath: archiveDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let archivePath = "\(archiveDir)/\(trendKey).jsonl"
+        defer { try? FileManager.default.removeItem(atPath: archivePath) }
+        var archiveData = Data()
+        let enc = JSONEncoder()
+        for pt in threeTempHistory {
+            if let line = try? enc.encode(pt) {
+                archiveData.append(line)
+                archiveData.append(0x0A)
+            }
+        }
+        assertTrue(AtomicFileWriter.writeRestricted(data: archiveData, toPath: archivePath, permissions: 0o600), "Archive fixture write must succeed")
+        // Reset in-memory archive cache seeded with [] by hotSnap's computeRollingForecasts before preloading fixture
+        TelemetryHistoryStore.shared.clearAll(persistToDisk: false)
+        let preloadDone = DispatchSemaphore(value: 0)
+        TelemetryHistoryStore.shared.preloadArchivesAsync(driveKeys: [trendKey]) { preloadDone.signal() }
+        _ = preloadDone.wait(timeout: .now() + 5.0)
+        var warm44Hw = hotHw
+        warm44Hw.temperatureCelsius = 44
+        mock82.allDevices = [warm44Hw]
+        mock82.hardwareMetricsByQuery[mount82] = warm44Hw
+        let warmSnap = monitor.evaluateHealthAt(
+            nowTs: baseDayStart + 60.0 * 3600.0 + 300.0,
+            uptimeNs: 2_000_000_000_000,
+            forceCanary: false,
+            allowNotifications: false,
+            persistState: false,
+            telemetryProvider: mock82
+        )
+        assertTrue(warmSnap.trendAssessment?.temperature.status == .degrading, "End-to-end monitor evaluation must attach degrading trendAssessment, got \(String(describing: warmSnap.trendAssessment?.temperature))")
+        assertTrue(warmSnap.overallSeverity == .healthy && warmSnap.issues.isEmpty, "Advisory degrading trend must not alter hard-rule severity or issue codes")
+
+        // Legacy Build 19/20 JSON without trendAssessment decodes cleanly with nil
+        let legacySnapJson = """
+        {"timestamp":1760000000,"productName":"LegacySSD","bsdName":"disk0","serialNumber":"LEG19","smartValid":true,"temperatureCelsius":35,"overallSeverity":"HEALTHY","healthScore":100}
+        """.data(using: .utf8)!
+        let decodedLegacy = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: legacySnapJson)
+        assertTrue(decodedLegacy != nil && decodedLegacy?.trendAssessment == nil, "Legacy snapshot JSON without trendAssessment must decode cleanly with nil")
+
+        print("  [OK] Sustained change detection verified")
+    }
+    testSustainedShift()
+
 }

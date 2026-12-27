@@ -92,6 +92,98 @@ struct HealthIssue: Codable, Identifiable, Sendable, Equatable {
     let detail: String
 }
 
+// MARK: - Sustained Change Trend Models (v3.8)
+
+enum TrendState: String, Codable, Sendable, Equatable {
+    case calibrating
+    case stable
+    case degrading
+
+    var displayLabel: String {
+        switch self {
+        case .calibrating: return "Calibrating"
+        case .stable: return "Stable"
+        case .degrading: return "Degrading"
+        }
+    }
+}
+
+enum TrendConfidence: String, Codable, Sendable, Equatable {
+    case calibrating
+    case limited
+    case high
+
+    var displayLabel: String {
+        switch self {
+        case .calibrating: return "Calibrating"
+        case .limited: return "Limited"
+        case .high: return "High"
+        }
+    }
+}
+
+enum TrendMetric: String, Codable, Sendable, Equatable, CaseIterable {
+    case temperature
+    case readLatency
+    case writeLatency
+    case readThroughput
+    case writeThroughput
+
+    var displayLabel: String {
+        switch self {
+        case .temperature: return "Temperature"
+        case .readLatency: return "Read Latency"
+        case .writeLatency: return "Write Latency"
+        case .readThroughput: return "Read Throughput"
+        case .writeThroughput: return "Write Throughput"
+        }
+    }
+}
+
+struct MetricTrendResult: Codable, Sendable, Equatable, Identifiable {
+    var id: TrendMetric { metric }
+    let metric: TrendMetric
+    let status: TrendState
+    let confidence: TrendConfidence
+    let baselineSampleCount: Int
+    let baselineDayCount: Int
+    let workloadBand: String?
+    let median: Double?
+    let mad: Double?
+    let threshold: Double?
+    let recentValues: [Double]
+    let detail: String
+}
+
+struct TrendAssessment: Codable, Sendable, Equatable {
+    let temperature: MetricTrendResult
+    let readLatency: MetricTrendResult
+    let writeLatency: MetricTrendResult
+    let readThroughput: MetricTrendResult
+    let writeThroughput: MetricTrendResult
+
+    var allMetrics: [MetricTrendResult] {
+        [temperature, readLatency, writeLatency, readThroughput, writeThroughput]
+    }
+
+    var degradingMetrics: [MetricTrendResult] {
+        allMetrics.filter { $0.status == .degrading }
+    }
+
+    var overallStatus: TrendState {
+        if allMetrics.contains(where: { $0.status == .degrading }) { return .degrading }
+        if allMetrics.contains(where: { $0.status == .stable }) { return .stable }
+        return .calibrating
+    }
+
+    var overallConfidence: TrendConfidence {
+        let assessed = allMetrics.filter { $0.status != .calibrating }
+        guard !assessed.isEmpty else { return .calibrating }
+        if assessed.contains(where: { $0.confidence == .limited }) { return .limited }
+        return .high
+    }
+}
+
 public struct DamagedPhysicalExtent: Codable, Sendable, Equatable, Identifiable {
     public var id: String { "\(filePath):\(logicalOffset)" }
     public let filePath: String
@@ -461,6 +553,9 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
     var canaryStatus: CanaryStatus = .ok
     var firstSeenTimestamp: TimeInterval = 0
 
+    // Advisory Sustained-Change Trend Assessment (v3.8)
+    var trendAssessment: TrendAssessment? = nil
+
     init(
         timestamp: TimeInterval,
         formattedTime: String,
@@ -545,7 +640,8 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         rolling7dTerabytesWrittenPerDay: Double = 0.0,
         rolling30dTerabytesWrittenPerDay: Double = 0.0,
         p95WriteLatencyMs: Double = 0.0,
-        p95TemperatureCelsius: Int = 0
+        p95TemperatureCelsius: Int = 0,
+        trendAssessment: TrendAssessment? = nil
     ) {
         self.timestamp = timestamp
         self.formattedTime = formattedTime
@@ -631,6 +727,7 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         self.rolling30dTerabytesWrittenPerDay = rolling30dTerabytesWrittenPerDay
         self.p95WriteLatencyMs = p95WriteLatencyMs
         self.p95TemperatureCelsius = p95TemperatureCelsius
+        self.trendAssessment = trendAssessment
     }
 
     init(from decoder: Decoder) throws {
@@ -740,6 +837,7 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
             canaryStatus = .failed
         }
         firstSeenTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .firstSeenTimestamp) ?? 0
+        trendAssessment = try c.decodeIfPresent(TrendAssessment.self, forKey: .trendAssessment)
     }
 
     var hasTemperature: Bool {

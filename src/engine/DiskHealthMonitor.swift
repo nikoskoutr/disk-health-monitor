@@ -1634,6 +1634,12 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         finalSnapshot.mediaUUID = mediaUUID
         finalSnapshot.identityUnresolved = identityUnresolved
 
+        if !identityUnresolved {
+            let baselineHistory = TelemetryHistoryStore.shared.baselinePoints(for: driveKey, before: nowTs)
+            let currentPoint = TelemetryHistoryPoint.from(snapshot: finalSnapshot, metadata: sampleMetadataByDriveKey[driveKey])
+            finalSnapshot.trendAssessment = TrendAssessment.evaluate(history: baselineHistory, current: currentPoint)
+        }
+
         // Update knownDrives registry only when physical identity resolved unambiguously
         if hw.found && !identityUnresolved && !driveKey.isEmpty {
             state.knownDrives[driveKey] = KnownDriveRecord(

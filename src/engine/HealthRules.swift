@@ -879,3 +879,336 @@ struct StandardHealthRulePipeline: Sendable {
         DamagedExtentsRule()
     ]
 }
+
+// MARK: - Advisory Sustained Change Detection (v3.8)
+
+extension TrendAssessment {
+    static let minBaselineHours = 24
+    static let minBaselineUtcDays = 3
+    static let baselineWindowHours: Int64 = 30 * 24
+    static let highConfidenceHours = 72
+    static let highConfidenceUtcDays = 7
+    static let temperatureFloorCelsius = 8.0
+    static let latencyFloorMs = 5.0
+    static let throughputDropFraction = 0.40
+
+    private enum WorkloadBand: String {
+        case low = "1-99 ops/s"
+        case medium = "100-999 ops/s"
+        case high = ">=1000 ops/s"
+
+        static func classify(opsPerSecond: Double) -> WorkloadBand? {
+            guard opsPerSecond.isFinite, opsPerSecond >= 1.0 else { return nil }
+            if opsPerSecond < 100.0 { return .low }
+            if opsPerSecond < 1000.0 { return .medium }
+            return .high
+        }
+    }
+
+    private enum ComparisonDirection {
+        case higherIsWorse(floor: Double, unit: String)
+        case lowerIsWorse(fraction: Double, unit: String)
+    }
+
+    /// Evaluates sustained 3-hour shifts across temperature, read/write latency, and read/write throughput.
+    /// Strictly advisory: never mutates health score, issue arrays, severity, or automation inputs.
+    static func evaluate(history: [TelemetryHistoryPoint], current: TelemetryHistoryPoint) -> TrendAssessment {
+        let currentHour = TelemetryHistoryPoint.utcHourBucket(for: current.timestamp)
+        let baselineStartHour = currentHour - baselineWindowHours
+        let detectionStartHour = currentHour - 2
+
+        var byHour: [Int64: TelemetryHistoryPoint] = [:]
+        for point in history {
+            let hour = TelemetryHistoryPoint.utcHourBucket(for: point.timestamp)
+            guard hour >= baselineStartHour, hour < currentHour else { continue }
+            if let existing = byHour[hour] {
+                byHour[hour] = TelemetryHistoryPoint.mergeHourlyBucket(existing: existing, incoming: point)
+            } else {
+                byHour[hour] = point
+            }
+        }
+
+        let baselinePoints = byHour.keys
+            .filter { $0 < detectionStartHour }
+            .sorted()
+            .compactMap { byHour[$0] }
+        let priorTwo = (byHour[currentHour - 2], byHour[currentHour - 1])
+
+        let tempResult = evaluateMetric(
+            metric: .temperature,
+            baselinePoints: baselinePoints,
+            priorTwo: priorTwo,
+            current: current,
+            sessionSensitive: false,
+            direction: .higherIsWorse(floor: temperatureFloorCelsius, unit: "°C"),
+            extract: { point in
+                guard point.isTemperatureEligible else { return nil }
+                let value = Double(point.temperatureCelsius)
+                return value.isFinite ? (value, nil) : nil
+            }
+        )
+
+        let readLatResult = evaluateMetric(
+            metric: .readLatency,
+            baselinePoints: baselinePoints,
+            priorTwo: priorTwo,
+            current: current,
+            sessionSensitive: true,
+            direction: .higherIsWorse(floor: latencyFloorMs, unit: "ms"),
+            extract: { point in
+                guard point.isReadLatencyEligible,
+                      let ops = opsPerSecond(ops: point.intervalReadOps, duration: point.intervalDurationSeconds),
+                      let band = WorkloadBand.classify(opsPerSecond: ops) else { return nil }
+                return (point.avgReadLatencyMs, band)
+            }
+        )
+
+        let writeLatResult = evaluateMetric(
+            metric: .writeLatency,
+            baselinePoints: baselinePoints,
+            priorTwo: priorTwo,
+            current: current,
+            sessionSensitive: true,
+            direction: .higherIsWorse(floor: latencyFloorMs, unit: "ms"),
+            extract: { point in
+                guard point.isWriteLatencyEligible,
+                      let ops = opsPerSecond(ops: point.intervalWriteOps, duration: point.intervalDurationSeconds),
+                      let band = WorkloadBand.classify(opsPerSecond: ops) else { return nil }
+                return (point.avgWriteLatencyMs, band)
+            }
+        )
+
+        let readThrResult = evaluateMetric(
+            metric: .readThroughput,
+            baselinePoints: baselinePoints,
+            priorTwo: priorTwo,
+            current: current,
+            sessionSensitive: true,
+            direction: .lowerIsWorse(fraction: throughputDropFraction, unit: "MB/s"),
+            extract: { point in
+                guard point.isReadThroughputEligible,
+                      let mbps = point.readThroughputMBps,
+                      let ops = opsPerSecond(ops: point.intervalReadOps, duration: point.intervalDurationSeconds),
+                      let band = WorkloadBand.classify(opsPerSecond: ops) else { return nil }
+                return (mbps, band)
+            }
+        )
+
+        let writeThrResult = evaluateMetric(
+            metric: .writeThroughput,
+            baselinePoints: baselinePoints,
+            priorTwo: priorTwo,
+            current: current,
+            sessionSensitive: true,
+            direction: .lowerIsWorse(fraction: throughputDropFraction, unit: "MB/s"),
+            extract: { point in
+                guard point.isWriteThroughputEligible,
+                      let mbps = point.writeThroughputMBps,
+                      let ops = opsPerSecond(ops: point.intervalWriteOps, duration: point.intervalDurationSeconds),
+                      let band = WorkloadBand.classify(opsPerSecond: ops) else { return nil }
+                return (mbps, band)
+            }
+        )
+
+        return TrendAssessment(
+            temperature: tempResult,
+            readLatency: readLatResult,
+            writeLatency: writeLatResult,
+            readThroughput: readThrResult,
+            writeThroughput: writeThrResult
+        )
+    }
+
+    private static func opsPerSecond(ops: UInt64?, duration: TimeInterval?) -> Double? {
+        guard let ops = ops, let dt = duration, dt.isFinite, dt > 0 else { return nil }
+        let rate = Double(ops) / dt
+        return (rate.isFinite && rate >= 0) ? rate : nil
+    }
+
+    private static func hasSessionConflict(in points: [TelemetryHistoryPoint]) -> Bool {
+        let nonNilSessions = Set(points.compactMap(\.sessionId))
+        return nonNilSessions.count > 1
+    }
+
+    private static func median(_ sorted: [Double]) -> Double {
+        let n = sorted.count
+        guard n > 0 else { return 0.0 }
+        let mid = n / 2
+        if n % 2 == 1 {
+            return sorted[mid]
+        }
+        return (sorted[mid - 1] + sorted[mid]) / 2.0
+    }
+
+    private static func medianAndMAD(_ values: [Double]) -> (median: Double, mad: Double) {
+        let med = median(values.sorted())
+        let deviations = values.map { abs($0 - med) }.sorted()
+        return (med, median(deviations))
+    }
+
+    private static func utcDay(for timestamp: TimeInterval) -> Int64 {
+        Int64(floor(timestamp / 86_400.0))
+    }
+
+    private static func calibratingResult(
+        metric: TrendMetric,
+        sampleCount: Int = 0,
+        dayCount: Int = 0,
+        band: WorkloadBand? = nil,
+        recentValues: [Double] = [],
+        detail: String
+    ) -> MetricTrendResult {
+        MetricTrendResult(
+            metric: metric,
+            status: .calibrating,
+            confidence: .calibrating,
+            baselineSampleCount: sampleCount,
+            baselineDayCount: dayCount,
+            workloadBand: band?.rawValue,
+            median: nil,
+            mad: nil,
+            threshold: nil,
+            recentValues: recentValues,
+            detail: detail
+        )
+    }
+
+    private static func evaluateMetric(
+        metric: TrendMetric,
+        baselinePoints: [TelemetryHistoryPoint],
+        priorTwo: (TelemetryHistoryPoint?, TelemetryHistoryPoint?),
+        current: TelemetryHistoryPoint,
+        sessionSensitive: Bool,
+        direction: ComparisonDirection,
+        extract: (TelemetryHistoryPoint) -> (Double, WorkloadBand?)?
+    ) -> MetricTrendResult {
+        if current.isProbeFailed {
+            return calibratingResult(metric: metric, detail: "Current probe failed.")
+        }
+        guard let (curVal, curBand) = extract(current) else {
+            return calibratingResult(
+                metric: metric,
+                detail: sessionSensitive ? "Idle or ineligible current I/O sample." : "Current sample is unavailable or stale."
+            )
+        }
+
+        // Filter baseline points strictly to eligible observations matching the current workload band.
+        var baselineValues: [Double] = []
+        var baselineDays = Set<Int64>()
+        for point in baselinePoints {
+            guard let (val, band) = extract(point), band == curBand else { continue }
+            baselineValues.append(val)
+            baselineDays.insert(utcDay(for: point.timestamp))
+        }
+        let sampleCount = baselineValues.count
+        let dayCount = baselineDays.count
+
+        guard sampleCount >= minBaselineHours, dayCount >= minBaselineUtcDays else {
+            return calibratingResult(
+                metric: metric,
+                sampleCount: sampleCount,
+                dayCount: dayCount,
+                band: curBand,
+                recentValues: [curVal],
+                detail: "Needs >= \(minBaselineHours)h across >= \(minBaselineUtcDays) UTC days (have \(sampleCount)h / \(dayCount)d)."
+            )
+        }
+
+        guard let p2 = priorTwo.0, let p1 = priorTwo.1 else {
+            return calibratingResult(
+                metric: metric,
+                sampleCount: sampleCount,
+                dayCount: dayCount,
+                band: curBand,
+                recentValues: [curVal],
+                detail: "Awaiting 3 consecutive hourly observations."
+            )
+        }
+
+        if sessionSensitive && hasSessionConflict(in: [p2, p1, current]) {
+            return calibratingResult(
+                metric: metric,
+                sampleCount: sampleCount,
+                dayCount: dayCount,
+                band: curBand,
+                recentValues: [curVal],
+                detail: "Session reset occurred within the 3-hour window."
+            )
+        }
+
+        guard let (v2, b2) = extract(p2), b2 == curBand,
+              let (v1, b1) = extract(p1), b1 == curBand else {
+            return calibratingResult(
+                metric: metric,
+                sampleCount: sampleCount,
+                dayCount: dayCount,
+                band: curBand,
+                recentValues: [curVal],
+                detail: "Prior 2 hours lack matching valid observations."
+            )
+        }
+
+        let recent = [v2, v1, curVal]
+        let (med, mad) = medianAndMAD(baselineValues)
+        let confidence: TrendConfidence = (sampleCount >= highConfidenceHours && dayCount >= highConfidenceUtcDays) ? .high : .limited
+
+        switch direction {
+        case .higherIsWorse(let floor, let unit):
+            let threshold = med + max(4.0 * mad, floor)
+            let isDegrading = threshold.isFinite && recent.allSatisfy { $0.isFinite && $0 >= threshold }
+            let detail = String(
+                format: "Median %.1f %@, MAD %.1f, threshold >= %.1f %@ (%dh / %dd).",
+                med, unit, mad, threshold, unit, sampleCount, dayCount
+            )
+            return MetricTrendResult(
+                metric: metric,
+                status: isDegrading ? .degrading : .stable,
+                confidence: confidence,
+                baselineSampleCount: sampleCount,
+                baselineDayCount: dayCount,
+                workloadBand: curBand?.rawValue,
+                median: med,
+                mad: mad,
+                threshold: threshold,
+                recentValues: recent,
+                detail: detail
+            )
+
+        case .lowerIsWorse(let fraction, let unit):
+            guard med.isFinite, med > 0 else {
+                return MetricTrendResult(
+                    metric: metric,
+                    status: .stable,
+                    confidence: confidence,
+                    baselineSampleCount: sampleCount,
+                    baselineDayCount: dayCount,
+                    workloadBand: curBand?.rawValue,
+                    median: med,
+                    mad: mad,
+                    threshold: nil,
+                    recentValues: recent,
+                    detail: String(format: "Baseline median is %.1f %@ (%dh / %dd).", med, unit, sampleCount, dayCount)
+                )
+            }
+            let threshold = med - max(4.0 * mad, fraction * med)
+            let isDegrading = threshold.isFinite && recent.allSatisfy { $0.isFinite && $0 <= threshold }
+            let detail = String(
+                format: "Median %.1f %@, MAD %.1f, threshold <= %.1f %@ (%dh / %dd).",
+                med, unit, mad, threshold, unit, sampleCount, dayCount
+            )
+            return MetricTrendResult(
+                metric: metric,
+                status: isDegrading ? .degrading : .stable,
+                confidence: confidence,
+                baselineSampleCount: sampleCount,
+                baselineDayCount: dayCount,
+                workloadBand: curBand?.rawValue,
+                median: med,
+                mad: mad,
+                threshold: threshold,
+                recentValues: recent,
+                detail: detail
+            )
+        }
+    }
+}
