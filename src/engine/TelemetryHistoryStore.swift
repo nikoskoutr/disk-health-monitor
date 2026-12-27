@@ -183,7 +183,7 @@ extension TelemetryHistoryPoint {
                   snapshot.writeThroughputMBps.isFinite, snapshot.writeThroughputMBps >= 0 else { return nil }
             return snapshot.writeThroughputMBps
         }()
-        let wearSupported = !failed && snapshot.smartValid && snapshot.smartFreshness == .live && (metadata?.wearSupported ?? (snapshot.smartSourceType != 2))
+        let wearSupported = !failed && snapshot.smartValid && snapshot.smartFreshness == .live && snapshot.smartSourceType == 1 && (metadata?.wearSupported ?? true)
         let pctUsed: UInt8? = wearSupported ? snapshot.percentageUsed : nil
         let smartFresh: SmartFreshness? = failed ? .unavailable : snapshot.smartFreshness
 

@@ -1408,7 +1408,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             readThroughputValid: readThroughputValid,
             writeThroughputValid: writeThroughputValid,
             sessionId: currentSessionId,
-            wearSupported: hw.smartValid && prepared.smartFreshness == .live && hw.smartSourceType != 2,
+            wearSupported: hw.smartValid && prepared.smartFreshness == .live && hw.smartSourceType == 1,
             probeFailed: prepared.isQuarantined,
             hidTemperatureValid: !prepared.isQuarantined && prepared.smartFreshness == .unavailable && hw.temperatureValid
         )

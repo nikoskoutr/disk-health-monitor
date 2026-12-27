@@ -1197,6 +1197,30 @@ private func testComparableHours() {
     )
     assertTrue(ataLivePt.percentageUsed == nil, "ATA SMART (smartSourceType == 2) must leave percentageUsed nil")
 
+    let sourceZeroPt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(4) + 265.0, true, 0, .live, true, 39, 0.0, 0.0, 0.0, 0.0, false),
+        metadata: nil
+    )
+    assertTrue(sourceZeroPt.percentageUsed == nil, "smartSourceType == 0 (None/Unavailable) must leave percentageUsed nil")
+
+    let sourceZeroOverridePt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(4) + 268.0, true, 0, .live, true, 39, 0.0, 0.0, 0.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(wearSupported: true)
+    )
+    assertTrue(sourceZeroOverridePt.percentageUsed == nil, "Explicit wearSupported=true must still leave percentageUsed nil when smartSourceType == 0")
+
+    let sourceThreePt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(4) + 270.0, true, 3, .live, true, 39, 0.0, 0.0, 0.0, 0.0, false),
+        metadata: nil
+    )
+    assertTrue(sourceThreePt.percentageUsed == nil, "smartSourceType == 3 (USB Vendor Pass-Through) must leave percentageUsed nil")
+
+    let sourceThreeOverridePt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(4) + 272.0, true, 3, .live, true, 39, 0.0, 0.0, 0.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(wearSupported: true)
+    )
+    assertTrue(sourceThreeOverridePt.percentageUsed == nil, "Explicit wearSupported=true must still leave percentageUsed nil when smartSourceType == 3")
+
     let explicitUnsupportedWearPt = TelemetryHistoryPoint.from(
         snapshot: makeSnap(h(4) + 280.0, true, 1, .live, true, 39, 0.0, 0.0, 0.0, 0.0, false),
         metadata: TelemetrySampleMetadata(wearSupported: false)
