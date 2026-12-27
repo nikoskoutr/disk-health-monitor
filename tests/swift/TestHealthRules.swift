@@ -3288,6 +3288,7 @@ func runHealthRulesTests() {
 
         func makePt(
             hourOffset: Int,
+            secondOffset: TimeInterval = 300.0,
             tempC: Int = 35,
             readLatMs: Double = 2.0,
             writeLatMs: Double = 3.0,
@@ -3303,7 +3304,7 @@ func runHealthRulesTests() {
             probeFailed: Bool? = nil
         ) -> TelemetryHistoryPoint {
             TelemetryHistoryPoint(
-                timestamp: baseDayStart + Double(hourOffset) * 3600.0 + 300.0,
+                timestamp: baseDayStart + Double(hourOffset) * 3600.0 + secondOffset,
                 overallSeverity: .healthy,
                 healthScore: 100,
                 temperatureCelsius: tempC,
@@ -3621,6 +3622,48 @@ func runHealthRulesTests() {
         """.data(using: .utf8)!
         let decodedLegacy = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: legacySnapJson)
         assertTrue(decodedLegacy != nil && decodedLegacy?.trendAssessment == nil, "Legacy snapshot JSON without trendAssessment must decode cleanly with nil")
+
+        // Mixed-duration same-hour merge (10s manual refresh + 300s scheduled poll) must preserve workload band in TrendAssessment
+        let manual10s = makePt(
+            hourOffset: 55,
+            readLatMs: 2.0,
+            writeLatMs: 9.9,
+            readMBps: 500.0,
+            writeMBps: 0.0,
+            duration: 10.0,
+            readOps: 2_000, // 200 ops/s (100-999 band)
+            writeOps: 10,   // idle write latency (<50 ops)
+            sessionId: "sess-1"
+        )
+        var sched300s = makePt(
+            hourOffset: 55,
+            secondOffset: 900.0,
+            readLatMs: 9.9,
+            writeLatMs: 3.0,
+            readMBps: 0.0,
+            writeMBps: 350.0,
+            duration: 300.0,
+            readOps: 10,     // idle read latency (<50 ops)
+            writeOps: 30_000, // 100 ops/s (100-999 band)
+            sessionId: "sess-1"
+        )
+        sched300s.readThroughputMBps = nil
+        var manual10sClean = manual10s
+        manual10sClean.writeThroughputMBps = nil
+        let mergedHour55 = TelemetryHistoryPoint.mergeHourlyBucket(existing: manual10sClean, incoming: sched300s)
+        let mixedBase23 = baselineHours.filter { $0 != 55 }.map {
+            makePt(hourOffset: $0, readLatMs: 2.0, readMBps: 500.0, duration: 10.0, readOps: 2_000)
+        }
+        let mixedTrend = TrendAssessment.evaluate(
+            history: mixedBase23 + [
+                mergedHour55,
+                makePt(hourOffset: 58, readLatMs: 8.0, readMBps: 250.0, duration: 10.0, readOps: 2_000),
+                makePt(hourOffset: 59, readLatMs: 8.0, readMBps: 250.0, duration: 10.0, readOps: 2_000)
+            ],
+            current: makePt(hourOffset: 60, readLatMs: 8.0, readMBps: 250.0, duration: 10.0, readOps: 2_000)
+        )
+        assertTrue(mixedTrend.readLatency.status == .degrading && mixedTrend.readLatency.baselineSampleCount == 24 && mixedTrend.readLatency.workloadBand == "100-999 ops/s", "Merged 10s+300s hour must remain in 100-999 ops/s read latency band (no 30x skew), got \(mixedTrend.readLatency)")
+        assertTrue(mixedTrend.readThroughput.status == .degrading && mixedTrend.readThroughput.baselineSampleCount == 24 && mixedTrend.readThroughput.workloadBand == "100-999 ops/s", "Merged 10s+300s hour must remain in 100-999 ops/s read throughput band (no 30x skew), got \(mixedTrend.readThroughput)")
 
         print("  [OK] Sustained change detection verified")
     }

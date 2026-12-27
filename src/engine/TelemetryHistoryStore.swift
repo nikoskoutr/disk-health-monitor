@@ -71,6 +71,11 @@ struct TelemetryHistoryPoint: Codable, Sendable, Equatable, Identifiable {
     var percentageUsed: UInt8? = nil
     var sessionId: String? = nil
     var probeFailed: Bool? = nil
+    // Per-metric ops/sec rates preserved across same-hour merges when older/newer intervals differ in duration
+    var readLatencyOpsPerSec: Double? = nil
+    var writeLatencyOpsPerSec: Double? = nil
+    var readThroughputOpsPerSec: Double? = nil
+    var writeThroughputOpsPerSec: Double? = nil
 
     private enum CodingKeys: String, CodingKey {
         case timestamp, overallSeverity, healthScore, temperatureCelsius
@@ -80,6 +85,8 @@ struct TelemetryHistoryPoint: Codable, Sendable, Equatable, Identifiable {
         case readThroughputMBps, writeThroughputMBps
         case intervalDurationSeconds, intervalReadOps, intervalWriteOps
         case percentageUsed, sessionId, probeFailed
+        case readLatencyOpsPerSec, writeLatencyOpsPerSec
+        case readThroughputOpsPerSec, writeThroughputOpsPerSec
     }
 }
 
@@ -106,6 +113,44 @@ extension TelemetryHistoryPoint {
         percentageUsed = try c.decodeIfPresent(UInt8.self, forKey: .percentageUsed)
         sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
         probeFailed = try c.decodeIfPresent(Bool.self, forKey: .probeFailed)
+        readLatencyOpsPerSec = try c.decodeIfPresent(Double.self, forKey: .readLatencyOpsPerSec)
+        writeLatencyOpsPerSec = try c.decodeIfPresent(Double.self, forKey: .writeLatencyOpsPerSec)
+        readThroughputOpsPerSec = try c.decodeIfPresent(Double.self, forKey: .readThroughputOpsPerSec)
+        writeThroughputOpsPerSec = try c.decodeIfPresent(Double.self, forKey: .writeThroughputOpsPerSec)
+    }
+
+    private static func computeOpsPerSec(ops: UInt64?, duration: TimeInterval?) -> Double? {
+        guard let ops, let dt = duration, dt.isFinite, dt > 0 else { return nil }
+        let rate = Double(ops) / dt
+        return (rate.isFinite && rate >= 0) ? rate : nil
+    }
+
+    var effectiveReadLatencyOpsPerSec: Double? {
+        if let rate = readLatencyOpsPerSec {
+            return (rate.isFinite && rate >= 0) ? rate : nil
+        }
+        return Self.computeOpsPerSec(ops: intervalReadOps, duration: intervalDurationSeconds)
+    }
+
+    var effectiveWriteLatencyOpsPerSec: Double? {
+        if let rate = writeLatencyOpsPerSec {
+            return (rate.isFinite && rate >= 0) ? rate : nil
+        }
+        return Self.computeOpsPerSec(ops: intervalWriteOps, duration: intervalDurationSeconds)
+    }
+
+    var effectiveReadThroughputOpsPerSec: Double? {
+        if let rate = readThroughputOpsPerSec {
+            return (rate.isFinite && rate >= 0) ? rate : nil
+        }
+        return Self.computeOpsPerSec(ops: intervalReadOps, duration: intervalDurationSeconds)
+    }
+
+    var effectiveWriteThroughputOpsPerSec: Double? {
+        if let rate = writeThroughputOpsPerSec {
+            return (rate.isFinite && rate >= 0) ? rate : nil
+        }
+        return Self.computeOpsPerSec(ops: intervalWriteOps, duration: intervalDurationSeconds)
     }
 
     static func utcHourBucket(for timestamp: TimeInterval) -> Int64 {
@@ -187,6 +232,11 @@ extension TelemetryHistoryPoint {
         let pctUsed: UInt8? = wearSupported ? snapshot.percentageUsed : nil
         let smartFresh: SmartFreshness? = failed ? .unavailable : snapshot.smartFreshness
 
+        let readOpsPerSec = Self.computeOpsPerSec(ops: readOps, duration: validDt)
+        let writeOpsPerSec = Self.computeOpsPerSec(ops: writeOps, duration: validDt)
+        let readLatEligible = !failed && validDt != nil && (readOps ?? 0) >= Self.minLatencyOps && snapshot.avgReadLatencyMs.isFinite && snapshot.avgReadLatencyMs >= 0
+        let writeLatEligible = !failed && validDt != nil && (writeOps ?? 0) >= Self.minLatencyOps && snapshot.avgWriteLatencyMs.isFinite && snapshot.avgWriteLatencyMs >= 0
+
         return TelemetryHistoryPoint(
             timestamp: snapshot.timestamp,
             overallSeverity: snapshot.overallSeverity,
@@ -207,7 +257,11 @@ extension TelemetryHistoryPoint {
             intervalWriteOps: writeOps,
             percentageUsed: pctUsed,
             sessionId: metadata?.sessionId,
-            probeFailed: failed ? true : nil
+            probeFailed: failed ? true : nil,
+            readLatencyOpsPerSec: readLatEligible ? readOpsPerSec : nil,
+            writeLatencyOpsPerSec: writeLatEligible ? writeOpsPerSec : nil,
+            readThroughputOpsPerSec: readMBps != nil ? readOpsPerSec : nil,
+            writeThroughputOpsPerSec: writeMBps != nil ? writeOpsPerSec : nil
         )
     }
 
@@ -263,6 +317,10 @@ extension TelemetryHistoryPoint {
         let readMBps: Double?
         let writeMBps: Double?
         let intervalDt: TimeInterval?
+        let readLatOpsPerSec: Double?
+        let writeLatOpsPerSec: Double?
+        let readThrOpsPerSec: Double?
+        let writeThrOpsPerSec: Double?
 
         if sessionChanged {
             mergedSessionId = newer.sessionId
@@ -273,49 +331,109 @@ extension TelemetryHistoryPoint {
             readMBps = newer.readThroughputMBps
             writeMBps = newer.writeThroughputMBps
             intervalDt = newer.intervalDurationSeconds
+            readLatOpsPerSec = newer.isReadLatencyEligible ? newer.effectiveReadLatencyOpsPerSec : nil
+            writeLatOpsPerSec = newer.isWriteLatencyEligible ? newer.effectiveWriteLatencyOpsPerSec : nil
+            readThrOpsPerSec = newer.isReadThroughputEligible ? newer.effectiveReadThroughputOpsPerSec : nil
+            writeThrOpsPerSec = newer.isWriteThroughputEligible ? newer.effectiveWriteThroughputOpsPerSec : nil
         } else {
             var keptOlderIo = false
+            let readOpsFromNewer: Bool
+            let writeOpsFromNewer: Bool
+            let readThrFromOlder: Bool
+            let writeThrFromOlder: Bool
 
             if newer.isReadLatencyEligible {
                 readLat = newer.avgReadLatencyMs
                 readOps = newer.intervalReadOps
+                readLatOpsPerSec = newer.effectiveReadLatencyOpsPerSec
+                readOpsFromNewer = true
             } else if older.isReadLatencyEligible {
                 readLat = older.avgReadLatencyMs
                 readOps = older.intervalReadOps
+                readLatOpsPerSec = older.effectiveReadLatencyOpsPerSec
+                readOpsFromNewer = false
                 keptOlderIo = true
             } else {
                 readLat = newer.avgReadLatencyMs
                 readOps = newer.intervalReadOps
+                readLatOpsPerSec = nil
+                readOpsFromNewer = true
             }
 
             if newer.isWriteLatencyEligible {
                 writeLat = newer.avgWriteLatencyMs
                 writeOps = newer.intervalWriteOps
+                writeLatOpsPerSec = newer.effectiveWriteLatencyOpsPerSec
+                writeOpsFromNewer = true
             } else if older.isWriteLatencyEligible {
                 writeLat = older.avgWriteLatencyMs
                 writeOps = older.intervalWriteOps
+                writeLatOpsPerSec = older.effectiveWriteLatencyOpsPerSec
+                writeOpsFromNewer = false
                 keptOlderIo = true
             } else {
                 writeLat = newer.avgWriteLatencyMs
                 writeOps = newer.intervalWriteOps
+                writeLatOpsPerSec = nil
+                writeOpsFromNewer = true
             }
 
             if newer.isReadThroughputEligible {
-                readMBps = newer.readThroughputMBps
+                let newerRate = newer.effectiveReadThroughputOpsPerSec
+                if newerRate == nil && !readOpsFromNewer {
+                    readMBps = nil
+                    readThrOpsPerSec = nil
+                    readThrFromOlder = false
+                } else {
+                    readMBps = newer.readThroughputMBps
+                    readThrOpsPerSec = newerRate
+                    readThrFromOlder = false
+                }
             } else if older.isReadThroughputEligible {
-                readMBps = older.readThroughputMBps
-                keptOlderIo = true
+                let olderRate = older.effectiveReadThroughputOpsPerSec
+                if olderRate == nil && readOpsFromNewer && (newer.intervalReadOps != nil || newer.intervalDurationSeconds != older.intervalDurationSeconds) {
+                    readMBps = nil
+                    readThrOpsPerSec = nil
+                    readThrFromOlder = false
+                } else {
+                    readMBps = older.readThroughputMBps
+                    readThrOpsPerSec = olderRate
+                    readThrFromOlder = true
+                    keptOlderIo = true
+                }
             } else {
                 readMBps = newer.readThroughputMBps
+                readThrOpsPerSec = nil
+                readThrFromOlder = false
             }
 
             if newer.isWriteThroughputEligible {
-                writeMBps = newer.writeThroughputMBps
+                let newerRate = newer.effectiveWriteThroughputOpsPerSec
+                if newerRate == nil && !writeOpsFromNewer {
+                    writeMBps = nil
+                    writeThrOpsPerSec = nil
+                    writeThrFromOlder = false
+                } else {
+                    writeMBps = newer.writeThroughputMBps
+                    writeThrOpsPerSec = newerRate
+                    writeThrFromOlder = false
+                }
             } else if older.isWriteThroughputEligible {
-                writeMBps = older.writeThroughputMBps
-                keptOlderIo = true
+                let olderRate = older.effectiveWriteThroughputOpsPerSec
+                if olderRate == nil && writeOpsFromNewer && (newer.intervalWriteOps != nil || newer.intervalDurationSeconds != older.intervalDurationSeconds) {
+                    writeMBps = nil
+                    writeThrOpsPerSec = nil
+                    writeThrFromOlder = false
+                } else {
+                    writeMBps = older.writeThroughputMBps
+                    writeThrOpsPerSec = olderRate
+                    writeThrFromOlder = true
+                    keptOlderIo = true
+                }
             } else {
                 writeMBps = newer.writeThroughputMBps
+                writeThrOpsPerSec = nil
+                writeThrFromOlder = false
             }
 
             if newer.hasValidIntervalDuration {
@@ -326,6 +444,7 @@ extension TelemetryHistoryPoint {
                 intervalDt = newer.intervalDurationSeconds
             }
 
+            _ = (readThrFromOlder, writeThrFromOlder)
             mergedSessionId = newer.sessionId ?? (keptOlderIo ? older.sessionId : nil)
         }
 
@@ -349,7 +468,11 @@ extension TelemetryHistoryPoint {
             intervalWriteOps: writeOps,
             percentageUsed: pctUsed,
             sessionId: mergedSessionId,
-            probeFailed: nil
+            probeFailed: nil,
+            readLatencyOpsPerSec: readLatOpsPerSec,
+            writeLatencyOpsPerSec: writeLatOpsPerSec,
+            readThroughputOpsPerSec: readThrOpsPerSec,
+            writeThroughputOpsPerSec: writeThrOpsPerSec
         )
     }
 }

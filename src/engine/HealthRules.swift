@@ -957,7 +957,7 @@ extension TrendAssessment {
             direction: .higherIsWorse(floor: latencyFloorMs, unit: "ms"),
             extract: { point in
                 guard point.isReadLatencyEligible,
-                      let ops = opsPerSecond(ops: point.intervalReadOps, duration: point.intervalDurationSeconds),
+                      let ops = point.effectiveReadLatencyOpsPerSec,
                       let band = WorkloadBand.classify(opsPerSecond: ops) else { return nil }
                 return (point.avgReadLatencyMs, band)
             }
@@ -972,7 +972,7 @@ extension TrendAssessment {
             direction: .higherIsWorse(floor: latencyFloorMs, unit: "ms"),
             extract: { point in
                 guard point.isWriteLatencyEligible,
-                      let ops = opsPerSecond(ops: point.intervalWriteOps, duration: point.intervalDurationSeconds),
+                      let ops = point.effectiveWriteLatencyOpsPerSec,
                       let band = WorkloadBand.classify(opsPerSecond: ops) else { return nil }
                 return (point.avgWriteLatencyMs, band)
             }
@@ -988,7 +988,7 @@ extension TrendAssessment {
             extract: { point in
                 guard point.isReadThroughputEligible,
                       let mbps = point.readThroughputMBps,
-                      let ops = opsPerSecond(ops: point.intervalReadOps, duration: point.intervalDurationSeconds),
+                      let ops = point.effectiveReadThroughputOpsPerSec,
                       let band = WorkloadBand.classify(opsPerSecond: ops) else { return nil }
                 return (mbps, band)
             }
@@ -1004,7 +1004,7 @@ extension TrendAssessment {
             extract: { point in
                 guard point.isWriteThroughputEligible,
                       let mbps = point.writeThroughputMBps,
-                      let ops = opsPerSecond(ops: point.intervalWriteOps, duration: point.intervalDurationSeconds),
+                      let ops = point.effectiveWriteThroughputOpsPerSec,
                       let band = WorkloadBand.classify(opsPerSecond: ops) else { return nil }
                 return (mbps, band)
             }
@@ -1017,12 +1017,6 @@ extension TrendAssessment {
             readThroughput: readThrResult,
             writeThroughput: writeThrResult
         )
-    }
-
-    private static func opsPerSecond(ops: UInt64?, duration: TimeInterval?) -> Double? {
-        guard let ops = ops, let dt = duration, dt.isFinite, dt > 0 else { return nil }
-        let rate = Double(ops) / dt
-        return (rate.isFinite && rate >= 0) ? rate : nil
     }
 
     private static func hasSessionConflict(in points: [TelemetryHistoryPoint]) -> Bool {

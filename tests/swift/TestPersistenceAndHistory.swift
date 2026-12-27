@@ -1248,6 +1248,97 @@ private func testComparableHours() {
     assertTrue(mergedSplit.intervalDurationSeconds == nil && mergedSplit.intervalReadOps == nil && mergedSplit.readThroughputMBps == nil, "Merged session split must NOT carry s1 latency/throughput into s2")
     assertTrue(mergedSplit.temperatureValid == true && mergedSplit.temperatureCelsius == 41, "Non-session-relative temperature must stay valid across session split")
 
+    // 6a. Mixed 10s manual refresh + 300s scheduled poll in same UTC hour must preserve per-metric ops/sec (no 30x skew)
+    let p10sManual = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(2) + 120.0, true, 1, .live, true, 40, 2.0, 9.9, 500.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(
+            intervalDurationSeconds: 10.0,
+            intervalReadOps: 2_000,   // 200 ops/s (100-999 band)
+            intervalWriteOps: 10,     // idle write latency (<50 ops)
+            readThroughputValid: true,
+            writeThroughputValid: false,
+            sessionId: "s-mix"
+        )
+    )
+    let p300sScheduled = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(2) + 900.0, true, 1, .live, true, 41, 8.8, 3.0, 0.0, 350.0, false),
+        metadata: TelemetrySampleMetadata(
+            intervalDurationSeconds: 300.0,
+            intervalReadOps: 10,      // idle read latency (<50 ops)
+            intervalWriteOps: 30_000, // 100 ops/s (100-999 band)
+            readThroughputValid: false,
+            writeThroughputValid: true,
+            sessionId: "s-mix"
+        )
+    )
+    let mergedMixed = TelemetryHistoryPoint.mergeHourlyBucket(existing: p10sManual, incoming: p300sScheduled)
+    assertTrue(mergedMixed.intervalDurationSeconds == 300.0, "Newer intervalDurationSeconds should remain 300.0")
+    assertTrue(mergedMixed.effectiveReadLatencyOpsPerSec != nil && abs(mergedMixed.effectiveReadLatencyOpsPerSec! - 200.0) < 0.001, "Read latency ops/sec must stay 200.0 (not 2000/300=6.67), got \(String(describing: mergedMixed.effectiveReadLatencyOpsPerSec))")
+    assertTrue(mergedMixed.effectiveReadThroughputOpsPerSec != nil && abs(mergedMixed.effectiveReadThroughputOpsPerSec! - 200.0) < 0.001, "Read throughput ops/sec must stay 200.0, got \(String(describing: mergedMixed.effectiveReadThroughputOpsPerSec))")
+    assertTrue(mergedMixed.effectiveWriteLatencyOpsPerSec != nil && abs(mergedMixed.effectiveWriteLatencyOpsPerSec! - 100.0) < 0.001, "Write latency ops/sec must stay 100.0, got \(String(describing: mergedMixed.effectiveWriteLatencyOpsPerSec))")
+    assertTrue(mergedMixed.effectiveWriteThroughputOpsPerSec != nil && abs(mergedMixed.effectiveWriteThroughputOpsPerSec! - 100.0) < 0.001, "Write throughput ops/sec must stay 100.0, got \(String(describing: mergedMixed.effectiveWriteThroughputOpsPerSec))")
+    if let mixedData = try? JSONEncoder().encode(mergedMixed),
+       let decodedMixed = try? JSONDecoder().decode(TelemetryHistoryPoint.self, from: mixedData) {
+        assertTrue(decodedMixed.readLatencyOpsPerSec == 200.0 && decodedMixed.readThroughputOpsPerSec == 200.0, "Encoded/decoded per-metric read ops/sec must persist")
+        assertTrue(decodedMixed.writeLatencyOpsPerSec == 100.0 && decodedMixed.writeThroughputOpsPerSec == 100.0, "Encoded/decoded per-metric write ops/sec must persist")
+    } else {
+        assertTrue(false, "Merged mixed-duration point must JSON round-trip")
+    }
+
+    // Bandless older throughput (nil ops) must not inherit newer sample's ops/sec
+    let pOlderBandlessThr = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(2) + 100.0, true, 1, .live, true, 40, 0.0, 0.0, 500.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(
+            intervalDurationSeconds: 10.0,
+            intervalReadOps: nil,
+            intervalWriteOps: nil,
+            readThroughputValid: true,
+            writeThroughputValid: false,
+            sessionId: "s-mix2"
+        )
+    )
+    let pNewerReadLatOnly = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(2) + 500.0, true, 1, .live, true, 41, 2.0, 0.0, 0.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(
+            intervalDurationSeconds: 300.0,
+            intervalReadOps: 30_000,
+            intervalWriteOps: nil,
+            readThroughputValid: false,
+            writeThroughputValid: false,
+            sessionId: "s-mix2"
+        )
+    )
+    let mergedBandless = TelemetryHistoryPoint.mergeHourlyBucket(existing: pOlderBandlessThr, incoming: pNewerReadLatOnly)
+    assertTrue(mergedBandless.readThroughputMBps == nil && mergedBandless.readThroughputOpsPerSec == nil, "Bandless older throughput must not inherit newer read ops/duration")
+    assertTrue(mergedBandless.effectiveReadLatencyOpsPerSec == 100.0, "Newer read latency ops/sec must stay 100.0")
+
+    // Symmetric case: bandless newer throughput (nil ops) must not inherit older sample's read ops/duration
+    let pOlderReadLatOnly = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(2) + 100.0, true, 1, .live, true, 40, 2.0, 0.0, 0.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(
+            intervalDurationSeconds: 10.0,
+            intervalReadOps: 2_000,
+            intervalWriteOps: nil,
+            readThroughputValid: false,
+            writeThroughputValid: false,
+            sessionId: "s-mix3"
+        )
+    )
+    let pNewerBandlessThr = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(2) + 500.0, true, 1, .live, true, 41, 0.0, 0.0, 450.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(
+            intervalDurationSeconds: 300.0,
+            intervalReadOps: nil,
+            intervalWriteOps: nil,
+            readThroughputValid: true,
+            writeThroughputValid: false,
+            sessionId: "s-mix3"
+        )
+    )
+    let mergedBandlessNewer = TelemetryHistoryPoint.mergeHourlyBucket(existing: pOlderReadLatOnly, incoming: pNewerBandlessThr)
+    assertTrue(mergedBandlessNewer.readThroughputMBps == nil && mergedBandlessNewer.readThroughputOpsPerSec == nil, "Bandless newer throughput must not inherit older read ops/duration")
+    assertTrue(mergedBandlessNewer.effectiveReadLatencyOpsPerSec == 200.0, "Older read latency ops/sec must stay 200.0")
+
     // 6b. Persisting two samples into the same hour via recordSnapshot compacts to one comparable point on reload
     do {
         let pKey = "SN_PERSIST_MERGE"
