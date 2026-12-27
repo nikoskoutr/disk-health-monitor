@@ -786,7 +786,7 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
     let formattedShortTime: String
     let overallSeverity: HealthSeverity
     let healthScore: Int
-    let issues: [HealthIssue]
+    var issues: [HealthIssue]
 
     // Hardware & Bus
     let hardwareFound: Bool

@@ -1316,6 +1316,7 @@ struct IncidentResolutionEvidence: Sendable {
     var smartValid: Bool
     var temperatureValid: Bool
     var statsValid: Bool
+    var hasIntervalLatency: Bool = false
     var isMounted: Bool
     var isControllerUnresponsive: Bool
     var inWakeGrace: Bool
@@ -1327,6 +1328,13 @@ struct IncidentResolutionEvidence: Sendable {
         }
         switch category {
         case .connection:
+            let hasDriverIoCode = activeCodes.contains("IO_DRIVER_RETRIES") || activeCodes.contains("IO_DRIVER_ERRORS")
+            if hasDriverIoCode && !statsValid {
+                return false
+            }
+            if activeCodes.contains("NEW_UNSAFE_SHUTDOWN") && !(smartValid && smartFreshness == .live) {
+                return false
+            }
             return true
         case .media:
             return smartValid && smartFreshness == .live
@@ -1338,11 +1346,11 @@ struct IncidentResolutionEvidence: Sendable {
             }
             return true
         case .thermal:
-            return smartFreshness != .cached && (temperatureValid || (smartValid && smartFreshness == .live))
+            return smartFreshness != .cached && temperatureValid
         case .capacity:
             return isMounted
         case .latency:
-            return statsValid
+            return statsValid && hasIntervalLatency
         case .other:
             return true
         }

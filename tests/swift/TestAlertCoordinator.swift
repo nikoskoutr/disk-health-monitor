@@ -1004,6 +1004,7 @@ private func testMixedIncident() {
         smartValid: true,
         temperatureValid: true,
         statsValid: true,
+        hasIntervalLatency: true,
         isMounted: true,
         isControllerUnresponsive: false,
         inWakeGrace: false,
@@ -1123,6 +1124,85 @@ private func testMixedIncident() {
     )
     let unmountRes = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: [], evidence: unmountedEvidence, nowTs: t0 + 420.0, state: &st)
     assertTrue(unmountRes.isEmpty && st.activeIncidentsByDrive[driveA]?[IncidentCategory.surface.rawValue] != nil, "Surface incident must not resolve when unmounted")
+
+    // Thermal, latency, and connection resolution require signal-specific valid live evidence
+    var sigState = DiskPersistentState()
+    let sigDrive = "INC_SIG_EVIDENCE"
+    let thermalInc = DriveIncident.group(driveKey: sigDrive, issues: [HealthIssue(code: "TEMP_WARNING", severity: .warning, title: "Hot", detail: "62C")])
+    _ = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: thermalInc, evidence: liveEvidence, nowTs: t0, state: &sigState)
+    let invalidTempEvidence = IncidentResolutionEvidence(
+        hardwareFound: true,
+        smartFreshness: .live,
+        smartValid: true,
+        temperatureValid: false,
+        statsValid: true,
+        hasIntervalLatency: true,
+        isMounted: true,
+        isControllerUnresponsive: false,
+        inWakeGrace: false,
+        canaryStatus: .ok
+    )
+    let thermalNoTempRes = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: [], evidence: invalidTempEvidence, nowTs: t0 + 60.0, state: &sigState)
+    assertTrue(thermalNoTempRes.isEmpty && sigState.activeIncidentsByDrive[sigDrive]?[IncidentCategory.thermal.rawValue] != nil, "Thermal incident must not resolve when temperatureValid == false even with live SMART")
+    let thermalValidRes = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: [], evidence: liveEvidence, nowTs: t0 + 120.0, state: &sigState)
+    assertTrue(thermalValidRes.count == 1 && thermalValidRes[0].category == .thermal && thermalValidRes[0].transition == .resolved, "Thermal incident must resolve when live temperatureValid == true")
+
+    let latencyInc = DriveIncident.group(driveKey: sigDrive, issues: [HealthIssue(code: "IO_LATENCY_WARNING", severity: .warning, title: "Slow", detail: "80ms")])
+    _ = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: latencyInc, evidence: liveEvidence, nowTs: t0 + 180.0, state: &sigState)
+    let noIntervalLatEvidence = IncidentResolutionEvidence(
+        hardwareFound: true,
+        smartFreshness: .live,
+        smartValid: true,
+        temperatureValid: true,
+        statsValid: true,
+        hasIntervalLatency: false,
+        isMounted: true,
+        isControllerUnresponsive: false,
+        inWakeGrace: false,
+        canaryStatus: .ok
+    )
+    let latNoIntervalRes = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: [], evidence: noIntervalLatEvidence, nowTs: t0 + 240.0, state: &sigState)
+    assertTrue(latNoIntervalRes.isEmpty && sigState.activeIncidentsByDrive[sigDrive]?[IncidentCategory.latency.rawValue] != nil, "Latency incident must not resolve without fresh interval latency measurement")
+    let latValidRes = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: [], evidence: liveEvidence, nowTs: t0 + 300.0, state: &sigState)
+    assertTrue(latValidRes.count == 1 && latValidRes[0].category == .latency && latValidRes[0].transition == .resolved, "Latency incident must resolve when statsValid && hasIntervalLatency")
+
+    let drvIoConnInc = DriveIncident.group(driveKey: sigDrive, issues: [HealthIssue(code: "IO_DRIVER_RETRIES", severity: .warning, title: "Retries", detail: "retries")])
+    _ = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: drvIoConnInc, evidence: liveEvidence, nowTs: t0 + 360.0, state: &sigState)
+    let noStatsEvidence = IncidentResolutionEvidence(
+        hardwareFound: true,
+        smartFreshness: .live,
+        smartValid: true,
+        temperatureValid: true,
+        statsValid: false,
+        hasIntervalLatency: false,
+        isMounted: true,
+        isControllerUnresponsive: false,
+        inWakeGrace: false,
+        canaryStatus: .ok
+    )
+    let drvIoBlocked = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: [], evidence: noStatsEvidence, nowTs: t0 + 420.0, state: &sigState)
+    assertTrue(drvIoBlocked.isEmpty && sigState.activeIncidentsByDrive[sigDrive]?[IncidentCategory.connection.rawValue] != nil, "Connection incident with IO_DRIVER_RETRIES must not resolve when !statsValid")
+    let drvIoResolved = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: [], evidence: liveEvidence, nowTs: t0 + 480.0, state: &sigState)
+    assertTrue(drvIoResolved.count == 1 && drvIoResolved[0].category == .connection && drvIoResolved[0].transition == .resolved, "Connection incident with IO_DRIVER_RETRIES must resolve when statsValid == true")
+
+    let unsafeConnInc = DriveIncident.group(driveKey: sigDrive, issues: [HealthIssue(code: "NEW_UNSAFE_SHUTDOWN", severity: .warning, title: "Unsafe", detail: "+1")])
+    _ = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: unsafeConnInc, evidence: liveEvidence, nowTs: t0 + 540.0, state: &sigState)
+    let cachedSmartConnEvidence = IncidentResolutionEvidence(
+        hardwareFound: true,
+        smartFreshness: .cached,
+        smartValid: true,
+        temperatureValid: true,
+        statsValid: true,
+        hasIntervalLatency: true,
+        isMounted: true,
+        isControllerUnresponsive: false,
+        inWakeGrace: false,
+        canaryStatus: .ok
+    )
+    let unsafeBlocked = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: [], evidence: cachedSmartConnEvidence, nowTs: t0 + 600.0, state: &sigState)
+    assertTrue(unsafeBlocked.isEmpty && sigState.activeIncidentsByDrive[sigDrive]?[IncidentCategory.connection.rawValue] != nil, "Connection incident with NEW_UNSAFE_SHUTDOWN must not resolve when SMART is not live")
+    let unsafeResolved = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: [], evidence: liveEvidence, nowTs: t0 + 660.0, state: &sigState)
+    assertTrue(unsafeResolved.count == 1 && unsafeResolved[0].category == .connection && unsafeResolved[0].transition == .resolved, "Connection incident with NEW_UNSAFE_SHUTDOWN must resolve when SMART is valid and live")
 
     // 4. Dirty disconnect opens critical .connection incident without resolving existing .media
     let mediaOnlyGroups = DriveIncident.group(driveKey: driveA, issues: [mixedIssues[2]])
@@ -1299,6 +1379,13 @@ private func testMixedIncident() {
     assertTrue(groupedA.incidents.count == 2, "Drive A grouped notification must have 2 incidents")
     assertTrue(groupedA.body.contains("BUS_PHY_ERRORS") && groupedA.body.contains("MEDIA_ERRORS") && !groupedA.body.contains("USB_LINK_DEGRADED"), "Drive A notification body must group eligible codes only and exclude snoozed member")
     assertTrue(groupedA.htmlSection.contains("BUS_PHY_ERRORS") && groupedA.htmlSection.contains("MEDIA_ERRORS") && !groupedA.htmlSection.contains("USB_LINK_DEGRADED"), "Drive A HTML section must exclude snoozed member")
+    let tgHtmlA = AlertCoordinator.formatTelegramAlertHTML(snapshot: snapA, title: "\(snapA.productName) CRITICAL HEALTH ALERT", grouped: groupedA)
+    assertTrue(!tgHtmlA.contains("Active Health Findings:"), "Telegram alert HTML must omit raw Active Health Findings section")
+    assertTrue(tgHtmlA.contains("Grouped Eligible Incidents:") && tgHtmlA.contains("BUS_PHY_ERRORS") && tgHtmlA.contains("MEDIA_ERRORS") && !tgHtmlA.contains("USB_LINK_DEGRADED"), "Telegram alert HTML must include only grouped eligible codes and exclude snoozed USB_LINK_DEGRADED")
+    var longRawSnapA = snapA
+    longRawSnapA.issues.append(HealthIssue(code: "USB_LINK_DEGRADED", severity: .warning, title: "Long Snoozed", detail: String(repeating: "X", count: 4500)))
+    let tgHtmlLongA = AlertCoordinator.formatTelegramAlertHTML(snapshot: longRawSnapA, title: "\(snapA.productName) CRITICAL HEALTH ALERT", grouped: groupedA)
+    assertTrue(tgHtmlLongA.utf16.count < 3980 && tgHtmlLongA.contains("Grouped Eligible Incidents:") && !tgHtmlLongA.contains("USB_LINK_DEGRADED"), "Long raw snoozed issue details must never bloat or truncate grouped Telegram eligible incidents")
 
     // Process Drive A and Drive B end-to-end
     let plannedA = AlertCoordinator.shared.processAlertsAndDigestLocked(snapshot: snapA, rawMetrics: hwAlert, driveKey: driveA, state: &alertState, config: alertCfg)

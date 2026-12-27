@@ -1661,6 +1661,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 smartValid: hw.smartValid,
                 temperatureValid: hw.temperatureValid,
                 statsValid: hw.statsValid,
+                hasIntervalLatency: hasIntervalReadLatency || hasIntervalWriteLatency,
                 isMounted: fsMetrics.isMounted,
                 isControllerUnresponsive: prepared.isQuarantined,
                 inWakeGrace: inWakeGrace,

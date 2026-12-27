@@ -158,6 +158,21 @@ final class AlertCoordinator: @unchecked Sendable {
         return (incidents, bodyLines.joined(separator: "\n"), htmlLines.joined(separator: "\n"), logSummary)
     }
 
+    /// Formats Telegram alert HTML using only grouped eligible incidents while leaving raw `snapshot.issues` intact.
+    static func formatTelegramAlertHTML(
+        snapshot: DiskHealthSnapshot,
+        title: String,
+        grouped: (incidents: [DriveIncident], body: String, htmlSection: String, logSummary: String)
+    ) -> String {
+        var tgSnapshot = snapshot
+        tgSnapshot.issues = []
+        let headerHtml = TelegramNotifier.shared.formatReportHTML(snapshot: tgSnapshot, title: title)
+        guard !grouped.htmlSection.isEmpty else {
+            return headerHtml
+        }
+        return "\(headerHtml)\n\n\(grouped.htmlSection)"
+    }
+
     /// Evaluates alert hysteresis, dispatches multi-channel notifications, plans declarative automation rules
     /// (returned to caller for execution outside `engineLock`), and schedules the daily digest for one drive.
     @discardableResult
@@ -274,8 +289,7 @@ final class AlertCoordinator: @unchecked Sendable {
                 $0.lastNotifiedSeverity = snapshot.overallSeverity.rawValue
             }
 
-            let baseHtmlMsg = TelegramNotifier.shared.formatReportHTML(snapshot: snapshot, title: alertTitle)
-            let htmlMsg = grouped.htmlSection.isEmpty ? baseHtmlMsg : "\(baseHtmlMsg)\n\n\(grouped.htmlSection)"
+            let htmlMsg = Self.formatTelegramAlertHTML(snapshot: snapshot, title: alertTitle, grouped: grouped)
             let snapData = try? JSONEncoder().encode(snapshot)
 
             // Telegram dispatch with per-channel outbox fallback (including locked Keychain deferral)
