@@ -157,6 +157,10 @@ extension TelemetryHistoryPoint {
         Int64(floor(timestamp / 3600.0))
     }
 
+    static func utcDayBucket(for timestamp: TimeInterval) -> Int64 {
+        Int64(floor(timestamp / 86_400.0))
+    }
+
     var isProbeFailed: Bool {
         probeFailed == true
     }
@@ -709,6 +713,21 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         return byHour.keys.sorted().compactMap { byHour[$0] }.filter(\.isComparable)
     }
 
+    /// Returns cached archive + in-memory telemetry points (up to 90 days) for wear forecasting
+    /// without performing synchronous cold archive disk I/O on hot paths.
+    func wearHistoryPoints(for key: String, upTo nowTs: TimeInterval) -> [TelemetryHistoryPoint] {
+        let cutoff = nowTs - (90.0 * 86_400.0)
+        lock.lock()
+        let inMem = container.pointsByDriveKey[key] ?? []
+        let archive = archiveHourlyByDriveKey[key] ?? []
+        lock.unlock()
+
+        let earliestInMem = inMem.first?.timestamp ?? Double.greatestFiniteMagnitude
+        let older = archive.filter { $0.timestamp >= cutoff && $0.timestamp < earliestInMem && $0.timestamp <= nowTs }
+        let recent = inMem.filter { $0.timestamp >= cutoff && $0.timestamp <= nowTs }
+        return older + recent
+    }
+
     /// Returns a chronological array of historical telemetry points for a specific drive within `range`,
     /// seamlessly merging 90-day hourly archive buckets with high-resolution ring-buffer samples.
     func series(forDriveKey key: String, range: HistoryTimeRange, nowTs: TimeInterval = Date().timeIntervalSince1970) -> [TelemetryHistoryPoint] {
@@ -1172,5 +1191,135 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(container) else { return }
         _ = AtomicFileWriter.writeRestricted(data: data, toPath: path, permissions: 0o600)
+    }
+}
+
+extension WearForecast {
+    /// Estimates remaining SSD life from live Native NVMe wear percentage history only.
+    /// Collapses to the last valid reading per UTC day, restricts to the monotonic segment
+    /// after the latest counter reset, and requires >=7 distinct days and >=2 points change.
+    static func estimate(points: [TelemetryHistoryPoint]) -> WearForecast {
+        let eligible = points.enumerated()
+            .filter { _, p in
+                p.timestamp.isFinite &&
+                !p.isProbeFailed &&
+                p.isSmartEligible &&
+                p.percentageUsed != nil
+            }
+            .sorted { lhs, rhs in
+                if lhs.element.timestamp != rhs.element.timestamp {
+                    return lhs.element.timestamp < rhs.element.timestamp
+                }
+                return lhs.offset < rhs.offset
+            }
+
+        var byDay: [Int64: (timestamp: TimeInterval, wear: UInt8)] = [:]
+        for (_, point) in eligible {
+            guard let wear = point.percentageUsed else { continue }
+            let day = TelemetryHistoryPoint.utcDayBucket(for: point.timestamp)
+            byDay[day] = (timestamp: point.timestamp, wear: wear)
+        }
+
+        let dailyPoints = byDay.keys.sorted().compactMap { day in
+            byDay[day].map { (day: day, timestamp: $0.timestamp, wear: $0.wear) }
+        }
+        guard !dailyPoints.isEmpty else {
+            return .calibrating
+        }
+
+        // Restrict to the monotonic non-decreasing segment starting after the latest reset.
+        var segmentStart = 0
+        for i in 1..<dailyPoints.count {
+            if dailyPoints[i].wear < dailyPoints[i - 1].wear {
+                segmentStart = i
+            }
+        }
+        let segment = Array(dailyPoints[segmentStart...])
+        guard let first = segment.first, let last = segment.last else {
+            return .calibrating
+        }
+
+        let evidenceDays = segment.count
+        let delta = Double(last.wear) - Double(first.wear)
+        let confidence: WearForecastConfidence = {
+            guard evidenceDays >= 7 && delta >= 2.0 else { return .none }
+            return (evidenceDays >= 21 && delta >= 3.0) ? .high : .limited
+        }()
+
+        if last.wear >= 100 {
+            return WearForecast(
+                status: .depleted,
+                daysRemaining: 0.0,
+                evidenceDays: evidenceDays,
+                percentagePointDelta: max(0.0, delta),
+                dailyWearSlopePercent: nil,
+                confidence: confidence
+            )
+        }
+
+        guard evidenceDays >= 7, delta >= 2.0 else {
+            return WearForecast(
+                status: .calibrating,
+                daysRemaining: nil,
+                evidenceDays: evidenceDays,
+                percentagePointDelta: max(0.0, delta),
+                dailyWearSlopePercent: nil,
+                confidence: .none
+            )
+        }
+
+        let t0 = first.timestamp
+        let n = Double(segment.count)
+        var sumX = 0.0
+        var sumY = 0.0
+        for pt in segment {
+            sumX += (pt.timestamp - t0) / 86_400.0
+            sumY += Double(pt.wear)
+        }
+        let meanX = sumX / n
+        let meanY = sumY / n
+
+        var numerator = 0.0
+        var denominator = 0.0
+        for pt in segment {
+            let dx = ((pt.timestamp - t0) / 86_400.0) - meanX
+            let dy = Double(pt.wear) - meanY
+            numerator += dx * dy
+            denominator += dx * dx
+        }
+
+        guard denominator > 1e-9, numerator > 0.0 else {
+            return WearForecast(
+                status: .calibrating,
+                daysRemaining: nil,
+                evidenceDays: evidenceDays,
+                percentagePointDelta: max(0.0, delta),
+                dailyWearSlopePercent: nil,
+                confidence: .none
+            )
+        }
+
+        let slope = numerator / denominator
+        let remainingPercent = Double(max(0, 100 - Int(last.wear)))
+        let daysRemaining = remainingPercent / slope
+        guard slope.isFinite, slope > 0.0, daysRemaining.isFinite, daysRemaining >= 0.0 else {
+            return WearForecast(
+                status: .calibrating,
+                daysRemaining: nil,
+                evidenceDays: evidenceDays,
+                percentagePointDelta: max(0.0, delta),
+                dailyWearSlopePercent: nil,
+                confidence: .none
+            )
+        }
+
+        return WearForecast(
+            status: .estimated,
+            daysRemaining: daysRemaining,
+            evidenceDays: evidenceDays,
+            percentagePointDelta: delta,
+            dailyWearSlopePercent: slope,
+            confidence: confidence
+        )
     }
 }

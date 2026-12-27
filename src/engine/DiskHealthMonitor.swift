@@ -1620,6 +1620,20 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         finalSnapshot.rolling30dTerabytesWrittenPerDay = rolling.rolling30dTBPerDay
         finalSnapshot.p95WriteLatencyMs = rolling.p95WriteLatencyMs
         finalSnapshot.p95TemperatureCelsius = rolling.p95TempCelsius
+        let wearSupported = hw.smartValid && hw.smartSourceType == 1 && !prepared.isQuarantined
+        if wearSupported {
+            var wearPts = identityUnresolved ? [] : TelemetryHistoryStore.shared.wearHistoryPoints(for: driveKey, upTo: nowTs)
+            let currentWearPt = TelemetryHistoryPoint.from(
+                snapshot: finalSnapshot,
+                metadata: TelemetrySampleMetadata(wearSupported: true, probeFailed: prepared.isQuarantined)
+            )
+            if currentWearPt.isSmartEligible && currentWearPt.percentageUsed != nil {
+                wearPts.append(currentWearPt)
+            }
+            finalSnapshot.wearForecast = WearForecast.estimate(points: wearPts)
+        } else {
+            finalSnapshot.wearForecast = .unavailable
+        }
         finalSnapshot.temperatureValid = hw.temperatureValid
         finalSnapshot.warningTempThresholdC = Int(hw.warningTempThresholdC)
         finalSnapshot.criticalTempThresholdC = Int(hw.criticalTempThresholdC)

@@ -184,6 +184,181 @@ struct TrendAssessment: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - Qualified Endurance Forecast Models (v3.8)
+
+enum WearForecastStatus: String, Codable, Sendable, Equatable {
+    case unavailable
+    case calibrating
+    case estimated
+    case depleted
+
+    var displayLabel: String {
+        switch self {
+        case .unavailable: return "Unavailable"
+        case .calibrating: return "Calibrating"
+        case .estimated: return "Estimated"
+        case .depleted: return "Depleted"
+        }
+    }
+}
+
+enum WearForecastConfidence: String, Codable, Sendable, Equatable {
+    case none
+    case limited
+    case high
+
+    var displayLabel: String {
+        switch self {
+        case .none: return "None"
+        case .limited: return "Limited"
+        case .high: return "High"
+        }
+    }
+}
+
+struct WearForecast: Codable, Sendable, Equatable {
+    let status: WearForecastStatus
+    let daysRemaining: Double?
+    let evidenceDays: Int
+    let percentagePointDelta: Double
+    let dailyWearSlopePercent: Double?
+    let confidence: WearForecastConfidence
+
+    static let unavailable = WearForecast(
+        status: .unavailable,
+        daysRemaining: nil,
+        evidenceDays: 0,
+        percentagePointDelta: 0.0,
+        dailyWearSlopePercent: nil,
+        confidence: .none
+    )
+
+    static let calibrating = WearForecast(
+        status: .calibrating,
+        daysRemaining: nil,
+        evidenceDays: 0,
+        percentagePointDelta: 0.0,
+        dailyWearSlopePercent: nil,
+        confidence: .none
+    )
+
+    private enum CodingKeys: String, CodingKey {
+        case status, daysRemaining, evidenceDays, percentagePointDelta, dailyWearSlopePercent, confidence
+    }
+
+    init(
+        status: WearForecastStatus,
+        daysRemaining: Double?,
+        evidenceDays: Int,
+        percentagePointDelta: Double,
+        dailyWearSlopePercent: Double?,
+        confidence: WearForecastConfidence
+    ) {
+        self.status = status
+        if let days = daysRemaining, days.isFinite, days >= 0 {
+            self.daysRemaining = days
+        } else {
+            self.daysRemaining = nil
+        }
+        self.evidenceDays = max(0, evidenceDays)
+        self.percentagePointDelta = (percentagePointDelta.isFinite && percentagePointDelta >= 0) ? percentagePointDelta : 0.0
+        if let slope = dailyWearSlopePercent, slope.isFinite, slope > 0 {
+            self.dailyWearSlopePercent = slope
+        } else {
+            self.dailyWearSlopePercent = nil
+        }
+        self.confidence = confidence
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedStatus = try c.decodeIfPresent(WearForecastStatus.self, forKey: .status) ?? .unavailable
+        let decodedDays = try c.decodeIfPresent(Double.self, forKey: .daysRemaining)
+        let decodedEvidence = try c.decodeIfPresent(Int.self, forKey: .evidenceDays) ?? 0
+        let decodedDelta = try c.decodeIfPresent(Double.self, forKey: .percentagePointDelta) ?? 0.0
+        let decodedSlope = try c.decodeIfPresent(Double.self, forKey: .dailyWearSlopePercent)
+        let decodedConfidence = try c.decodeIfPresent(WearForecastConfidence.self, forKey: .confidence) ?? .none
+        self.init(
+            status: decodedStatus,
+            daysRemaining: decodedDays,
+            evidenceDays: decodedEvidence,
+            percentagePointDelta: decodedDelta,
+            dailyWearSlopePercent: decodedSlope,
+            confidence: decodedConfidence
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(status, forKey: .status)
+        if let days = daysRemaining, days.isFinite, days >= 0 {
+            try c.encode(days, forKey: .daysRemaining)
+        } else {
+            try c.encodeNil(forKey: .daysRemaining)
+        }
+        try c.encode(max(0, evidenceDays), forKey: .evidenceDays)
+        try c.encode((percentagePointDelta.isFinite && percentagePointDelta >= 0) ? percentagePointDelta : 0.0, forKey: .percentagePointDelta)
+        if let slope = dailyWearSlopePercent, slope.isFinite, slope > 0 {
+            try c.encode(slope, forKey: .dailyWearSlopePercent)
+        } else {
+            try c.encodeNil(forKey: .dailyWearSlopePercent)
+        }
+        try c.encode(confidence, forKey: .confidence)
+    }
+
+    var formattedEstimate: String {
+        switch status {
+        case .unavailable:
+            return "Unavailable"
+        case .calibrating:
+            return "Calibrating"
+        case .depleted:
+            return "Depleted (< 1% left)"
+        case .estimated:
+            guard let days = daysRemaining, days.isFinite, days >= 0 else {
+                return "Calibrating"
+            }
+            if days <= 0 {
+                return "Depleted (< 1% left)"
+            }
+            if days >= 3650.0 {
+                return "> 10 Years"
+            }
+            let roundedMonths = Int((days / 30.4375).rounded())
+            if roundedMonths >= 12 {
+                let years = max(1, Int((days / 365.25).rounded()))
+                if years >= 10 {
+                    return "> 10 Years"
+                }
+                return years == 1 ? "~1 Year" : "~\(years) Years"
+            }
+            if roundedMonths < 1 {
+                return "< 1 Month"
+            }
+            return roundedMonths == 1 ? "~1 Month" : "~\(roundedMonths) Months"
+        }
+    }
+
+    var evidenceLabel: String {
+        "\(evidenceDays) day\(evidenceDays == 1 ? "" : "s")"
+    }
+
+    var qualifiedDisplaySummary: String {
+        switch status {
+        case .unavailable:
+            return "Unavailable"
+        case .calibrating:
+            return "Calibrating (\(evidenceLabel) evidence)"
+        case .depleted:
+            return evidenceDays > 0
+                ? "Depleted (< 1% left) • \(evidenceLabel)"
+                : "Depleted (< 1% left)"
+        case .estimated:
+            return "\(formattedEstimate) (\(confidence.displayLabel) confidence, \(evidenceLabel))"
+        }
+    }
+}
+
 public struct DamagedPhysicalExtent: Codable, Sendable, Equatable, Identifiable {
     public var id: String { "\(filePath):\(logicalOffset)" }
     public let filePath: String
@@ -556,6 +731,9 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
     // Advisory Sustained-Change Trend Assessment (v3.8)
     var trendAssessment: TrendAssessment? = nil
 
+    // Qualified Endurance Forecast from Measured Wear History (v3.8)
+    var wearForecast: WearForecast? = nil
+
     init(
         timestamp: TimeInterval,
         formattedTime: String,
@@ -641,7 +819,8 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         rolling30dTerabytesWrittenPerDay: Double = 0.0,
         p95WriteLatencyMs: Double = 0.0,
         p95TemperatureCelsius: Int = 0,
-        trendAssessment: TrendAssessment? = nil
+        trendAssessment: TrendAssessment? = nil,
+        wearForecast: WearForecast? = nil
     ) {
         self.timestamp = timestamp
         self.formattedTime = formattedTime
@@ -728,6 +907,7 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         self.p95WriteLatencyMs = p95WriteLatencyMs
         self.p95TemperatureCelsius = p95TemperatureCelsius
         self.trendAssessment = trendAssessment
+        self.wearForecast = wearForecast
     }
 
     init(from decoder: Decoder) throws {
@@ -838,6 +1018,31 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         }
         firstSeenTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .firstSeenTimestamp) ?? 0
         trendAssessment = try c.decodeIfPresent(TrendAssessment.self, forKey: .trendAssessment)
+        wearForecast = try c.decodeIfPresent(WearForecast.self, forKey: .wearForecast)
+    }
+
+    var isWearForecastSupported: Bool {
+        smartValid && smartSourceType == 1 && !isControllerUnresponsive
+    }
+
+    var effectiveWearForecast: WearForecast {
+        if let wearForecast {
+            return wearForecast
+        }
+        guard isWearForecastSupported else {
+            return .unavailable
+        }
+        if smartFreshness == .live && percentageUsed >= 100 {
+            return WearForecast(
+                status: .depleted,
+                daysRemaining: 0.0,
+                evidenceDays: 1,
+                percentagePointDelta: 0.0,
+                dailyWearSlopePercent: nil,
+                confidence: .none
+            )
+        }
+        return .calibrating
     }
 
     var hasTemperature: Bool {

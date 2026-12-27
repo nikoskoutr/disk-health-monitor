@@ -510,6 +510,7 @@ func runPersistenceAndHistoryTests() {
 
     testStaleWriter()
     testComparableHours()
+    testWearCoverage()
 }
 
 private func testStaleWriter() {
@@ -1509,4 +1510,371 @@ private func testComparableHours() {
     }
 
     print("  [OK] testComparableHours verified")
+}
+
+private func testWearCoverage() {
+    print("=== Swift Unit Test: testWearCoverage (v3.8 Qualified Endurance Estimates) ===")
+
+    let baseDay: TimeInterval = 1_760_054_400.0 // 2025-10-10 00:00:00 UTC (exact midnight boundary)
+    let dayTs: (Int, TimeInterval) -> TimeInterval = { dayOffset, secondsInDay in
+        baseDay + (Double(dayOffset) * 86_400.0) + secondsInDay
+    }
+    let makeWearPt: (TimeInterval, UInt8?, SmartFreshness?, Bool?) -> TelemetryHistoryPoint = {
+        ts, pct, freshness, failed in
+        TelemetryHistoryPoint(
+            timestamp: ts,
+            overallSeverity: .healthy,
+            healthScore: 100,
+            temperatureCelsius: 40,
+            freeBytes: 500_000_000_000,
+            usedPercent: 50.0,
+            totalTerabytesWritten: 20.0,
+            avgReadLatencyMs: 0.5,
+            avgWriteLatencyMs: 0.5,
+            smartFreshness: freshness,
+            temperatureValid: true,
+            percentageUsed: pct,
+            probeFailed: failed
+        )
+    }
+
+    // 1. 10% -> 12% over 20-day span (exact OLS slope 0.1%/day -> 880 days remaining, limited confidence)
+    let twentyDayPairs: [(Int, UInt8)] = [
+        (0, 10), (1, 10), (2, 10),
+        (5, 11), (10, 11), (15, 11),
+        (18, 12), (19, 12), (20, 12)
+    ]
+    let twentyDayPoints = twentyDayPairs.map { makeWearPt(dayTs($0.0, 43_200), $0.1, .live, nil) }
+    let forecast20 = WearForecast.estimate(points: twentyDayPoints)
+    assertTrue(forecast20.status == .estimated, "20-day wear series must estimate, got \(forecast20.status)")
+    assertTrue(forecast20.evidenceDays == 9, "Expected 9 distinct evidence days, got \(forecast20.evidenceDays)")
+    assertTrue(forecast20.confidence == .limited, "9 days / 2 pts change must have limited confidence, got \(forecast20.confidence)")
+    assertTrue(abs(forecast20.percentagePointDelta - 2.0) < 0.001, "Expected 2 percentage points delta, got \(forecast20.percentagePointDelta)")
+    if let days = forecast20.daysRemaining {
+        assertTrue(days.isFinite && abs(days - 880.0) < 1.0, "Expected ~880 days remaining, got \(days)")
+    } else {
+        assertTrue(false, "Expected non-nil daysRemaining for 20-day 10%->12% series")
+    }
+    assertTrue(forecast20.formattedEstimate == "~2 Years", "880 days must round to whole years '~2 Years', got \(forecast20.formattedEstimate)")
+
+    // 2. High confidence requires >= 21 distinct days AND >= 3 percentage points of change
+    let highConfPoints = (0..<21).map { d -> TelemetryHistoryPoint in
+        let wear: UInt8 = d < 6 ? 10 : (d < 12 ? 11 : (d < 17 ? 12 : 13))
+        return makeWearPt(dayTs(d, 3600), wear, .live, nil)
+    }
+    let highConfForecast = WearForecast.estimate(points: highConfPoints)
+    assertTrue(highConfForecast.status == .estimated && highConfForecast.evidenceDays == 21, "21-day 10%->13% series must estimate with 21 days")
+    assertTrue(highConfForecast.confidence == .high, "21 days and 3 points change must earn high confidence, got \(highConfForecast.confidence)")
+    assertTrue(highConfForecast.daysRemaining != nil && highConfForecast.daysRemaining!.isFinite, "High-confidence estimate must be finite")
+
+    // 21 days with only 2 points delta remains limited
+    let longTwoPt = (0..<21).map { d -> TelemetryHistoryPoint in
+        let wear: UInt8 = d < 7 ? 10 : (d < 14 ? 11 : 12)
+        return makeWearPt(dayTs(d, 3600), wear, .live, nil)
+    }
+    assertTrue(WearForecast.estimate(points: longTwoPt).confidence == .limited, "21 days with only 2 points delta must remain limited confidence")
+
+    // 20 days with 3 points delta remains limited
+    let shortThreePt = (0..<20).map { d -> TelemetryHistoryPoint in
+        let wear: UInt8 = d < 5 ? 10 : (d < 10 ? 11 : (d < 15 ? 12 : 13))
+        return makeWearPt(dayTs(d, 3600), wear, .live, nil)
+    }
+    assertTrue(WearForecast.estimate(points: shortThreePt).confidence == .limited, "20 days with 3 points delta must remain limited confidence")
+
+    // 3. Flat series returns nil daysRemaining (Calibrating)
+    let flatPoints = (0..<20).map { d in makeWearPt(dayTs(d, 3600), 10, .live, nil) }
+    let flatForecast = WearForecast.estimate(points: flatPoints)
+    assertTrue(flatForecast.daysRemaining == nil && flatForecast.status == .calibrating && flatForecast.confidence == .none, "Flat wear series must return nil daysRemaining and calibrating status")
+    assertTrue(flatForecast.formattedEstimate == "Calibrating", "Flat series label must be 'Calibrating'")
+
+    // 4. Reset series: insufficient post-reset segment returns nil
+    var resetShort = (0..<10).map { d in makeWearPt(dayTs(d, 3600), UInt8(10 + d), .live, nil) }
+    resetShort.append(makeWearPt(dayTs(10, 3600), 1, .live, nil))
+    resetShort.append(makeWearPt(dayTs(11, 3600), 2, .live, nil))
+    resetShort.append(makeWearPt(dayTs(12, 3600), 3, .live, nil))
+    let resetShortForecast = WearForecast.estimate(points: resetShort)
+    assertTrue(resetShortForecast.daysRemaining == nil && resetShortForecast.status == .calibrating && resetShortForecast.evidenceDays == 3, "Insufficient post-reset segment must return nil and restrict evidenceDays to 3, got \(resetShortForecast)")
+
+    // 4b. Reset series: sufficient post-reset segment uses ONLY samples after the latest reset
+    var resetLong = (0..<10).map { d in makeWearPt(dayTs(d, 3600), UInt8(20 + d), .live, nil) }
+    resetLong.append(contentsOf: twentyDayPairs.map { makeWearPt(dayTs(10 + $0.0, 43_200), $0.1, .live, nil) })
+    let resetLongForecast = WearForecast.estimate(points: resetLong)
+    assertTrue(resetLongForecast.status == .estimated && resetLongForecast.evidenceDays == 9, "Sufficient post-reset segment must use only the 9 post-reset days, got \(resetLongForecast)")
+    if let days = resetLongForecast.daysRemaining {
+        assertTrue(abs(days - 880.0) < 1.0, "Post-reset segment slope must yield ~880 days, got \(days)")
+    } else {
+        assertTrue(false, "Sufficient post-reset segment must produce non-nil daysRemaining")
+    }
+
+    // 5. Depleted (100% and >100%)
+    let depletedPt = [makeWearPt(dayTs(0, 3600), 100, .live, nil)]
+    let depletedForecast = WearForecast.estimate(points: depletedPt)
+    assertTrue(depletedForecast.status == .depleted && depletedForecast.daysRemaining == 0.0, "100% wear must return depleted with 0 days remaining")
+    assertTrue(depletedForecast.formattedEstimate.localizedCaseInsensitiveContains("depleted"), "Depleted label must mention depleted, got \(depletedForecast.formattedEstimate)")
+    let overWornForecast = WearForecast.estimate(points: [makeWearPt(dayTs(0, 3600), 105, .live, nil)])
+    assertTrue(overWornForecast.status == .depleted && overWornForecast.daysRemaining == 0.0, ">100% wear must return depleted")
+
+    // 6. < 7 distinct days returns nil / calibrating
+    let sixDayPoints = (0..<6).map { d in makeWearPt(dayTs(d, 3600), UInt8(10 + d), .live, nil) }
+    let sixDayForecast = WearForecast.estimate(points: sixDayPoints)
+    assertTrue(sixDayForecast.daysRemaining == nil && sixDayForecast.status == .calibrating && sixDayForecast.evidenceDays == 6, "<7 distinct days must stay calibrating with nil daysRemaining")
+
+    // 7. Ineligible points (cached, unavailable, nil freshness, probeFailed, nil wear) ignored;
+    //    multiple valid points in same UTC day collapse to the last valid point per UTC day
+    var mixedPoints = twentyDayPoints
+    // Add an earlier lower reading and later ineligible readings on day 20 (valid day 20 last point is 12%)
+    mixedPoints.append(makeWearPt(dayTs(20, 100), 11, .live, nil))       // earlier on day 20
+    mixedPoints.append(makeWearPt(dayTs(20, 80_000), 99, .cached, nil))  // cached -> ignored
+    mixedPoints.append(makeWearPt(dayTs(20, 80_100), 99, .unavailable, nil))
+    mixedPoints.append(makeWearPt(dayTs(20, 80_200), 99, nil, nil))      // legacy nil freshness -> ignored
+    mixedPoints.append(makeWearPt(dayTs(20, 80_300), 99, .live, true))   // probeFailed -> ignored
+    mixedPoints.append(makeWearPt(dayTs(20, 80_400), nil, .live, nil))   // nil wear -> ignored
+    let mixedForecast = WearForecast.estimate(points: mixedPoints)
+    assertTrue(mixedForecast.status == .estimated && mixedForecast.evidenceDays == 9, "Ineligible points must be ignored and same-day readings collapsed")
+    if let days = mixedForecast.daysRemaining {
+        assertTrue(abs(days - 880.0) < 1.0, "Same-day collapse must keep last valid point (12%) yielding ~880 days, got \(days)")
+    } else {
+        assertTrue(false, "Mixed points must still estimate from valid points")
+    }
+
+    // 8. Rounded whole months / years formatting
+    let mkEst: (Double) -> String = { days in
+        WearForecast(status: .estimated, daysRemaining: days, evidenceDays: 10, percentagePointDelta: 2.0, dailyWearSlopePercent: 0.1, confidence: .limited).formattedEstimate
+    }
+    assertTrue(mkEst(10.0) == "< 1 Month", "10 days should format '< 1 Month', got \(mkEst(10.0))")
+    assertTrue(mkEst(45.0) == "~1 Month", "45 days should format '~1 Month', got \(mkEst(45.0))")
+    assertTrue(mkEst(200.0) == "~7 Months", "200 days should format '~7 Months', got \(mkEst(200.0))")
+    assertTrue(mkEst(365.0) == "~1 Year", "365 days should format '~1 Year', got \(mkEst(365.0))")
+    assertTrue(mkEst(880.0) == "~2 Years", "880 days should format '~2 Years', got \(mkEst(880.0))")
+    assertTrue(mkEst(5000.0) == "> 10 Years", "5000 days should format '> 10 Years', got \(mkEst(5000.0))")
+
+    // 9. Finite JSON sanitization & Build 19 snapshot decode compatibility
+    let nonFinite = WearForecast(
+        status: .estimated,
+        daysRemaining: .nan,
+        evidenceDays: 10,
+        percentagePointDelta: .infinity,
+        dailyWearSlopePercent: .infinity,
+        confidence: .limited
+    )
+    assertTrue(nonFinite.daysRemaining == nil && nonFinite.dailyWearSlopePercent == nil && nonFinite.percentagePointDelta == 0.0, "Non-finite WearForecast doubles must sanitize safely")
+    if let enc = try? JSONEncoder().encode(nonFinite),
+       let jsonStr = String(data: enc, encoding: .utf8),
+       let dec = try? JSONDecoder().decode(WearForecast.self, from: enc) {
+        assertTrue(!jsonStr.contains("nan") && !jsonStr.contains("inf"), "Encoded WearForecast JSON must be strictly finite")
+        assertTrue(dec.daysRemaining == nil && dec.dailyWearSlopePercent == nil, "Decoded WearForecast must preserve nil sanitized values")
+    } else {
+        assertTrue(false, "Sanitized WearForecast must JSON encode/decode cleanly")
+    }
+
+    let legacySnapJSON = """
+    {"timestamp":1700000000,"productName":"LegacyNVMe","bsdName":"disk0","serialNumber":"LEG_WEAR","overallSeverity":"HEALTHY","healthScore":100,"smartValid":true,"smartSourceType":1}
+    """.data(using: .utf8)!
+    if let decodedSnap = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: legacySnapJSON) {
+        assertTrue(decodedSnap.wearForecast == nil, "Build 19 snapshot JSON without wearForecast must decode nil")
+        assertTrue(decodedSnap.effectiveWearForecast.status == .calibrating, "Legacy supported NVMe snapshot without wear history must default to calibrating")
+    } else {
+        assertTrue(false, "Legacy Build 19 snapshot must decode cleanly")
+    }
+
+    // 10. Unsupported wear status & DiagnosticExporter JSON/HTML escaping + no TBW-only lifetime
+    let makeExportSnap: (Bool, UInt8, String, WearForecast?) -> DiskHealthSnapshot = {
+        smartValid, smartSrc, productName, wf in
+        DiskHealthSnapshot(
+            timestamp: baseDay + 100,
+            formattedTime: "2025-10-10 00:01:40",
+            formattedShortTime: "00:01:40",
+            overallSeverity: .healthy,
+            healthScore: 100,
+            issues: [],
+            hardwareFound: true,
+            vendorName: "Vendor&Co",
+            productName: productName,
+            productRevision: "1.0",
+            bsdName: "disk55",
+            serialNumber: "SN_WEAR_55",
+            usbSerialNumber: "SN_WEAR_55",
+            interconnectType: "PCI-Express",
+            protocolType: "NVMe",
+            isInternal: true,
+            isRemovable: false,
+            linkSpeedBps: 0,
+            linkSpeedFormatted: "Internal",
+            isMounted: true,
+            mountPoint: "/Volumes/Wear55",
+            filesystemType: "apfs",
+            isReadOnly: false,
+            totalBytes: 1_000_000_000_000,
+            freeBytes: 500_000_000_000,
+            usedBytes: 500_000_000_000,
+            usedPercent: 50.0,
+            subpathsStatus: [:],
+            canaryOk: true,
+            canaryLatencyMs: 1.0,
+            canaryError: "",
+            smartValid: smartValid,
+            criticalWarning: 0,
+            temperatureCelsius: 39,
+            peakTemperatureCelsius: 40,
+            availableSpare: 100,
+            availableSpareThreshold: 10,
+            percentageUsed: 12,
+            lifeRemainingPercent: 88,
+            totalTerabytesRead: 10.0,
+            totalTerabytesWritten: 20.0,
+            powerCycles: 5,
+            powerOnHours: 1000,
+            unsafeShutdowns: 0,
+            mediaErrors: 0,
+            errorInfoLogEntries: 0,
+            statsValid: true,
+            sessionBytesRead: 0,
+            sessionBytesWritten: 0,
+            operationsRead: 100,
+            operationsWritten: 100,
+            errorsRead: 0,
+            errorsWritten: 0,
+            retriesRead: 0,
+            retriesWritten: 0,
+            avgReadLatencyMs: 0.5,
+            avgWriteLatencyMs: 0.5,
+            readThroughputMBps: 10.0,
+            writeThroughputMBps: 10.0,
+            lastVerifyResult: "Verified OK",
+            lastVerifyOk: true,
+            smartSourceType: smartSrc,
+            smartFreshness: smartValid ? .live : .unavailable,
+            rolling7dTerabytesWrittenPerDay: 0.25,
+            rolling30dTerabytesWrittenPerDay: 1.0,
+            wearForecast: wf
+        )
+    }
+
+    // Calibrating snapshot with high TBW burn must NEVER emit a TBW-only lifetime in JSON or HTML
+    let calSnap = makeExportSnap(true, 1, "SSD<script>alert('x')</script>", .calibrating)
+    let calJSON = DiagnosticExporter.shared.exportDiagnosticReportJSON(snapshot: calSnap, redact: false)
+    if let calData = calJSON.data(using: .utf8),
+       let calObj = try? JSONSerialization.jsonObject(with: calData) as? [String: Any],
+       let smartObj = calObj["smart"] as? [String: Any],
+       let wfObj = smartObj["wearForecast"] as? [String: Any] {
+        assertTrue((smartObj["estimatedRemainingLife"] as? String) == "Calibrating", "JSON estimatedRemainingLife must be 'Calibrating', never TBW-only years")
+        assertTrue((wfObj["status"] as? String) == "calibrating" && (wfObj["daysRemaining"] is NSNull), "JSON wearForecast must report calibrating and null daysRemaining")
+    } else {
+        assertTrue(false, "Calibrating JSON export must contain valid finite smart.wearForecast object")
+    }
+    let calHTML = DiagnosticExporter.shared.exportDiagnosticReportHTML(snapshot: calSnap, redact: false)
+    assertTrue(calHTML.contains("Calibrating") && calHTML.contains("0.250 TB/day") && calHTML.contains("1.000 TB/day"), "HTML must show Calibrating plus separate 7d/30d TBW")
+    assertTrue(!calHTML.contains("<script>alert('x')</script>") && calHTML.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"), "HTML export must escape XSS characters in device name")
+    assertTrue(calHTML.contains("Vendor&amp;Co"), "HTML export must escape ampersands in vendor name")
+
+    // Unsupported ATA SMART must report Unavailable
+    let ataSnap = makeExportSnap(true, 2, "ATA_SSD", nil)
+    assertTrue(ataSnap.effectiveWearForecast.status == .unavailable, "ATA SMART (source 2) must report unavailable wear forecast")
+    let ataJSON = DiagnosticExporter.shared.exportDiagnosticReportJSON(snapshot: ataSnap, redact: false)
+    let ataHTML = DiagnosticExporter.shared.exportDiagnosticReportHTML(snapshot: ataSnap, redact: false)
+    assertTrue(ataJSON.contains("\"Unavailable\"") && ataHTML.contains("Unavailable"), "ATA exports must report Unavailable wear forecast")
+
+    // Source 0 and source 3 also unsupported
+    assertTrue(makeExportSnap(true, 0, "UnknownSrc", nil).effectiveWearForecast.status == .unavailable, "smartSourceType 0 must report unavailable")
+    assertTrue(makeExportSnap(true, 3, "VendorUSB", nil).effectiveWearForecast.status == .unavailable, "smartSourceType 3 must report unavailable")
+    assertTrue(makeExportSnap(false, 1, "InvalidSmart", nil).effectiveWearForecast.status == .unavailable, "smartValid=false must report unavailable")
+
+    // Estimated snapshot exports rounded years, evidence count, and limited confidence
+    let estSnap = makeExportSnap(true, 1, "EstNVMe", forecast20)
+    let estJSON = DiagnosticExporter.shared.exportDiagnosticReportJSON(snapshot: estSnap, redact: false)
+    if let estData = estJSON.data(using: .utf8),
+       let estObj = try? JSONSerialization.jsonObject(with: estData) as? [String: Any],
+       let smartObj = estObj["smart"] as? [String: Any],
+       let wfObj = smartObj["wearForecast"] as? [String: Any],
+       let jsonDays = wfObj["daysRemaining"] as? Double {
+        assertTrue((smartObj["estimatedRemainingLife"] as? String) == "~2 Years", "JSON estimatedRemainingLife must be '~2 Years'")
+        assertTrue(jsonDays.isFinite && abs(jsonDays - 880.0) < 1.0, "JSON daysRemaining must be finite ~880, got \(jsonDays)")
+        assertTrue((wfObj["evidenceDays"] as? Int) == 9 && (wfObj["confidence"] as? String) == "limited", "JSON must export evidenceDays=9 and confidence=limited")
+    } else {
+        assertTrue(false, "Estimated JSON export must include finite smart.wearForecast fields")
+    }
+    let estHTML = DiagnosticExporter.shared.exportDiagnosticReportHTML(snapshot: estSnap, redact: false)
+    assertTrue(estHTML.contains("~2 Years") && estHTML.contains("9 days") && estHTML.contains("Limited"), "HTML export must display rounded estimate, evidence count, and confidence")
+
+    // 11. Live DiskHealthMonitor wiring populates snapshot.wearForecast cleanly
+    do {
+        let monitor = DiskHealthMonitor.shared
+        let sharedStore = TelemetryHistoryStore.shared
+        let cfgMgr = ConfigManager.shared
+        let savedTargetMode = cfgMgr.currentConfig.targetMode
+        let savedMonitorAll = cfgMgr.currentConfig.monitorAllDisks
+        let savedTargets = cfgMgr.currentConfig.monitoredTargets
+        let savedSelected = cfgMgr.currentConfig.selectedTargets
+        let savedTargetVol = cfgMgr.currentConfig.targetVolumePath
+        let savedTargetDev = cfgMgr.currentConfig.targetDeviceQuery
+        defer {
+            cfgMgr.updateConfig { cfg in
+                cfg.targetMode = savedTargetMode
+                cfg.monitorAllDisks = savedMonitorAll
+                cfg.monitoredTargets = savedTargets
+                cfg.selectedTargets = savedSelected
+                cfg.targetVolumePath = savedTargetVol
+                cfg.targetDeviceQuery = savedTargetDev
+            }
+            monitor.clearCurrentSnapshotForTesting()
+            sharedStore.clearAll(persistToDisk: false)
+        }
+
+        let liveMount = "/Volumes/WearLive93"
+        cfgMgr.updateConfig { cfg in
+            cfg.targetMode = .selected
+            cfg.monitorAllDisks = false
+            cfg.monitoredTargets = [liveMount]
+            cfg.selectedTargets = [liveMount]
+            cfg.targetVolumePath = liveMount
+            cfg.targetDeviceQuery = nil
+        }
+
+        let makeHw: (String, UInt8, UInt8) -> DiskHardwareMetrics = { serial, src, wear in
+            var hw = DiskHardwareMetrics()
+            hw.found = true
+            hw.smartValid = true
+            hw.smartSourceType = src
+            hw.availableSpare = 100
+            hw.availableSpareThreshold = 10
+            hw.temperatureValid = true
+            hw.temperatureCelsius = 40
+            hw.percentageUsed = wear
+            hw.statsValid = true
+            hw.isInternal = true
+            withUnsafeMutableBytes(of: &hw.bsdName) { buf in
+                let bytes = Array("disk93".utf8); for i in 0..<min(bytes.count, buf.count - 1) { buf[i] = bytes[i] }
+            }
+            withUnsafeMutableBytes(of: &hw.serialNumber) { buf in
+                let bytes = Array(serial.utf8); for i in 0..<min(bytes.count, buf.count - 1) { buf[i] = bytes[i] }
+            }
+            withUnsafeMutableBytes(of: &hw.productName) { buf in
+                let bytes = Array("WearLiveSSD".utf8); for i in 0..<min(bytes.count, buf.count - 1) { buf[i] = bytes[i] }
+            }
+            return hw
+        }
+        let fs = FilesystemMountMetrics(isMounted: true, mountPoint: liveMount, filesystemType: "apfs", isReadOnly: false, totalBytes: 1_000_000_000_000, freeBytes: 500_000_000_000, usedBytes: 500_000_000_000, usedPercent: 50.0)
+        let mock = MockTelemetryProvider()
+        mock.filesystemMetricsByMount[liveMount] = fs
+        mock.canaryResultOverride = CanaryProbeResult(ok: true, latencyMs: 1.0, error: "")
+
+        monitor.clearCurrentSnapshotForTesting()
+        sharedStore.clearAll(persistToDisk: false)
+        let hwCal = makeHw("SN_WEAR_LIVE_CAL", 1, 10)
+        mock.allDevices = [hwCal]; mock.hardwareMetricsByQuery[liveMount] = hwCal
+        let snapCal = monitor.evaluateHealthAt(nowTs: baseDay + 1000, uptimeNs: 10_000_000_000, persistState: false, telemetryProvider: mock)
+        assertTrue(snapCal.wearForecast?.status == .calibrating && snapCal.wearForecast?.evidenceDays == 1, "Live NVMe with 1 sample must populate wearForecast=.calibrating (1 day), got \(String(describing: snapCal.wearForecast))")
+
+        let hwDep = makeHw("SN_WEAR_LIVE_DEP", 1, 100)
+        mock.allDevices = [hwDep]; mock.hardwareMetricsByQuery[liveMount] = hwDep
+        let snapDep = monitor.evaluateHealthAt(nowTs: baseDay + 2000, uptimeNs: 20_000_000_000, persistState: false, telemetryProvider: mock)
+        assertTrue(snapDep.wearForecast?.status == .depleted && snapDep.wearForecast?.daysRemaining == 0.0, "Live NVMe at 100% wear must populate wearForecast=.depleted, got \(String(describing: snapDep.wearForecast))")
+
+        let hwAta = makeHw("SN_WEAR_LIVE_ATA", 2, 10)
+        mock.allDevices = [hwAta]; mock.hardwareMetricsByQuery[liveMount] = hwAta
+        let snapAta = monitor.evaluateHealthAt(nowTs: baseDay + 3000, uptimeNs: 30_000_000_000, persistState: false, telemetryProvider: mock)
+        assertTrue(snapAta.wearForecast?.status == .unavailable, "Live ATA drive must populate wearForecast=.unavailable, got \(String(describing: snapAta.wearForecast))")
+    }
+
+    print("  [OK] testWearCoverage verified")
 }

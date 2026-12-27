@@ -35,6 +35,28 @@ final class DiagnosticExporter: @unchecked Sendable {
         val.isFinite ? val : 0.0
     }
 
+    private static func wearForecastJSON(_ wf: WearForecast) -> [String: Any] {
+        let daysObj: Any = {
+            guard let days = wf.daysRemaining, days.isFinite, days >= 0 else { return NSNull() }
+            return days
+        }()
+        let slopeObj: Any = {
+            guard let slope = wf.dailyWearSlopePercent, slope.isFinite, slope > 0 else { return NSNull() }
+            return slope
+        }()
+        return [
+            "status": wf.status.rawValue,
+            "statusLabel": wf.status.displayLabel,
+            "formattedEstimate": wf.formattedEstimate,
+            "daysRemaining": daysObj,
+            "evidenceDays": wf.evidenceDays,
+            "percentagePointDelta": safeJSONDouble(wf.percentagePointDelta),
+            "dailyWearSlopePercent": slopeObj,
+            "confidence": wf.confidence.rawValue,
+            "confidenceLabel": wf.confidence.displayLabel
+        ]
+    }
+
     private static func sanitizeJSONObject(_ value: Any) -> Any {
         if let d = value as? Double {
             return d.isFinite ? d : 0.0
@@ -241,9 +263,10 @@ final class DiagnosticExporter: @unchecked Sendable {
                     "busErrorCount": d.busErrorCount,
                     "busResetCount": d.busResetCount,
                     "damagedExtentsCount": d.damagedExtents.count,
-                    "rolling7dTBPerDay": d.rolling7dTerabytesWrittenPerDay,
-                    "rolling30dTBPerDay": d.rolling30dTerabytesWrittenPerDay,
-                    "p95WriteLatencyMs": d.p95WriteLatencyMs,
+                    "rolling7dTBPerDay": Self.safeJSONDouble(d.rolling7dTerabytesWrittenPerDay),
+                    "rolling30dTBPerDay": Self.safeJSONDouble(d.rolling30dTerabytesWrittenPerDay),
+                    "wearForecast": Self.wearForecastJSON(d.effectiveWearForecast),
+                    "p95WriteLatencyMs": Self.safeJSONDouble(d.p95WriteLatencyMs),
                     "p95TemperatureCelsius": d.p95TemperatureCelsius,
                     "isControllerUnresponsive": d.isControllerUnresponsive,
                     "issuesCount": d.issues.count
@@ -292,8 +315,9 @@ final class DiagnosticExporter: @unchecked Sendable {
                 "dataUnitsRead": snap.dataUnitsRead,
                 "totalTerabytesWritten": snap.totalTerabytesWritten,
                 "totalTerabytesRead": snap.totalTerabytesRead,
-                "dailyTerabytesWritten": snap.dailyTerabytesWritten,
-                "estimatedRemainingLife": snap.estimatedRemainingLifeFormatted,
+                "dailyTerabytesWritten": Self.safeJSONDouble(snap.dailyTerabytesWritten),
+                "estimatedRemainingLife": snap.effectiveWearForecast.formattedEstimate,
+                "wearForecast": Self.wearForecastJSON(snap.effectiveWearForecast),
                 "hostReadCommands": snap.hostReadCommands,
                 "hostWriteCommands": snap.hostWriteCommands,
                 "controllerBusyTime": snap.controllerBusyTime,
@@ -376,10 +400,11 @@ final class DiagnosticExporter: @unchecked Sendable {
                 "isControllerUnresponsive": snap.isControllerUnresponsive
             ],
             "rollingForecasts": [
-                "rolling7dTBPerDay": snap.rolling7dTerabytesWrittenPerDay,
-                "rolling30dTBPerDay": snap.rolling30dTerabytesWrittenPerDay,
-                "p95WriteLatencyMs": snap.p95WriteLatencyMs,
-                "p95TemperatureCelsius": snap.p95TemperatureCelsius
+                "rolling7dTBPerDay": Self.safeJSONDouble(snap.rolling7dTerabytesWrittenPerDay),
+                "rolling30dTBPerDay": Self.safeJSONDouble(snap.rolling30dTerabytesWrittenPerDay),
+                "p95WriteLatencyMs": Self.safeJSONDouble(snap.p95WriteLatencyMs),
+                "p95TemperatureCelsius": snap.p95TemperatureCelsius,
+                "wearForecast": Self.wearForecastJSON(snap.effectiveWearForecast)
             ],
             "apfsContainer": { () -> Any in
                 guard let c = snap.apfsContainer else { return NSNull() }
@@ -454,6 +479,10 @@ final class DiagnosticExporter: @unchecked Sendable {
         let maskPath: (String) -> String = { p in
             redact ? Self.redactUserPaths(p) : p
         }
+        let wf = snap.effectiveWearForecast
+        let safe7dTBW = Self.safeJSONDouble(snap.rolling7dTerabytesWrittenPerDay)
+        let safe30dTBW = Self.safeJSONDouble(snap.rolling30dTerabytesWrittenPerDay)
+        let safeP95WriteLat = Self.safeJSONDouble(snap.p95WriteLatencyMs)
         let canarySummaryHTML: String = {
             switch snap.canaryStatus {
             case .ok:
@@ -610,8 +639,10 @@ final class DiagnosticExporter: @unchecked Sendable {
             <table class="kv-table">
               <tr><th>SMART Source Type</th><td>\(esc(snap.smartSourceTypeFormatted))</td></tr>
               <tr><th>Bus PHY Errors &amp; Resets</th><td>PHY Errors: \(snap.busErrorCount) • Resets: \(snap.busResetCount) • Controller Unresponsive: \(snap.isControllerUnresponsive ? "YES" : "NO")</td></tr>
-              <tr><th>Rolling TBW Forecasts</th><td>7-Day: \(String(format: "%.3f TB/day", snap.rolling7dTerabytesWrittenPerDay)) • 30-Day: \(String(format: "%.3f TB/day", snap.rolling30dTerabytesWrittenPerDay)) • Est. Life: \(esc(snap.estimatedRemainingLifeFormatted))</td></tr>
-              <tr><th>Bounded p95 Operating Metrics</th><td>Write Latency: \(String(format: "%.2f ms", snap.p95WriteLatencyMs)) • Temperature: \(snap.p95TemperatureCelsius)°C</td></tr>
+              <tr><th>Recent TBW Burn (7d / 30d)</th><td>7-Day: \(String(format: "%.3f TB/day", safe7dTBW)) • 30-Day: \(String(format: "%.3f TB/day", safe30dTBW))</td></tr>
+              <tr><th>Qualified Wear Forecast</th><td>\(esc(wf.qualifiedDisplaySummary))</td></tr>
+              <tr><th>Wear Forecast Evidence</th><td>\(esc(wf.evidenceLabel)) • Confidence: \(esc(wf.confidence.displayLabel)) • Status: \(esc(wf.status.displayLabel))</td></tr>
+              <tr><th>Bounded p95 Operating Metrics</th><td>Write Latency: \(String(format: "%.2f ms", safeP95WriteLat)) • Temperature: \(snap.p95TemperatureCelsius)°C</td></tr>
             </table>
           </div>
           \(apfsContainerSection)

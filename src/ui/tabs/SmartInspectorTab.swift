@@ -49,11 +49,32 @@ struct SmartInspectorTab: View {
 
                         Divider()
 
+                        let wf = snap.effectiveWearForecast
+                        let safe7d = snap.rolling7dTerabytesWrittenPerDay.isFinite ? snap.rolling7dTerabytesWrittenPerDay : 0.0
+                        let safe30d = snap.rolling30dTerabytesWrittenPerDay.isFinite ? snap.rolling30dTerabytesWrittenPerDay : 0.0
                         HStack(spacing: 12) {
-                            MetricStatPill(title: "ESTIMATED SSD LIFE", value: snap.estimatedRemainingLifeFormatted, color: .blue)
-                            MetricStatPill(title: "DAILY WRITE BURN", value: snap.smartValid ? String(format: "%.2f GB/day", snap.dailyTerabytesWritten * 1000.0) : "N/A", color: .purple)
+                            MetricStatPill(
+                                title: "ESTIMATED SSD LIFE",
+                                value: wf.formattedEstimate,
+                                color: wf.status == .depleted ? .red : (wf.status == .estimated ? .blue : .secondary)
+                            )
+                            MetricStatPill(
+                                title: "7D WRITE BURN",
+                                value: snap.smartValid ? String(format: "%.2f GB/day", safe7d * 1000.0) : "N/A",
+                                color: .purple
+                            )
+                            MetricStatPill(
+                                title: "30D WRITE BURN",
+                                value: snap.smartValid ? String(format: "%.2f GB/day", safe30d * 1000.0) : "N/A",
+                                color: .indigo
+                            )
                             MetricStatPill(title: "HEALTH SCORE", value: "\(snap.healthScore) / 100 (\(snap.overallSeverity.rawValue))", color: snap.overallSeverity.statusColor)
                         }
+                        Text(wf.status == .unavailable
+                            ? "Wear Forecast: Unavailable (native NVMe wear counter unsupported on this bus)"
+                            : "Wear Forecast Evidence: \(wf.evidenceLabel) • Confidence: \(wf.confidence.displayLabel)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
                     }
 
                     SettingsCard(title: "Raw NVMe / ATA S.M.A.R.T. Attributes", icon: "list.bullet.rectangle.portrait.fill", iconColor: .teal) {
