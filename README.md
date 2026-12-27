@@ -62,11 +62,12 @@ disk-health-monitor/
 ├── assets/                       # AppIcon.png (1024x1024), AppIcon.icns, and UI previews
 ├── scripts/                      # CoreGraphics vector icon generator
 ├── logs/                         # Runtime logs, latest JSON telemetry snapshot, and state persistence
-├── tests/                        # 29 C11/IOKit tests (ASan/UBSan) and 6 modular Swift suites (912 assertions)
+├── tests/                        # 30 C11/IOKit tests (ASan/UBSan) and 6 modular Swift suites (1550 assertions)
 └── src/                          # Modular C11 + Swift source tree
-    ├── main.swift                # Uniform declarative CLI flag parser and NSApplication bootstrap
+    ├── main.swift                # Process exit routing and NSApplication / Menu Bar bootstrap
+    ├── cli/                      # Extracted declarative CLI flag parser (CLIArguments) and status/advice formatter (HealthOutput)
     ├── bridge/                   # Low-level C11 IOKit / NVMe & ATA SMART, HID/power, and libproc bridges
-    ├── models/                   # Domain models (v3.7.0), automation schemas, TimeMachineStatus, and POSIX formatters
+    ├── models/                   # Domain models (v3.8.0), automation schemas, trends, wear forecasts, incidents, advice, and POSIX formatters
     ├── security/                 # PathSafety, SubprocessRunner, Keychain SecretStore, and SingleInstanceLock
     ├── config/                   # Schema v2 ConfigManager (per-drive profiles, hot-reload), .env parser, and logger
     ├── notifications/            # AlertCoordinator, AlertOutboxStore, Notification Center (interactive), Telegram, Webhook
