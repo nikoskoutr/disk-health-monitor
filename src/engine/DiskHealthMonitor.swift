@@ -54,6 +54,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     private var state: DiskPersistentState
     private var lastSavedState: DiskPersistentState?
     private var lastWakeTime: TimeInterval = 0
+    private var lastWakeUptimeNs: UInt64 = 0
     private var _isSystemSleeping: Bool = false
     var isSystemSleeping: Bool {
         snapshotLock.lock()
@@ -62,6 +63,30 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     }
     private var recentTemperatureSamples: [String: [(timestamp: TimeInterval, tempC: Int)]] = [:]
     private let defaultTelemetryProvider: any DiskTelemetryProvider = IOKitTelemetryProvider.shared
+
+    private struct CachedSmartSampleOrigin {
+        let mediaUUID: String?
+        let serialNumber: String
+        let bsdName: String
+        let acquiredAtTs: TimeInterval
+        let acquiredUptimeNs: UInt64
+        let smartSourceType: UInt8
+        let temperatureValid: Bool
+        let temperatureCelsius: Int32
+        let temperatureKelvin: Int32
+        let criticalWarning: UInt8
+        let availableSpare: UInt8
+        let availableSpareThreshold: UInt8
+        let percentageUsed: UInt8
+        let dataUnitsRead: UInt64
+        let dataUnitsWritten: UInt64
+        let powerCycles: UInt64
+        let powerOnHours: UInt64
+        let unsafeShutdowns: UInt64
+        let mediaErrors: UInt64
+        let errorInfoLogEntries: UInt64
+    }
+    private var lastLiveSmartOrigins: [String: CachedSmartSampleOrigin] = [:]
 
     private struct DriveThroughputSample {
         var bytesRead: UInt64 = 0
@@ -80,6 +105,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let disambiguatedDriveKey: String?
         let serialCount: Int
         let hardware: DiskHardwareMetrics
+        let smartFreshness: SmartFreshness
+        let smartAgeSeconds: Double?
         let mountToInspect: String
         let isAutoDiscovered: Bool
         let shouldCheckSubpaths: Bool
@@ -90,6 +117,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let disambiguatedDriveKey: String?
         let serialCount: Int
         let hardware: DiskHardwareMetrics
+        let smartFreshness: SmartFreshness
+        let smartAgeSeconds: Double?
         let mountToInspect: String
         let fsMetrics: FilesystemMountMetrics
         let subpathsStatus: [String: Bool]
@@ -227,8 +256,11 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         engineLock.lock()
         lastWakeTime = timestamp
+        lastWakeUptimeNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        lastLiveSmartOrigins.removeAll()
         CanaryProbeService.shared.resetCache()
         engineLock.unlock()
+        DiskInvalidateSmartCache()
         ConfigManager.shared.log("System woke from sleep; applying 8s hardware settle grace period.")
     }
 
@@ -287,6 +319,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         snapshotLock.unlock()
         engineLock.lock()
         self.throughputSamplesByDrive.removeAll()
+        self.lastLiveSmartOrigins.removeAll()
         engineLock.unlock()
         if Thread.isMainThread {
             self.publishedSnapshot = nil
@@ -469,7 +502,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             writeThroughputMBps: 0,
             lastVerifyResult: "Drive offline",
             lastVerifyOk: true,
-            customDriveKey: record.driveKey
+            customDriveKey: record.driveKey,
+            smartFreshness: .unavailable,
+            smartAgeSeconds: nil
         )
     }
 
@@ -519,30 +554,179 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         serialCount: Int,
         prevMulti: MultiDiskHealthSnapshot?,
         prevSingle: DiskHealthSnapshot?,
-        nowTs: TimeInterval
-    ) {
-        // Preserve valid Apple Silicon HID die sensor temperature when full SMART is unavailable
-        if !hw.smartValid && hw.temperatureCelsius > 0 { return }
-        guard hw.found, (!hw.smartValid || hw.temperatureCelsius <= 0) else { return }
+        nowTs: TimeInterval,
+        currentUptimeNs: UInt64,
+        uptimeNsOverridden: Bool
+    ) -> (freshness: SmartFreshness, ageSeconds: Double?) {
+        let kSwiftRecoveryMaxAgeNs: UInt64 = 15_000_000_000
+        let kBridgeFallbackMaxAgeNs: UInt64 = 60_000_000_000
+
+        guard hw.found else { return (.unavailable, nil) }
 
         let serialNumber = cStringToSwift(hw.serialNumber)
+        let bsdName = cStringToSwift(hw.bsdName)
         let hasRealSerial = !serialNumber.isEmpty && !DiskHealthSnapshot.isPlaceholderSerial(serialNumber)
         let mediaUUID = DriveIdentity.normalizeUUID(cStringToSwift(hw.mediaUUID))
+        let originKey: String? = {
+            if let uuid = mediaUUID { return "uuid:\(uuid)" }
+            if hasRealSerial && serialCount == 1 { return "serial:\(serialNumber)" }
+            return nil
+        }()
+
+        let originMatches: (CachedSmartSampleOrigin) -> Bool = { origin in
+            if origin.bsdName != bsdName { return false }
+            if let curUUID = mediaUUID, let prevUUID = origin.mediaUUID {
+                guard curUUID == prevUUID else { return false }
+                return hasRealSerial ? origin.serialNumber == serialNumber : DiskHealthSnapshot.isPlaceholderSerial(origin.serialNumber)
+            }
+            if mediaUUID != nil || origin.mediaUUID != nil {
+                return false
+            }
+            return hasRealSerial && serialCount == 1 && origin.serialNumber == serialNumber
+        }
+
+        // Case 1: Fresh live SMART read from hardware.
+        if hw.smartValid && !hw.smartFromCache {
+            let ageSeconds: Double?
+            let acquiredUptimeNs: UInt64
+            let acquiredAtTs: TimeInterval
+            if hw.smartReadUptimeNs > 0 {
+                if currentUptimeNs < hw.smartReadUptimeNs {
+                    ageSeconds = nil
+                    acquiredUptimeNs = 0
+                    acquiredAtTs = nowTs
+                } else {
+                    let ageNs = uptimeNsOverridden
+                        ? (currentUptimeNs - hw.smartReadUptimeNs)
+                        : max(hw.smartSampleAgeNs, currentUptimeNs - hw.smartReadUptimeNs)
+                    ageSeconds = Double(ageNs) / 1_000_000_000.0
+                    acquiredUptimeNs = hw.smartReadUptimeNs
+                    acquiredAtTs = nowTs - (ageSeconds ?? 0.0)
+                }
+            } else {
+                ageSeconds = 0.0
+                acquiredUptimeNs = currentUptimeNs
+                acquiredAtTs = nowTs
+            }
+
+            if let originKey, acquiredUptimeNs > 0 {
+                engineLock.lock()
+                lastLiveSmartOrigins[originKey] = CachedSmartSampleOrigin(
+                    mediaUUID: mediaUUID,
+                    serialNumber: serialNumber,
+                    bsdName: bsdName,
+                    acquiredAtTs: acquiredAtTs,
+                    acquiredUptimeNs: acquiredUptimeNs,
+                    smartSourceType: hw.smartSourceType,
+                    temperatureValid: hw.temperatureValid,
+                    temperatureCelsius: hw.temperatureCelsius,
+                    temperatureKelvin: hw.temperatureKelvin,
+                    criticalWarning: hw.criticalWarning,
+                    availableSpare: hw.availableSpare,
+                    availableSpareThreshold: hw.availableSpareThreshold,
+                    percentageUsed: hw.percentageUsed,
+                    dataUnitsRead: hw.dataUnitsRead,
+                    dataUnitsWritten: hw.dataUnitsWritten,
+                    powerCycles: hw.powerCycles,
+                    powerOnHours: hw.powerOnHours,
+                    unsafeShutdowns: hw.unsafeShutdowns,
+                    mediaErrors: hw.mediaErrors,
+                    errorInfoLogEntries: hw.errorInfoLogEntries
+                )
+                engineLock.unlock()
+            }
+            return (.live, ageSeconds)
+        }
+
+        // Case 2: Bridge-served cached/fallback SMART read (preserve original acquisition timestamp).
+        if hw.smartValid && hw.smartFromCache {
+            if hw.smartReadUptimeNs == 0 {
+                return (.cached, nil)
+            }
+            if currentUptimeNs < hw.smartReadUptimeNs {
+                hw.smartValid = false
+                hw.smartFromCache = false
+                hw.smartReadUptimeNs = 0
+                hw.smartSampleAgeNs = 0
+                hw.smartSourceType = 0
+                if let originKey {
+                    engineLock.lock()
+                    lastLiveSmartOrigins.removeValue(forKey: originKey)
+                    engineLock.unlock()
+                }
+                return (.unavailable, nil)
+            }
+            let ageNs = uptimeNsOverridden
+                ? (currentUptimeNs - hw.smartReadUptimeNs)
+                : max(hw.smartSampleAgeNs, currentUptimeNs - hw.smartReadUptimeNs)
+            if ageNs >= kBridgeFallbackMaxAgeNs {
+                hw.smartValid = false
+                hw.smartFromCache = false
+                hw.smartReadUptimeNs = 0
+                hw.smartSampleAgeNs = 0
+                hw.smartSourceType = 0
+                if let originKey {
+                    engineLock.lock()
+                    lastLiveSmartOrigins.removeValue(forKey: originKey)
+                    engineLock.unlock()
+                }
+                return (.unavailable, nil)
+            }
+            let ageSec = Double(ageNs) / 1_000_000_000.0
+            if let originKey {
+                engineLock.lock()
+                let existing = lastLiveSmartOrigins[originKey]
+                let shouldUpdateOrigin = existing == nil
+                    || !originMatches(existing!)
+                    || hw.smartReadUptimeNs > existing!.acquiredUptimeNs
+                if shouldUpdateOrigin {
+                    lastLiveSmartOrigins[originKey] = CachedSmartSampleOrigin(
+                        mediaUUID: mediaUUID,
+                        serialNumber: serialNumber,
+                        bsdName: bsdName,
+                        acquiredAtTs: nowTs - ageSec,
+                        acquiredUptimeNs: hw.smartReadUptimeNs,
+                        smartSourceType: hw.smartSourceType,
+                        temperatureValid: hw.temperatureValid,
+                        temperatureCelsius: hw.temperatureCelsius,
+                        temperatureKelvin: hw.temperatureKelvin,
+                        criticalWarning: hw.criticalWarning,
+                        availableSpare: hw.availableSpare,
+                        availableSpareThreshold: hw.availableSpareThreshold,
+                        percentageUsed: hw.percentageUsed,
+                        dataUnitsRead: hw.dataUnitsRead,
+                        dataUnitsWritten: hw.dataUnitsWritten,
+                        powerCycles: hw.powerCycles,
+                        powerOnHours: hw.powerOnHours,
+                        unsafeShutdowns: hw.unsafeShutdowns,
+                        mediaErrors: hw.mediaErrors,
+                        errorInfoLogEntries: hw.errorInfoLogEntries
+                    )
+                }
+                engineLock.unlock()
+            }
+            return (.cached, ageSec)
+        }
+
+        // Case 3: Preserve independent Apple Silicon HID die sensor temperature when SMART is unavailable.
+        if hw.temperatureValid || hw.temperatureCelsius > 0 {
+            return (.unavailable, nil)
+        }
+
+        // Case 4: Swift-only transient fallback strictly bounded to <15s from original acquisition.
+        guard let originKey else { return (.unavailable, nil) }
 
         let matchesDrive: (DiskHealthSnapshot) -> Bool = { candidate in
             guard !candidate.identityUnresolved else { return false }
+            if candidate.bsdName != bsdName { return false }
             let candUUID = DriveIdentity.normalizeUUID(candidate.mediaUUID)
             if let curUUID = mediaUUID, let prevUUID = candUUID {
                 guard curUUID == prevUUID else { return false }
-                if hasRealSerial {
-                    return candidate.serialNumber == serialNumber
-                }
-                return DiskHealthSnapshot.isPlaceholderSerial(candidate.serialNumber)
+                return hasRealSerial ? candidate.serialNumber == serialNumber : DiskHealthSnapshot.isPlaceholderSerial(candidate.serialNumber)
             }
             if mediaUUID != nil || candUUID != nil {
                 return false
             }
-            // Without UUID, recover only for a unique valid serial (never across clones or BSD reuse).
             return hasRealSerial && serialCount == 1 && candidate.serialNumber == serialNumber
         }
 
@@ -555,24 +739,52 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             prevSnap = nil
         }
 
-        guard let prev = prevSnap, prev.smartValid, prev.temperatureCelsius > 0, (nowTs - prev.timestamp) < 15.0 else {
-            return
+        engineLock.lock()
+        guard let origin = lastLiveSmartOrigins[originKey] else {
+            engineLock.unlock()
+            return (.unavailable, nil)
         }
+        // Invalidate on identity change, wake, reversed clock, or expiration from original acquisition.
+        let wakeInvalidated = (lastWakeTime > 0 && origin.acquiredAtTs < lastWakeTime)
+            || (!uptimeNsOverridden && lastWakeUptimeNs > 0 && origin.acquiredUptimeNs < lastWakeUptimeNs)
+        let clockReversed = currentUptimeNs < origin.acquiredUptimeNs || nowTs < origin.acquiredAtTs
+        if !originMatches(origin) || wakeInvalidated || clockReversed {
+            lastLiveSmartOrigins.removeValue(forKey: originKey)
+            engineLock.unlock()
+            return (.unavailable, nil)
+        }
+        let elapsedNs = currentUptimeNs - origin.acquiredUptimeNs
+        if elapsedNs >= kSwiftRecoveryMaxAgeNs {
+            lastLiveSmartOrigins.removeValue(forKey: originKey)
+            engineLock.unlock()
+            return (.unavailable, nil)
+        }
+        engineLock.unlock()
+
+        guard prevSnap != nil || origin.temperatureCelsius > 0 else {
+            return (.unavailable, nil)
+        }
+
         hw.smartValid = true
-        hw.smartSourceType = prev.smartSourceType
-        hw.temperatureCelsius = Int32(prev.temperatureCelsius)
-        hw.temperatureKelvin = Int32(prev.temperatureKelvin)
-        hw.criticalWarning = prev.criticalWarning
-        hw.availableSpare = prev.availableSpare
-        hw.availableSpareThreshold = prev.availableSpareThreshold
-        hw.percentageUsed = prev.percentageUsed
-        if hw.dataUnitsRead == 0 { hw.dataUnitsRead = prev.dataUnitsRead }
-        if hw.dataUnitsWritten == 0 { hw.dataUnitsWritten = prev.dataUnitsWritten }
-        if hw.powerCycles == 0 { hw.powerCycles = prev.powerCycles }
-        if hw.powerOnHours == 0 { hw.powerOnHours = prev.powerOnHours }
-        if hw.unsafeShutdowns == 0 { hw.unsafeShutdowns = prev.unsafeShutdowns }
-        if hw.mediaErrors == 0 { hw.mediaErrors = prev.mediaErrors }
-        if hw.errorInfoLogEntries == 0 { hw.errorInfoLogEntries = prev.errorInfoLogEntries }
+        hw.smartSourceType = origin.smartSourceType
+        hw.smartFromCache = true
+        hw.smartReadUptimeNs = origin.acquiredUptimeNs
+        hw.smartSampleAgeNs = elapsedNs
+        hw.temperatureValid = origin.temperatureValid
+        hw.temperatureCelsius = origin.temperatureCelsius
+        hw.temperatureKelvin = origin.temperatureKelvin
+        hw.criticalWarning = origin.criticalWarning
+        hw.availableSpare = origin.availableSpare
+        hw.availableSpareThreshold = origin.availableSpareThreshold
+        hw.percentageUsed = origin.percentageUsed
+        if hw.dataUnitsRead == 0 { hw.dataUnitsRead = origin.dataUnitsRead }
+        if hw.dataUnitsWritten == 0 { hw.dataUnitsWritten = origin.dataUnitsWritten }
+        if hw.powerCycles == 0 { hw.powerCycles = origin.powerCycles }
+        if hw.powerOnHours == 0 { hw.powerOnHours = origin.powerOnHours }
+        if hw.unsafeShutdowns == 0 { hw.unsafeShutdowns = origin.unsafeShutdowns }
+        if hw.mediaErrors == 0 { hw.mediaErrors = origin.mediaErrors }
+        if hw.errorInfoLogEntries == 0 { hw.errorInfoLogEntries = origin.errorInfoLogEntries }
+        return (.cached, Double(elapsedNs) / 1_000_000_000.0)
     }
 
     private func shouldCheckSubpaths(cfg: DiskHealthConfig, mountPoint: String) -> Bool {
@@ -596,7 +808,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         provider: any DiskTelemetryProvider,
         prevMulti: MultiDiskHealthSnapshot?,
         prevSingle: DiskHealthSnapshot?,
-        nowTs: TimeInterval
+        nowTs: TimeInterval,
+        currentUptimeNs: UInt64,
+        uptimeNsOverridden: Bool
     ) -> PreparedTargetInput {
         var hw: DiskHardwareMetrics
         if let preloaded = preloadedHardware, preloaded.found {
@@ -604,9 +818,38 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         } else {
             let queryToPass = !targetMount.isEmpty ? targetMount : (!targetQuery.isEmpty ? targetQuery : "auto")
             hw = provider.readHardwareMetrics(query: queryToPass)
+            // Single-target mode queries hardware after physicalDeviceInventory in the same poll cycle;
+            // reuse live freshness when the 2s bridge throttle served the exact fresh read captured milliseconds earlier.
+            if hw.found && hw.smartValid && hw.smartFromCache && hw.smartReadUptimeNs > 0 {
+                let hwBsd = cStringToSwift(hw.bsdName)
+                let hwSerial = cStringToSwift(hw.serialNumber)
+                let hwUuid = DriveIdentity.normalizeUUID(cStringToSwift(hw.mediaUUID))
+                let matchedFreshInCycle = inventory.contains { dev in
+                    dev.found &&
+                    dev.smartValid &&
+                    !dev.smartFromCache &&
+                    dev.smartReadUptimeNs == hw.smartReadUptimeNs &&
+                    cStringToSwift(dev.bsdName) == hwBsd &&
+                    cStringToSwift(dev.serialNumber) == hwSerial &&
+                    DriveIdentity.normalizeUUID(cStringToSwift(dev.mediaUUID)) == hwUuid
+                }
+                if matchedFreshInCycle {
+                    hw.smartFromCache = false
+                }
+            }
         }
         let effSerialCount = DriveIdentity.effectiveSerialCount(for: hw, in: inventory, serialCounts: serialCounts)
-        applyTransientSmartRecovery(&hw, serialCount: effSerialCount, prevMulti: prevMulti, prevSingle: prevSingle, nowTs: nowTs)
+        // Sample CLOCK_UPTIME_RAW after hardware/cache acquisition so fresh reads never appear ahead of pre-read uptime.
+        let sampleUptimeNs = uptimeNsOverridden ? currentUptimeNs : clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let freshnessResult = applyTransientSmartRecovery(
+            &hw,
+            serialCount: effSerialCount,
+            prevMulti: prevMulti,
+            prevSingle: prevSingle,
+            nowTs: nowTs,
+            currentUptimeNs: sampleUptimeNs,
+            uptimeNsOverridden: uptimeNsOverridden
+        )
 
         let bsdName = hw.found ? cStringToSwift(hw.bsdName) : ""
         let serialNumber = hw.found ? cStringToSwift(hw.serialNumber) : ""
@@ -650,6 +893,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             disambiguatedDriveKey: resolvedKey,
             serialCount: effSerialCount,
             hardware: hw,
+            smartFreshness: freshnessResult.freshness,
+            smartAgeSeconds: freshnessResult.ageSeconds,
             mountToInspect: mountToInspect,
             isAutoDiscovered: isAutoDiscovered,
             shouldCheckSubpaths: checkSub
@@ -661,7 +906,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         provider: any DiskTelemetryProvider,
         forceCanary: Bool,
         isSystemSleeping: Bool,
-        nowTs: TimeInterval
+        nowTs: TimeInterval,
+        currentUptimeNs: UInt64,
+        uptimeNsOverridden: Bool
     ) -> [PreparedTargetTelemetry] {
         snapshotLock.lock()
         let prevMulti = self.latestMultiSnapshotInternal
@@ -722,7 +969,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                         provider: provider,
                         prevMulti: prevMulti,
                         prevSingle: prevSingle,
-                        nowTs: nowTs
+                        nowTs: nowTs,
+                        currentUptimeNs: currentUptimeNs,
+                        uptimeNsOverridden: uptimeNsOverridden
                     ))
                 }
             } else {
@@ -738,7 +987,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                     provider: provider,
                     prevMulti: prevMulti,
                     prevSingle: prevSingle,
-                    nowTs: nowTs
+                    nowTs: nowTs,
+                    currentUptimeNs: currentUptimeNs,
+                    uptimeNsOverridden: uptimeNsOverridden
                 ))
             }
         } else if !effectiveSelectedTargets.isEmpty {
@@ -756,7 +1007,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                     provider: provider,
                     prevMulti: prevMulti,
                     prevSingle: prevSingle,
-                    nowTs: nowTs
+                    nowTs: nowTs,
+                    currentUptimeNs: currentUptimeNs,
+                    uptimeNsOverridden: uptimeNsOverridden
                 ))
             }
         } else {
@@ -772,7 +1025,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 provider: provider,
                 prevMulti: prevMulti,
                 prevSingle: prevSingle,
-                nowTs: nowTs
+                nowTs: nowTs,
+                currentUptimeNs: currentUptimeNs,
+                uptimeNsOverridden: uptimeNsOverridden
             ))
         }
 
@@ -902,6 +1157,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 disambiguatedDriveKey: inp.disambiguatedDriveKey,
                 serialCount: inp.serialCount,
                 hardware: inp.hardware,
+                smartFreshness: inp.smartFreshness,
+                smartAgeSeconds: inp.smartAgeSeconds,
                 mountToInspect: effectiveMount,
                 fsMetrics: fsMetrics,
                 subpathsStatus: subpathsStatus,
@@ -1024,7 +1281,14 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             driveState = DriveBaselineState(bsdName: bsdName, serialNumber: serialNumber)
         } else {
             driveState = state.getDriveState(key: driveKey, bsdName: bsdName, serial: serialNumber)
-            PersistentStateStore.synchronizeBaselines(driveState: &driveState, hardware: hw, filesystem: fsMetrics)
+            var baselineHw = hw
+            // Exclude cached/recovered SMART samples from new baseline anchors and peak temperature trends.
+            if prepared.smartFreshness == .cached {
+                baselineHw.smartValid = false
+                baselineHw.temperatureValid = false
+                baselineHw.temperatureCelsius = 0
+            }
+            PersistentStateStore.synchronizeBaselines(driveState: &driveState, hardware: baselineHw, filesystem: fsMetrics)
             state.drives[driveKey] = driveState
         }
 
@@ -1068,7 +1332,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             }
             issues.append(contentsOf: outcome.issues)
             score -= outcome.scorePenalty
-            if let updatedTemps = outcome.updatedTemperatureSamples {
+            if let updatedTemps = outcome.updatedTemperatureSamples, prepared.smartFreshness != .cached {
                 recentTemperatureSamples[driveKey] = updatedTemps
             }
             if outcome.healVerifyFailureToSkipped {
@@ -1197,6 +1461,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             usbCurrentRequiredMa: hw.usbCurrentRequiredMa,
             linkWidthLanes: hw.linkWidthLanes,
             smartSourceType: hw.smartSourceType,
+            smartFreshness: prepared.smartFreshness,
+            smartAgeSeconds: prepared.smartAgeSeconds,
             isControllerUnresponsive: prepared.isQuarantined,
             busErrorCount: hw.busErrorCount,
             busResetCount: hw.busResetCount,
@@ -1288,9 +1554,28 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         persistState: Bool = true,
         telemetryProvider: (any DiskTelemetryProvider)? = nil
     ) -> MultiDiskHealthSnapshot {
+        return evaluateAllMonitoredDisksCore(
+            forceCanary: forceCanary,
+            allowNotifications: allowNotifications,
+            persistState: persistState,
+            telemetryProvider: telemetryProvider,
+            nowTsOverride: nil,
+            uptimeNsOverride: nil
+        )
+    }
+
+    private func evaluateAllMonitoredDisksCore(
+        forceCanary: Bool,
+        allowNotifications: Bool,
+        persistState: Bool,
+        telemetryProvider: (any DiskTelemetryProvider)?,
+        nowTsOverride: TimeInterval?,
+        uptimeNsOverride: UInt64?
+    ) -> MultiDiskHealthSnapshot {
         let provider = telemetryProvider ?? self.defaultTelemetryProvider
-        let now = Date()
+        let now = nowTsOverride.map(Date.init(timeIntervalSince1970:)) ?? Date()
         let nowTs = now.timeIntervalSince1970
+        let currentUptimeNs = uptimeNsOverride ?? clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let formattedTime = isoTimestampFormatter.string(from: now)
         let formattedShortTime = shortTimeFormatter.string(from: now)
         let cfg = ConfigManager.shared.currentConfig
@@ -1303,7 +1588,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             provider: provider,
             forceCanary: forceCanary,
             isSystemSleeping: sleepingAtStart,
-            nowTs: nowTs
+            nowTs: nowTs,
+            currentUptimeNs: currentUptimeNs,
+            uptimeNsOverridden: (uptimeNsOverride != nil)
         )
         let hostThermalState = provider.currentHostThermalState()
         let timeMachineStatus: TimeMachineStatus? = (cfg.timeMachineStaleWarningHours > 0 && !sleepingAtStart)
@@ -1434,7 +1721,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         if persistState, let primary {
             var newlyRecorded: [DiskHealthSnapshot] = []
-            for snap in snapshots where !snap.identityUnresolved {
+            for snap in snapshots where !snap.identityUnresolved && snap.smartFreshness != .cached {
                 if TelemetryHistoryStore.shared.recordSnapshot(snap, persistToDisk: false) {
                     newlyRecorded.append(snap)
                 }
@@ -1572,9 +1859,33 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             readThroughputMBps: 0,
             writeThroughputMBps: 0,
             lastVerifyResult: "Not run yet",
-            lastVerifyOk: true
+            lastVerifyOk: true,
+            smartFreshness: .unavailable,
+            smartAgeSeconds: nil
         )
     }
+
+    #if TESTING
+    @discardableResult
+    func evaluateHealthAt(
+        nowTs: TimeInterval,
+        uptimeNs: UInt64? = nil,
+        forceCanary: Bool = false,
+        allowNotifications: Bool = false,
+        persistState: Bool = false,
+        telemetryProvider: (any DiskTelemetryProvider)? = nil
+    ) -> DiskHealthSnapshot {
+        let multi = evaluateAllMonitoredDisksCore(
+            forceCanary: forceCanary,
+            allowNotifications: allowNotifications,
+            persistState: persistState,
+            telemetryProvider: telemetryProvider,
+            nowTsOverride: nowTs,
+            uptimeNsOverride: uptimeNs
+        )
+        return self.currentSnapshot ?? multi.primarySnapshot ?? multi.disks[0]
+    }
+    #endif
 
     // MARK: - Volume Verification Delegation
 

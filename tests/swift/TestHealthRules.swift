@@ -2890,4 +2890,296 @@ func runHealthRulesTests() {
     }
     testReplugIdentity()
 
+    // ====================================================================
+    // Test 81 (v3.7 Task 3): Track Actual SMART Sample Age & Freshness
+    // ====================================================================
+    func testNoFreshnessExtension() {
+        print("Swift Unit Test 81: Actual SMART Sample Age & Freshness (v3.7 Task 3)...")
+        let savedConfig = cfgMgr.currentConfig
+        defer {
+            cfgMgr.updateConfig { cfg in cfg = savedConfig }
+            monitor.noteSystemDidWake(at: Date().timeIntervalSince1970 - 20.0)
+            monitor.clearCurrentSnapshotForTesting()
+            TelemetryHistoryStore.shared.clearAll(persistToDisk: false)
+        }
+
+        let uuid81 = "81818181-8181-8181-8181-818181818181"
+        let uuid81Alt = "82828282-8282-8282-8282-828282828282"
+        let serial81 = "AGE81SN"
+        let mount81 = "/Volumes/AgeTest81"
+        let baseTs: TimeInterval = 1_765_000_000.0
+        let baseNs: UInt64 = 1_000_000_000_000 // 1000s synthetic uptime
+        let secNs: UInt64 = 1_000_000_000
+
+        cfgMgr.updateConfig { cfg in
+            cfg.monitorAllDisks = false
+            cfg.targetMode = .selected
+            cfg.monitoredTargets = []
+            cfg.selectedTargets = []
+            cfg.targetVolumePath = mount81
+            cfg.targetDeviceQuery = nil
+            cfg.enableActiveCanary = false
+            cfg.enableNativeNotifications = false
+            cfg.enableActionRulesEngine = false
+            cfg.requiredSubpaths = []
+        }
+
+        var liveHw = makeMockDiskHardwareMetrics(
+            found: true,
+            bsdName: "disk81",
+            serialNumber: serial81,
+            productName: "AgeTestSSD",
+            isInternal: false,
+            smartValid: true,
+            temperatureCelsius: 37,
+            powerOnHours: 120,
+            unsafeShutdowns: 1,
+            mediaErrors: 0
+        )
+        liveHw.temperatureValid = true
+        liveHw.smartFromCache = false
+        liveHw.smartReadUptimeNs = baseNs
+        liveHw.smartSampleAgeNs = 0
+        copyStringToTuple(uuid81, &liveHw.mediaUUID)
+
+        var failedHw = makeMockDiskHardwareMetrics(
+            found: true,
+            bsdName: "disk81",
+            serialNumber: serial81,
+            productName: "AgeTestSSD",
+            isInternal: false,
+            smartValid: false,
+            temperatureCelsius: 0
+        )
+        failedHw.temperatureValid = false
+        copyStringToTuple(uuid81, &failedHw.mediaUUID)
+
+        let fs81 = FilesystemMountMetrics(
+            isMounted: true,
+            mountPoint: mount81,
+            filesystemType: "apfs",
+            isReadOnly: false,
+            totalBytes: 1_000_000_000_000,
+            freeBytes: 500_000_000_000,
+            usedBytes: 500_000_000_000,
+            usedPercent: 50.0
+        )
+
+        let mock = MockTelemetryProvider()
+        mock.filesystemMetricsByMount[mount81] = fs81
+        mock.allDevices = [liveHw]
+        mock.hardwareMetricsByQuery[mount81] = liveHw
+
+        monitor.clearCurrentSnapshotForTesting()
+        monitor.noteSystemDidWake(at: baseTs - 20.0)
+        TelemetryHistoryStore.shared.clearAll(persistToDisk: false)
+
+        // 81a. Original live sample at t0 -> .live, age 0s
+        let first = monitor.evaluateHealthAt(
+            nowTs: baseTs,
+            uptimeNs: baseNs,
+            forceCanary: false,
+            allowNotifications: false,
+            persistState: true,
+            telemetryProvider: mock
+        )
+        assertTrue(first.smartValid, "Initial live sample must be smartValid")
+        assertTrue(first.smartFreshness == .live, "Initial live sample must have smartFreshness == .live, got \(String(describing: first.smartFreshness))")
+        assertTrue(first.smartAgeSeconds != nil && abs(first.smartAgeSeconds! - 0.0) < 0.01, "Initial live sample age must be ~0s, got \(String(describing: first.smartAgeSeconds))")
+        let historyCountAfterLive = TelemetryHistoryStore.shared.points(forDriveKey: first.driveKey).count
+        let tempCountAfterLive = monitor.temperatureSampleCountForTesting(driveKey: first.driveKey)
+
+        // 81b. Recovery at 14s -> .cached, true age 14s, excluded from new trend evidence even across severity change
+        cfgMgr.updateConfig { cfg in cfg.diskUsedWarningPercent = 40.0 }
+        mock.allDevices = [failedHw]
+        mock.hardwareMetricsByQuery[mount81] = failedHw
+        let recovered14 = monitor.evaluateHealthAt(
+            nowTs: baseTs + 14.0,
+            uptimeNs: baseNs + 14 * secNs,
+            forceCanary: false,
+            allowNotifications: false,
+            persistState: true,
+            telemetryProvider: mock
+        )
+        cfgMgr.updateConfig { cfg in cfg.diskUsedWarningPercent = 85.0 }
+        assertTrue(recovered14.smartValid, "14s Swift fallback must recover SMART")
+        assertTrue(recovered14.smartFreshness == .cached, "14s Swift fallback must report smartFreshness == .cached, got \(String(describing: recovered14.smartFreshness))")
+        assertTrue(recovered14.smartAgeSeconds != nil && abs(recovered14.smartAgeSeconds! - 14.0) < 0.01, "14s Swift fallback must report true age ~14s, got \(String(describing: recovered14.smartAgeSeconds))")
+        assertTrue(TelemetryHistoryStore.shared.points(forDriveKey: first.driveKey).count == historyCountAfterLive, "Recovered sample must be excluded from TelemetryHistoryStore trend evidence")
+        assertTrue(monitor.temperatureSampleCountForTesting(driveKey: first.driveKey) == tempCountAfterLive, "Recovered sample must be excluded from thermal spike trend window")
+
+        // 81c. Recovery attempt at 16s from original acquisition -> .unavailable (no freshness extension!)
+        let second = monitor.evaluateHealthAt(
+            nowTs: baseTs + 16.0,
+            uptimeNs: baseNs + 16 * secNs,
+            forceCanary: false,
+            allowNotifications: false,
+            persistState: true,
+            telemetryProvider: mock
+        )
+        assertTrue(!second.smartValid, "16s Swift fallback must NOT extend SMART past 15s from original acquisition")
+        assertTrue(second.smartFreshness == .unavailable, "16s Swift fallback must report smartFreshness == .unavailable, got \(String(describing: second.smartFreshness))")
+        assertTrue(second.smartAgeSeconds == nil, "Unavailable SMART must omit smartAgeSeconds (nil), got \(String(describing: second.smartAgeSeconds))")
+
+        // 81d. Bridge-cached 1s sample followed by Swift fallback at 14s and 16s keeps original origin
+        var cached1Hw = liveHw
+        cached1Hw.smartFromCache = true
+        cached1Hw.smartReadUptimeNs = baseNs + 100 * secNs
+        cached1Hw.smartSampleAgeNs = 1 * secNs
+        mock.allDevices = [cached1Hw]
+        mock.hardwareMetricsByQuery[mount81] = cached1Hw
+        monitor.clearCurrentSnapshotForTesting()
+        let cachedSnap = monitor.evaluateHealthAt(
+            nowTs: baseTs + 101.0,
+            uptimeNs: baseNs + 101 * secNs,
+            forceCanary: false,
+            allowNotifications: false,
+            persistState: true,
+            telemetryProvider: mock
+        )
+        assertTrue(cachedSnap.smartFreshness == .cached, "Bridge-cached sample must report .cached")
+        assertTrue(cachedSnap.smartAgeSeconds != nil && abs(cachedSnap.smartAgeSeconds! - 1.0) < 0.01, "Bridge-cached sample must report 1s age")
+
+        mock.allDevices = [failedHw]
+        mock.hardwareMetricsByQuery[mount81] = failedHw
+        let fromCached14 = monitor.evaluateHealthAt(
+            nowTs: baseTs + 114.0,
+            uptimeNs: baseNs + 114 * secNs,
+            forceCanary: false,
+            allowNotifications: false,
+            persistState: false,
+            telemetryProvider: mock
+        )
+        assertTrue(fromCached14.smartFreshness == .cached && fromCached14.smartAgeSeconds != nil && abs(fromCached14.smartAgeSeconds! - 14.0) < 0.01, "Fallback after bridge cache must preserve original 100s origin (14s age)")
+        let fromCached16 = monitor.evaluateHealthAt(
+            nowTs: baseTs + 116.0,
+            uptimeNs: baseNs + 116 * secNs,
+            forceCanary: false,
+            allowNotifications: false,
+            persistState: false,
+            telemetryProvider: mock
+        )
+        assertTrue(fromCached16.smartFreshness == .unavailable && fromCached16.smartAgeSeconds == nil, "Fallback after bridge cache must expire at 16s from original origin")
+
+        // 81e. Wake invalidation
+        liveHw.smartReadUptimeNs = baseNs + 200 * secNs
+        mock.allDevices = [liveHw]
+        mock.hardwareMetricsByQuery[mount81] = liveHw
+        _ = monitor.evaluateHealthAt(nowTs: baseTs + 200.0, uptimeNs: baseNs + 200 * secNs, telemetryProvider: mock)
+        monitor.noteSystemDidWake(at: baseTs + 201.0)
+        mock.allDevices = [failedHw]
+        mock.hardwareMetricsByQuery[mount81] = failedHw
+        let afterWake = monitor.evaluateHealthAt(nowTs: baseTs + 202.0, uptimeNs: baseNs + 202 * secNs, telemetryProvider: mock)
+        assertTrue(!afterWake.smartValid && afterWake.smartFreshness == .unavailable && afterWake.smartAgeSeconds == nil, "Wake must invalidate Swift SMART recovery cache")
+        // Note: lastWakeTime is now baseTs + 201.0, so subsequent tests (81f/81g) start at baseTs + 300.0+.
+
+        // 81f. Identity change invalidation (mediaUUID, serial, bsdName)
+        liveHw.smartReadUptimeNs = baseNs + 300 * secNs
+        mock.allDevices = [liveHw]
+        mock.hardwareMetricsByQuery[mount81] = liveHw
+        _ = monitor.evaluateHealthAt(nowTs: baseTs + 300.0, uptimeNs: baseNs + 300 * secNs, telemetryProvider: mock)
+        var changedUuidFail = failedHw
+        copyStringToTuple(uuid81Alt, &changedUuidFail.mediaUUID)
+        mock.allDevices = [changedUuidFail]
+        mock.hardwareMetricsByQuery[mount81] = changedUuidFail
+        let afterUuidChange = monitor.evaluateHealthAt(nowTs: baseTs + 302.0, uptimeNs: baseNs + 302 * secNs, telemetryProvider: mock)
+        assertTrue(!afterUuidChange.smartValid && afterUuidChange.smartFreshness == .unavailable, "mediaUUID change must invalidate SMART recovery")
+
+        mock.allDevices = [liveHw]
+        mock.hardwareMetricsByQuery[mount81] = liveHw
+        _ = monitor.evaluateHealthAt(nowTs: baseTs + 310.0, uptimeNs: baseNs + 310 * secNs, telemetryProvider: mock)
+        var changedBsdFail = failedHw
+        copyStringToTuple("disk82", &changedBsdFail.bsdName)
+        mock.allDevices = [changedBsdFail]
+        mock.hardwareMetricsByQuery[mount81] = changedBsdFail
+        let afterBsdChange = monitor.evaluateHealthAt(nowTs: baseTs + 312.0, uptimeNs: baseNs + 312 * secNs, telemetryProvider: mock)
+        assertTrue(!afterBsdChange.smartValid && afterBsdChange.smartFreshness == .unavailable, "BSD name change must invalidate SMART recovery")
+
+        mock.allDevices = [liveHw]
+        mock.hardwareMetricsByQuery[mount81] = liveHw
+        _ = monitor.evaluateHealthAt(nowTs: baseTs + 320.0, uptimeNs: baseNs + 320 * secNs, telemetryProvider: mock)
+        var changedSerialFail = failedHw
+        copyStringToTuple("OTHER81SN", &changedSerialFail.serialNumber)
+        mock.allDevices = [changedSerialFail]
+        mock.hardwareMetricsByQuery[mount81] = changedSerialFail
+        let afterSerialChange = monitor.evaluateHealthAt(nowTs: baseTs + 322.0, uptimeNs: baseNs + 322 * secNs, telemetryProvider: mock)
+        assertTrue(!afterSerialChange.smartValid && afterSerialChange.smartFreshness == .unavailable, "Serial change must invalidate SMART recovery")
+
+        // 81g. Reversed clock invalidation (both Swift recovery and bridge-cached input)
+        liveHw.smartReadUptimeNs = baseNs + 400 * secNs
+        mock.allDevices = [liveHw]
+        mock.hardwareMetricsByQuery[mount81] = liveHw
+        _ = monitor.evaluateHealthAt(nowTs: baseTs + 400.0, uptimeNs: baseNs + 400 * secNs, telemetryProvider: mock)
+        mock.allDevices = [failedHw]
+        mock.hardwareMetricsByQuery[mount81] = failedHw
+        let reversedRecovery = monitor.evaluateHealthAt(nowTs: baseTs + 401.0, uptimeNs: baseNs + 399 * secNs, telemetryProvider: mock)
+        assertTrue(!reversedRecovery.smartValid && reversedRecovery.smartFreshness == .unavailable && reversedRecovery.smartAgeSeconds == nil, "Reversed uptime clock must invalidate Swift SMART recovery")
+
+        var reversedBridgeHw = liveHw
+        reversedBridgeHw.smartFromCache = true
+        reversedBridgeHw.smartReadUptimeNs = baseNs + 450 * secNs
+        reversedBridgeHw.smartSampleAgeNs = 0
+        mock.allDevices = [reversedBridgeHw]
+        mock.hardwareMetricsByQuery[mount81] = reversedBridgeHw
+        let reversedBridgeSnap = monitor.evaluateHealthAt(nowTs: baseTs + 440.0, uptimeNs: baseNs + 440 * secNs, telemetryProvider: mock)
+        assertTrue(!reversedBridgeSnap.smartValid && reversedBridgeSnap.smartFreshness == .unavailable && reversedBridgeSnap.smartAgeSeconds == nil, "Reversed uptime clock on bridge cache must report unavailable")
+
+        // 81h. Independent Apple Silicon HID temperature remains visible when SMART is unavailable
+        var hidOnlyHw = failedHw
+        hidOnlyHw.isInternal = true
+        hidOnlyHw.temperatureValid = true
+        hidOnlyHw.temperatureCelsius = 34
+        hidOnlyHw.temperatureKelvin = 307
+        mock.allDevices = [hidOnlyHw]
+        mock.hardwareMetricsByQuery[mount81] = hidOnlyHw
+        let hidSnap = monitor.evaluateHealthAt(nowTs: baseTs + 500.0, uptimeNs: baseNs + 500 * secNs, telemetryProvider: mock)
+        assertTrue(!hidSnap.smartValid && hidSnap.smartFreshness == .unavailable && hidSnap.smartAgeSeconds == nil, "HID-only internal sample must have unavailable SMART freshness and nil age")
+        assertTrue(hidSnap.hasTemperature && hidSnap.temperatureCelsius == 34, "Independent Apple Silicon HID temperature must remain visible when SMART is unavailable")
+
+        // 81i. Old Build 19 snapshot JSON decodes cleanly with nil freshness and age
+        let build19SnapJson = """
+        {"timestamp":1760000000,"productName":"Build19SSD","bsdName":"disk0","serialNumber":"B19SN","smartValid":true,"temperatureCelsius":35,"overallSeverity":"HEALTHY","healthScore":100}
+        """.data(using: .utf8)!
+        let decodedBuild19 = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: build19SnapJson)
+        assertTrue(decodedBuild19 != nil, "Old Build 19 DiskHealthSnapshot JSON must decode cleanly")
+        assertTrue(decodedBuild19?.smartFreshness == nil, "Old Build 19 snapshot must decode with smartFreshness == nil (do not assume live)")
+        assertTrue(decodedBuild19?.smartAgeSeconds == nil, "Old Build 19 snapshot must decode with smartAgeSeconds == nil")
+
+        // 81j. OpenMetrics emits disk_smart_age_seconds when known, omits when unknown/unavailable, preserves disk_smart_valid
+        mock.allDevices = [cached1Hw]
+        mock.hardwareMetricsByQuery[mount81] = cached1Hw
+        _ = monitor.evaluateHealthAt(nowTs: baseTs + 101.0, uptimeNs: baseNs + 101 * secNs, telemetryProvider: mock)
+        let metricsKnown = OpenMetricsServer.shared.generatePrometheusMetrics()
+        assertTrue(metricsKnown.contains("disk_smart_valid{"), "OpenMetrics must keep disk_smart_valid")
+        assertTrue(metricsKnown.contains("disk_smart_age_seconds{") && metricsKnown.contains("1.000"), "OpenMetrics must emit disk_smart_age_seconds when known")
+
+        var unknownAgeCachedHw = liveHw
+        unknownAgeCachedHw.smartFromCache = true
+        unknownAgeCachedHw.smartReadUptimeNs = 0
+        unknownAgeCachedHw.smartSampleAgeNs = 0
+        mock.allDevices = [unknownAgeCachedHw]
+        mock.hardwareMetricsByQuery[mount81] = unknownAgeCachedHw
+        let unknownAgeSnap = monitor.evaluateHealthAt(nowTs: baseTs + 600.0, uptimeNs: baseNs + 600 * secNs, telemetryProvider: mock)
+        assertTrue(unknownAgeSnap.smartValid && unknownAgeSnap.smartFreshness == .cached && unknownAgeSnap.smartAgeSeconds == nil, "Cached sample without uptime origin must omit age")
+        let metricsUnknownAge = OpenMetricsServer.shared.generatePrometheusMetrics()
+        assertTrue(metricsUnknownAge.contains("disk_smart_valid{") && !metricsUnknownAge.contains("disk_smart_age_seconds{drive_key=\""), "OpenMetrics must omit disk_smart_age_seconds when age is unknown while keeping disk_smart_valid")
+
+        // 81k. Verify JSON omits smartAgeSeconds when nil
+        let encodedUnknown = try? JSONEncoder().encode(unknownAgeSnap)
+        let decodedUnknownDict = encodedUnknown.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        assertTrue(decodedUnknownDict?["smartFreshness"] as? String == "cached", "JSON must emit smartFreshness")
+        assertTrue(decodedUnknownDict?["smartAgeSeconds"] == nil, "JSON must omit smartAgeSeconds when unknown")
+
+        // 81l. /status.json redaction preserves smartFreshness & smartAgeSeconds
+        mock.allDevices = [cached1Hw]
+        mock.hardwareMetricsByQuery[mount81] = cached1Hw
+        _ = monitor.evaluateHealthAt(nowTs: baseTs + 101.0, uptimeNs: baseNs + 101 * secNs, telemetryProvider: mock)
+        cfgMgr.updateConfig { cfg in cfg.redactSerialsInExternalAlerts = true }
+        let redactedResp = OpenMetricsServer.shared.routeRequest("GET /status.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assertTrue(redactedResp.contains("\"smartFreshness\" : \"cached\"") && redactedResp.contains("\"smartAgeSeconds\" : 1"), "Redacted /status.json must preserve smartFreshness and smartAgeSeconds")
+
+        print("  [OK] Actual SMART sample age, freshness, invalidation, HID visibility, trend exclusion & metrics verified")
+    }
+    testNoFreshnessExtension()
+
 }

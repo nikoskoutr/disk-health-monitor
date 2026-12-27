@@ -493,6 +493,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
                             customDriveKey: d.bsdName.isEmpty ? "redacted" : d.bsdName,
                             usbCurrentAvailableMa: d.usbCurrentAvailableMa, usbCurrentRequiredMa: d.usbCurrentRequiredMa,
                             linkWidthLanes: d.linkWidthLanes, smartSourceType: d.smartSourceType,
+                            smartFreshness: d.smartFreshness, smartAgeSeconds: d.smartAgeSeconds,
                             isControllerUnresponsive: d.isControllerUnresponsive, busErrorCount: d.busErrorCount,
                             busResetCount: d.busResetCount, damagedExtents: d.damagedExtents,
                             apfsContainer: d.apfsContainer, rolling7dTerabytesWrittenPerDay: d.rolling7dTerabytesWrittenPerDay,
@@ -603,6 +604,14 @@ public final class OpenMetricsServer: @unchecked Sendable {
         lines.append("# TYPE disk_smart_valid gauge")
         for (i, drive) in drives.enumerated() {
             lines.append("disk_smart_valid{\(driveLabels[i])} \(drive.smartValid ? 1 : 0)")
+        }
+
+        lines.append("# HELP disk_smart_age_seconds Age in seconds since the original successful SMART hardware read")
+        lines.append("# TYPE disk_smart_age_seconds gauge")
+        for (i, drive) in drives.enumerated() {
+            if drive.smartValid, let age = drive.smartAgeSeconds, age.isFinite, age >= 0 {
+                lines.append("disk_smart_age_seconds{\(driveLabels[i])} \(formatPromFloat(age, decimals: 3))")
+            }
         }
 
         lines.append("# HELP disk_is_mounted Whether a volume on this drive is currently mounted (1=yes, 0=no)")

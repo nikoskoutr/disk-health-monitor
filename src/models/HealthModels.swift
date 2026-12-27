@@ -48,6 +48,20 @@ enum HealthSeverity: String, Codable, Sendable, Equatable {
     }
 }
 
+enum SmartFreshness: String, Codable, Sendable, Equatable {
+    case live
+    case cached
+    case unavailable
+
+    var displayLabel: String {
+        switch self {
+        case .live: return "Live"
+        case .cached: return "Cached"
+        case .unavailable: return "Unavailable"
+        }
+    }
+}
+
 enum CanaryStatus: String, Codable, Sendable, Equatable {
     case disabled = "DISABLED"
     case skippedRotational = "SKIPPED_ROTATIONAL"
@@ -414,8 +428,10 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
     var usbCurrentRequiredMa: UInt32 = 0
     var linkWidthLanes: UInt32 = 0
 
-    // S.M.A.R.T. Telemetry Source & Controller State (v2.9.0+)
+    // S.M.A.R.T. Telemetry Source, Freshness & Controller State (v2.9.0+)
     var smartSourceType: UInt8 = 0
+    var smartFreshness: SmartFreshness? = nil
+    var smartAgeSeconds: Double? = nil
     var isControllerUnresponsive: Bool = false
 
     // Hardware PHY & Bus Link Errors (v3.0.0+)
@@ -519,6 +535,8 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         usbCurrentRequiredMa: UInt32 = 0,
         linkWidthLanes: UInt32 = 0,
         smartSourceType: UInt8 = 0,
+        smartFreshness: SmartFreshness? = nil,
+        smartAgeSeconds: Double? = nil,
         isControllerUnresponsive: Bool = false,
         busErrorCount: UInt32 = 0,
         busResetCount: UInt32 = 0,
@@ -602,6 +620,8 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         self.usbCurrentRequiredMa = usbCurrentRequiredMa
         self.linkWidthLanes = linkWidthLanes
         self.smartSourceType = smartSourceType
+        self.smartFreshness = smartFreshness
+        self.smartAgeSeconds = smartAgeSeconds
         self.isControllerUnresponsive = isControllerUnresponsive
         self.busErrorCount = busErrorCount
         self.busResetCount = busResetCount
@@ -690,6 +710,8 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         usbCurrentRequiredMa = try c.decodeIfPresent(UInt32.self, forKey: .usbCurrentRequiredMa) ?? 0
         linkWidthLanes = try c.decodeIfPresent(UInt32.self, forKey: .linkWidthLanes) ?? 0
         smartSourceType = try c.decodeIfPresent(UInt8.self, forKey: .smartSourceType) ?? 0
+        smartFreshness = try c.decodeIfPresent(SmartFreshness.self, forKey: .smartFreshness)
+        smartAgeSeconds = try c.decodeIfPresent(Double.self, forKey: .smartAgeSeconds)
         isControllerUnresponsive = try c.decodeIfPresent(Bool.self, forKey: .isControllerUnresponsive) ?? false
         busErrorCount = try c.decodeIfPresent(UInt32.self, forKey: .busErrorCount) ?? 0
         busResetCount = try c.decodeIfPresent(UInt32.self, forKey: .busResetCount) ?? 0

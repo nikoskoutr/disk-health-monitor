@@ -255,6 +255,14 @@ private enum CLIFlagSpec {
     }
 }
 
+private func formatSmartFreshnessLabel(freshness: SmartFreshness?, ageSeconds: Double?) -> String {
+    let source = freshness?.displayLabel ?? "Unknown"
+    if let age = ageSeconds, age.isFinite, age >= 0 {
+        return "\(source), \(String(format: "%.1fs", age))"
+    }
+    return source
+}
+
 private func printJSONObject(_ obj: Any) {
     if JSONSerialization.isValidJSONObject(obj),
        let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
@@ -944,7 +952,8 @@ func parseCommandLine() {
             for i in 0..<Int(max(0, count)) {
                 let d = devices[i]
                 let bsd = cStringToSwift(d.bsdName)
-                list.append([
+                let freshness: SmartFreshness = d.smartValid ? (d.smartFromCache ? .cached : .live) : .unavailable
+                var entry: [String: Any] = [
                     "bsdName": bsd,
                     "vendorName": cStringToSwift(d.vendorName),
                     "productName": cStringToSwift(d.productName),
@@ -955,10 +964,15 @@ func parseCommandLine() {
                     "rotationRateRpm": d.rotationRateRpm,
                     "smartValid": d.smartValid,
                     "smartSourceType": d.smartSourceType,
+                    "smartFreshness": freshness.rawValue,
                     "temperatureValid": d.temperatureValid,
                     "temperatureCelsius": d.temperatureCelsius,
                     "mountPoint": IOKitTelemetryProvider.shared.findMountPoint(forBsdName: bsd) ?? ""
-                ])
+                ]
+                if d.smartValid && d.smartReadUptimeNs > 0 {
+                    entry["smartAgeSeconds"] = Double(d.smartSampleAgeNs) / 1_000_000_000.0
+                }
+                list.append(entry)
             }
             printJSONObject(list)
             exit(0)
@@ -979,12 +993,15 @@ func parseCommandLine() {
             let smart: String
             if d.smartValid {
                 let src = (d.smartSourceType == 2) ? "ATA SMART" : "NVMe SMART"
+                let fresh: SmartFreshness = d.smartFromCache ? .cached : .live
+                let ageOpt: Double? = d.smartReadUptimeNs > 0 ? (Double(d.smartSampleAgeNs) / 1_000_000_000.0) : nil
+                let freshTag = formatSmartFreshnessLabel(freshness: fresh, ageSeconds: ageOpt)
                 let tempPart = (d.temperatureValid || d.temperatureCelsius > 0) ? " (\(d.temperatureCelsius)°C)" : ""
-                smart = "\(src)\(tempPart)"
+                smart = "\(src) [\(freshTag)]\(tempPart)"
             } else if d.temperatureValid || d.temperatureCelsius > 0 {
-                smart = "HID Die Sensor (\(d.temperatureCelsius)°C)"
+                smart = "HID Die Sensor (\(d.temperatureCelsius)°C) [SMART Unavailable]"
             } else {
-                smart = "No SMART"
+                smart = "No SMART [Unavailable]"
             }
             let tbw = d.smartValid ? String(format: "%.2f TBW", Double(d.dataUnitsWritten) * 512000.0 / 1e12) : (d.isRotational ? "HDD" : "N/A")
             let serial = cli.has("--redact") ? "[REDACTED]" : cStringToSwift(d.serialNumber)
@@ -994,7 +1011,7 @@ func parseCommandLine() {
             let busPad = bus.padding(toLength: 12, withPad: " ", startingAt: 0)
             let locPad = loc.padding(toLength: 8, withPad: " ", startingAt: 0)
             let serPad = (serial.isEmpty ? "N/A" : serial).padding(toLength: 25, withPad: " ", startingAt: 0)
-            let smartPad = smart.padding(toLength: 24, withPad: " ", startingAt: 0)
+            let smartPad = smart.count >= 36 ? smart : smart.padding(toLength: 36, withPad: " ", startingAt: 0)
 
             print(" [\(String(format: "%02d", i))] \(name) | BSD: \(bsdPad) | \(busPad) | \(locPad)")
             print("      Serial: \(serPad) | SMART: \(smartPad) | Lifespan: \(tbw)")
@@ -1048,10 +1065,11 @@ func parseCommandLine() {
                 for (idx, snap) in multi.disks.enumerated() {
                     print("  [\(idx + 1)/\(multi.disks.count)] \(snap.overallSeverity.emoji) \(snap.vendorName) \(snap.productName) (\(snap.bsdName.isEmpty ? "offline" : snap.bsdName)) — Score: \(snap.healthScore)%")
                     print("      Mount    : \(snap.isMounted ? "\(snap.mountPoint) (\(snap.filesystemType), \(snap.isReadOnly ? "RO" : "RW"))" : "UNMOUNTED")")
+                    let freshnessLabel = formatSmartFreshnessLabel(freshness: snap.smartFreshness, ageSeconds: snap.smartAgeSeconds)
                     if snap.smartValid {
-                        print(String(format: "      SMART    : %d°C | Wear: %d%% Left | TBW: %.2f TB | Unsafe: %llu", snap.temperatureCelsius, snap.lifeRemainingPercent, snap.totalTerabytesWritten, snap.unsafeShutdowns))
+                        print(String(format: "      SMART    : %d°C | Wear: %d%% Left | TBW: %.2f TB | Unsafe: %llu | %@ (%@)", snap.temperatureCelsius, snap.lifeRemainingPercent, snap.totalTerabytesWritten, snap.unsafeShutdowns, snap.smartSourceTypeFormatted, freshnessLabel))
                     } else if snap.hasTemperature {
-                        print("      Thermal  : \(snap.temperatureCelsius)°C (Die Sensor)")
+                        print("      Thermal  : \(snap.temperatureCelsius)°C (Die Sensor | SMART: \(freshnessLabel))")
                     }
                     if snap.statsValid {
                         print(String(format: "      IO Stats : Read: %@, Write: %@ | Latency: %.2f ms R / %.2f ms W", formatBytes(snap.sessionBytesRead), formatBytes(snap.sessionBytesWritten), snap.avgReadLatencyMs, snap.avgWriteLatencyMs))
@@ -1101,6 +1119,8 @@ func parseCommandLine() {
                     let sensorSuffix = snap.smartValid ? "Peak: \(snap.peakTemperatureCelsius)°C" : "Die Sensor"
                     print("  Temperature    : \(snap.temperatureCelsius)°C (\(sensorSuffix) | Warn: \(cfg.tempWarningCelsius)°C | Crit: \(cfg.tempCriticalCelsius)°C)")
                 }
+                let freshnessLabel = formatSmartFreshnessLabel(freshness: snap.smartFreshness, ageSeconds: snap.smartAgeSeconds)
+                print("  SMART Sample   : \(snap.smartSourceTypeFormatted) (\(freshnessLabel))")
                 if snap.smartValid {
                     print("  SSD Lifespan   : \(snap.lifeRemainingPercent)% Remaining (Percentage Used: \(snap.percentageUsed)%, Spare: \(snap.availableSpare)% / Thresh: \(snap.availableSpareThreshold)%)")
                     print(String(format: "  Lifetime I/O   : %.2f TB Written (TBW) / %.2f TB Read", snap.totalTerabytesWritten, snap.totalTerabytesRead))

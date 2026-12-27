@@ -53,6 +53,9 @@ typedef struct {
     // ========================================================================
     bool smartValid;                    ///< True if Native NVMe or Native SATA/ATA SMART read succeeded.
     uint8_t smartSourceType;            ///< Source: 0 = None / Unavailable, 1 = Native NVMe, 2 = Native SATA/ATA (IOATASMARTInterface).
+    bool smartFromCache;                ///< True when SMART telemetry was served from cache/fallback rather than a fresh hardware read.
+    uint64_t smartReadUptimeNs;         ///< Original CLOCK_UPTIME_RAW timestamp (ns) of the successful SMART read, or 0 if unknown/unavailable.
+    uint64_t smartSampleAgeNs;          ///< Elapsed nanoseconds since smartReadUptimeNs when smartValid is true and smartReadUptimeNs > 0.
     uint8_t criticalWarning;            ///< Bitmask of critical warnings (0x01: spare below threshold, 0x02: temp, etc.).
     bool temperatureValid;              ///< True when temperatureCelsius holds a validated sensor reading (distinguishes 0°C from missing).
     int32_t temperatureCelsius;         ///< Composite controller temperature in degrees Celsius (validated & clamped).
@@ -125,6 +128,22 @@ typedef struct {
  * @note Thread-safe. Uses an internal 64-entry static cache for invariant hardware strings.
  */
 void DiskReadHardwareMetrics(const char *targetIdentifier, DiskHardwareMetrics *outMetrics);
+
+/**
+ * @brief Invalidates all cached SMART telemetry across every static cache slot.
+ * @note Thread-safe. Increments cache generation so in-flight pre-wake reads cannot repopulate cache.
+ */
+void DiskInvalidateSmartCache(void);
+
+/**
+ * @brief Test helper seeding a SMART cache entry with explicit identity and original read uptime (ns).
+ */
+void DiskSeedSmartCacheForTest(uint64_t entryId, const char *bsdName, const char *mediaUUID, const char *serialNumber, uint64_t readUptimeNs, const DiskHardwareMetrics *metrics);
+
+/**
+ * @brief Test helper attempting SMART cache restore at an explicit uptime timestamp (ns) and max age (ns).
+ */
+bool DiskRestoreSmartCacheForTest(uint64_t entryId, const char *bsdName, const char *mediaUUID, const char *serialNumber, uint64_t nowUptimeNs, uint64_t maxAgeNs, DiskHardwareMetrics *outMetrics);
 
 /**
  * @brief Enumerates all physical whole block storage devices attached to the system.

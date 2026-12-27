@@ -718,6 +718,93 @@ int main(void) {
     assert(DiskThrottleProcess(getpid(), false, &throttleMode) == 0);
     printf("  Mount path isolation, firmlinks, and DiskThrottleProcess verified\n");
 
-    printf("\n=== All 29 Bridge Tests Passed Successfully! ===\n");
+    printf("\n=== Test 30: SMART Sample Age, Cache Ceiling, Identity, Wake & Reversed Clock Invalidation (v3.7 Task 3) ===\n");
+    const uint64_t kTestEntryId = 0xDEADBEEFCAFE0030ULL;
+    const uint64_t kSecNs = 1000000000ULL;
+    const uint64_t kReadNs = 100ULL * kSecNs;
+    const uint64_t kThrottleNs = 2ULL * kSecNs;
+    const uint64_t kCeilingNs = 60ULL * kSecNs;
+    DiskHardwareMetrics seedHw;
+    memset(&seedHw, 0, sizeof(seedHw));
+    seedHw.found = true;
+    seedHw.smartValid = true;
+    seedHw.smartSourceType = 1;
+    seedHw.temperatureValid = true;
+    seedHw.temperatureCelsius = 41;
+    seedHw.temperatureKelvin = 314;
+    strlcpy(seedHw.protocolType, "NVMe", sizeof(seedHw.protocolType));
+
+    DiskSeedSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs, &seedHw);
+
+    // 30a. Age 1s: hits both 2s throttle and 60s fallback, preserves original read timestamp
+    DiskHardwareMetrics restored;
+    memset(&restored, 0, sizeof(restored));
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs + 1ULL * kSecNs, kThrottleNs, &restored) == true);
+    assert(restored.smartValid == true);
+    assert(restored.smartFromCache == true);
+    assert(restored.smartReadUptimeNs == kReadNs);
+    assert(restored.smartSampleAgeNs == 1ULL * kSecNs);
+    assert(restored.temperatureCelsius == 41);
+
+    // 30b. Age 59s: misses 2s throttle, hits 60s fallback with true 59s age
+    memset(&restored, 0, sizeof(restored));
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs + 59ULL * kSecNs, kThrottleNs, &restored) == false);
+    memset(&restored, 0, sizeof(restored));
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs + 59ULL * kSecNs, kCeilingNs, &restored) == true);
+    assert(restored.smartValid == true);
+    assert(restored.smartFromCache == true);
+    assert(restored.smartReadUptimeNs == kReadNs);
+    assert(restored.smartSampleAgeNs == 59ULL * kSecNs);
+
+    // 30c. Age 61s: exceeds 60s ceiling -> rejected (smartValid false, no timestamp leak)
+    memset(&restored, 0, sizeof(restored));
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs + 61ULL * kSecNs, kCeilingNs, &restored) == false);
+    assert(restored.smartValid == false);
+    assert(restored.smartFromCache == false);
+    assert(restored.smartReadUptimeNs == 0);
+    assert(restored.smartSampleAgeNs == 0);
+
+    // 30d. Identity change invalidates cache (bsdName, mediaUUID, serialNumber)
+    DiskSeedSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs, &seedHw);
+    memset(&restored, 0, sizeof(restored));
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk100", "AAAA-BBBB-CCCC", "SN99", kReadNs + 1ULL * kSecNs, kCeilingNs, &restored) == false);
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs + 2ULL * kSecNs, kCeilingNs, &restored) == false);
+
+    DiskSeedSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs, &seedHw);
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "DDDD-EEEE-FFFF", "SN99", kReadNs + 1ULL * kSecNs, kCeilingNs, &restored) == false);
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs + 2ULL * kSecNs, kCeilingNs, &restored) == false);
+
+    DiskSeedSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs, &seedHw);
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "OTHER", kReadNs + 1ULL * kSecNs, kCeilingNs, &restored) == false);
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs + 2ULL * kSecNs, kCeilingNs, &restored) == false);
+
+    // 30e. Reversed clock invalidates cache
+    DiskSeedSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs, &seedHw);
+    memset(&restored, 0, sizeof(restored));
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs - 1ULL * kSecNs, kCeilingNs, &restored) == false);
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs + 1ULL * kSecNs, kCeilingNs, &restored) == false);
+
+    // 30f. Wake invalidation clears cache
+    DiskSeedSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs, &seedHw);
+    DiskInvalidateSmartCache();
+    assert(DiskRestoreSmartCacheForTest(kTestEntryId, "disk99", "AAAA-BBBB-CCCC", "SN99", kReadNs + 1ULL * kSecNs, kCeilingNs, &restored) == false);
+
+    // 30g. Live read vs 2s throttle hit distinction on real hardware (when SMART supported)
+    DiskHardwareMetrics livePass, cachedPass;
+    DiskInvalidateSmartCache();
+    DiskReadHardwareMetrics("/", &livePass);
+    if (livePass.found && livePass.smartValid) {
+        assert(livePass.smartFromCache == false);
+        assert(livePass.smartReadUptimeNs > 0);
+        assert(livePass.smartSampleAgeNs == 0);
+        DiskReadHardwareMetrics("/", &cachedPass);
+        assert(cachedPass.smartValid == true);
+        assert(cachedPass.smartFromCache == true);
+        assert(cachedPass.smartReadUptimeNs == livePass.smartReadUptimeNs);
+        assert(cachedPass.smartSampleAgeNs < kThrottleNs);
+    }
+    printf("  SMART cache ages (1s/59s/61s), live-vs-cached, identity, reversed clock & wake invalidation verified\n");
+
+    printf("\n=== All 30 Bridge Tests Passed Successfully! ===\n");
     return 0;
 }

@@ -88,10 +88,52 @@ typedef struct {
     uint32_t linkWidthLanes;        ///< Active PCIe / Thunderbolt lane count.
     bool hasValidSmartCache;        ///< True if SMART has succeeded for this entryId.
     uint64_t lastSmartReadTimeNs;   ///< Monotonic timestamp (CLOCK_UPTIME_RAW) of last valid SMART read.
+    char cachedSmartBsdName[64];    ///< Live BSD name when SMART was cached (invalidation only; never restored).
+    char cachedSmartMediaUUID[64];  ///< Live whole IOMedia UUID when SMART was cached (invalidation only; never restored).
+    char cachedSmartSerial[128];    ///< Serial number when SMART was cached (invalidation only).
     bool smartUnsupportedCached;    ///< True if device confirmed non-SMART (negative cache avoids mutex sleep).
     uint64_t lastSmartUnsupportedNs;///< Monotonic timestamp of negative SMART probe.
     CachedSmartTelemetry smart;     ///< Last known good SMART register payload.
 } StaticDeviceCacheEntry;
+
+static uint64_t sSmartCacheGeneration = 0;
+
+static void clearSmartCacheEntryLocked(StaticDeviceCacheEntry *entry) {
+    if (!entry) return;
+    entry->hasValidSmartCache = false;
+    entry->lastSmartReadTimeNs = 0;
+    entry->cachedSmartBsdName[0] = '\0';
+    entry->cachedSmartMediaUUID[0] = '\0';
+    entry->cachedSmartSerial[0] = '\0';
+    entry->smartUnsupportedCached = false;
+    entry->lastSmartUnsupportedNs = 0;
+    memset(&entry->smart, 0, sizeof(entry->smart));
+}
+
+static bool smartCacheIdentityMatches(
+    const StaticDeviceCacheEntry *entry,
+    const char *bsdName,
+    const char *mediaUUID,
+    const char *serialNumber
+) {
+    const char *liveBsd = bsdName ? bsdName : "";
+    const char *liveUuid = mediaUUID ? mediaUUID : "";
+    const char *liveSerial = serialNumber ? serialNumber : "";
+
+    if ((entry->cachedSmartBsdName[0] != '\0' || liveBsd[0] != '\0') &&
+        strcmp(entry->cachedSmartBsdName, liveBsd) != 0) {
+        return false;
+    }
+    if ((entry->cachedSmartMediaUUID[0] != '\0' || liveUuid[0] != '\0') &&
+        strcasecmp(entry->cachedSmartMediaUUID, liveUuid) != 0) {
+        return false;
+    }
+    if ((entry->cachedSmartSerial[0] != '\0' || liveSerial[0] != '\0') &&
+        strcmp(entry->cachedSmartSerial, liveSerial) != 0) {
+        return false;
+    }
+    return true;
+}
 
 static void applyCachedSmartToMetrics(const CachedSmartTelemetry *src, DiskHardwareMetrics *dst) {
     dst->smartValid = true;
@@ -789,25 +831,114 @@ static void inspectChildrenForDriverStats(io_registry_entry_t service, DiskHardw
  * @param service io_service_t pointing to an IOBlockStorageDevice.
  * @param outMetrics Pointer to DiskHardwareMetrics to populate.
  */
-static bool tryRestoreFreshSmartFromCache(uint64_t entryId, uint64_t maxAgeNs, DiskHardwareMetrics *outMetrics) {
+static bool tryRestoreFreshSmartFromCacheAt(
+    uint64_t entryId,
+    const char *bsdName,
+    const char *mediaUUID,
+    const char *serialNumber,
+    uint64_t nowNs,
+    uint64_t maxAgeNs,
+    DiskHardwareMetrics *outMetrics
+) {
     if (entryId == 0 || !outMetrics) return false;
-    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     bool restored = false;
 
     pthread_mutex_lock(&sStaticCacheMutex);
     for (int i = 0; i < sStaticCacheCount; i++) {
-        if (sStaticCache[i].entryId == entryId &&
-            sStaticCache[i].hasValidSmartCache &&
-            sStaticCache[i].lastSmartReadTimeNs > 0 &&
-            nowNs >= sStaticCache[i].lastSmartReadTimeNs &&
-            (nowNs - sStaticCache[i].lastSmartReadTimeNs) < maxAgeNs) {
-            applyCachedSmartToMetrics(&sStaticCache[i].smart, outMetrics);
-            restored = true;
+        StaticDeviceCacheEntry *entry = &sStaticCache[i];
+        if (entry->entryId != entryId || !entry->hasValidSmartCache) continue;
+        if (!smartCacheIdentityMatches(entry, bsdName, mediaUUID, serialNumber)) {
+            clearSmartCacheEntryLocked(entry);
             break;
         }
+        if (entry->lastSmartReadTimeNs == 0 || nowNs < entry->lastSmartReadTimeNs) {
+            // Reversed clock or missing origin invalidates stale SMART cache entry immediately.
+            clearSmartCacheEntryLocked(entry);
+            break;
+        }
+        uint64_t ageNs = nowNs - entry->lastSmartReadTimeNs;
+        if (ageNs < maxAgeNs) {
+            applyCachedSmartToMetrics(&entry->smart, outMetrics);
+            outMetrics->smartFromCache = true;
+            outMetrics->smartReadUptimeNs = entry->lastSmartReadTimeNs;
+            outMetrics->smartSampleAgeNs = ageNs;
+            restored = true;
+        }
+        break;
     }
     pthread_mutex_unlock(&sStaticCacheMutex);
     return restored;
+}
+
+static bool tryRestoreFreshSmartFromCache(uint64_t entryId, uint64_t maxAgeNs, DiskHardwareMetrics *outMetrics) {
+    if (!outMetrics) return false;
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    return tryRestoreFreshSmartFromCacheAt(
+        entryId,
+        outMetrics->bsdName,
+        outMetrics->mediaUUID,
+        outMetrics->serialNumber,
+        nowNs,
+        maxAgeNs,
+        outMetrics
+    );
+}
+
+void DiskInvalidateSmartCache(void) {
+    pthread_mutex_lock(&sStaticCacheMutex);
+    sSmartCacheGeneration++;
+    for (int i = 0; i < sStaticCacheCount; i++) {
+        clearSmartCacheEntryLocked(&sStaticCache[i]);
+    }
+    pthread_mutex_unlock(&sStaticCacheMutex);
+}
+
+void DiskSeedSmartCacheForTest(
+    uint64_t entryId,
+    const char *bsdName,
+    const char *mediaUUID,
+    const char *serialNumber,
+    uint64_t readUptimeNs,
+    const DiskHardwareMetrics *metrics
+) {
+    if (entryId == 0 || !metrics || !metrics->smartValid) return;
+    pthread_mutex_lock(&sStaticCacheMutex);
+    StaticDeviceCacheEntry *slot = NULL;
+    for (int i = 0; i < sStaticCacheCount; i++) {
+        if (sStaticCache[i].entryId == entryId) {
+            slot = &sStaticCache[i];
+            break;
+        }
+    }
+    if (!slot) {
+        slot = &sStaticCache[sStaticCacheNextIdx];
+        sStaticCacheNextIdx = (sStaticCacheNextIdx + 1) % MAX_STATIC_CACHE_ENTRIES;
+        if (sStaticCacheCount < MAX_STATIC_CACHE_ENTRIES) sStaticCacheCount++;
+        memset(slot, 0, sizeof(*slot));
+        slot->entryId = entryId;
+    }
+    clearSmartCacheEntryLocked(slot);
+    slot->hasValidSmartCache = true;
+    slot->lastSmartReadTimeNs = readUptimeNs;
+    strlcpy(slot->cachedSmartBsdName, bsdName ? bsdName : "", sizeof(slot->cachedSmartBsdName));
+    strlcpy(slot->cachedSmartMediaUUID, mediaUUID ? mediaUUID : "", sizeof(slot->cachedSmartMediaUUID));
+    strlcpy(slot->cachedSmartSerial, serialNumber ? serialNumber : "", sizeof(slot->cachedSmartSerial));
+    saveMetricsSmartToCache(metrics, &slot->smart);
+    pthread_mutex_unlock(&sStaticCacheMutex);
+}
+
+bool DiskRestoreSmartCacheForTest(
+    uint64_t entryId,
+    const char *bsdName,
+    const char *mediaUUID,
+    const char *serialNumber,
+    uint64_t nowUptimeNs,
+    uint64_t maxAgeNs,
+    DiskHardwareMetrics *outMetrics
+) {
+    if (!outMetrics) return false;
+    memset(outMetrics, 0, sizeof(*outMetrics));
+    return tryRestoreFreshSmartFromCacheAt(entryId, bsdName, mediaUUID, serialNumber, nowUptimeNs, maxAgeNs, outMetrics);
 }
 
 static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHardwareMetrics *outMetrics, bool includeSmart) {
@@ -819,7 +950,6 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
     bool hasEntryId = (IORegistryEntryGetRegistryEntryID(service, &entryId) == KERN_SUCCESS && entryId != 0);
     bool cacheHit = false;
     bool freshSmartHit = false;
-    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const uint64_t kSmartCacheTtlNs = 2000000000ULL;       // 2.0s TTL prevents back-to-back user client contention
     const uint64_t kSmartFallbackMaxAgeNs = 60000000000ULL; // 60s max fallback age so dead controllers don't freeze forever
 
@@ -842,14 +972,6 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
                 outMetrics->usbCurrentAvailableMa = sStaticCache[i].usbCurrentAvailableMa;
                 outMetrics->usbCurrentRequiredMa = sStaticCache[i].usbCurrentRequiredMa;
                 outMetrics->linkWidthLanes = sStaticCache[i].linkWidthLanes;
-                if (includeSmart &&
-                    sStaticCache[i].hasValidSmartCache &&
-                    sStaticCache[i].lastSmartReadTimeNs > 0 &&
-                    nowNs >= sStaticCache[i].lastSmartReadTimeNs &&
-                    (nowNs - sStaticCache[i].lastSmartReadTimeNs) < kSmartCacheTtlNs) {
-                    applyCachedSmartToMetrics(&sStaticCache[i].smart, outMetrics);
-                    freshSmartHit = true;
-                }
                 cacheHit = true;
                 break;
             }
@@ -994,6 +1116,13 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
     }
 
     // 5. Read Native NVMe SMART or Native SATA/ATA SMART (serialized via sSmartClientMutex, BRIDGE-09)
+    // Always runs AFTER step 4 so live bsdName and mediaUUID are checked before trusting cached SMART.
+    if (!isVirtualDiskDevice(outMetrics)) {
+        if (hasEntryId && tryRestoreFreshSmartFromCache(entryId, kSmartCacheTtlNs, outMetrics)) {
+            freshSmartHit = true;
+        }
+    }
+
     if (!freshSmartHit && !isVirtualDiskDevice(outMetrics)) {
         // Check 60s negative cache for confirmed non-SMART devices to avoid mutex contention/sleeps
         bool skipSmartUnsupported = false;
@@ -1001,13 +1130,16 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
             uint64_t nowNsNeg = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             pthread_mutex_lock(&sStaticCacheMutex);
             for (int i = 0; i < sStaticCacheCount; i++) {
-                if (sStaticCache[i].entryId == entryId &&
-                    sStaticCache[i].smartUnsupportedCached &&
-                    nowNsNeg >= sStaticCache[i].lastSmartUnsupportedNs &&
-                    (nowNsNeg - sStaticCache[i].lastSmartUnsupportedNs) < 60000000000ULL) {
+                StaticDeviceCacheEntry *entry = &sStaticCache[i];
+                if (entry->entryId != entryId || !entry->smartUnsupportedCached) continue;
+                if (!smartCacheIdentityMatches(entry, outMetrics->bsdName, outMetrics->mediaUUID, outMetrics->serialNumber) ||
+                    entry->lastSmartUnsupportedNs == 0 ||
+                    nowNsNeg < entry->lastSmartUnsupportedNs) {
+                    clearSmartCacheEntryLocked(entry);
+                } else if ((nowNsNeg - entry->lastSmartUnsupportedNs) < 60000000000ULL) {
                     skipSmartUnsupported = true;
-                    break;
                 }
+                break;
             }
             pthread_mutex_unlock(&sStaticCacheMutex);
         }
@@ -1020,7 +1152,12 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
                 freshSmartHit = true;
             }
 
+            uint64_t readGeneration = 0;
             if (!freshSmartHit) {
+                pthread_mutex_lock(&sStaticCacheMutex);
+                readGeneration = sSmartCacheGeneration;
+                pthread_mutex_unlock(&sStaticCacheMutex);
+
                 IOCFPlugInInterface **plugin = NULL;
                 IONVMeSMARTInterface **smart = NULL;
                 SInt32 score = 0;
@@ -1068,9 +1205,13 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
                 }
 
                 if (readSuccess && smart) {
+                    uint64_t readTimeNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                     strlcpy(outMetrics->protocolType, "NVMe", sizeof(outMetrics->protocolType));
                     outMetrics->smartValid = true;
                     outMetrics->smartSourceType = 1; // Native NVMe
+                    outMetrics->smartFromCache = false;
+                    outMetrics->smartReadUptimeNs = readTimeNs;
+                    outMetrics->smartSampleAgeNs = 0;
                     outMetrics->criticalWarning = data.CRITICAL_WARNING;
 
                     uint16_t tempRaw = CFSwapInt16LittleToHost(data.TEMPERATURE);
@@ -1142,7 +1283,12 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
                             ATASMARTData ataData;
                             memset(&ataData, 0, sizeof(ataData));
                             if ((*ataSmart)->SMARTReadData(ataSmart, &ataData) == kIOReturnSuccess) {
-                                (void)DiskParseAtaSmartData((const uint8_t *)&ataData, outMetrics);
+                                if (DiskParseAtaSmartData((const uint8_t *)&ataData, outMetrics)) {
+                                    uint64_t ataReadTimeNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                                    outMetrics->smartFromCache = false;
+                                    outMetrics->smartReadUptimeNs = ataReadTimeNs;
+                                    outMetrics->smartSampleAgeNs = 0;
+                                }
                             }
                             (*ataSmart)->Release(ataSmart);
                         }
@@ -1150,11 +1296,16 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
                     } else if (nvmeUnsupported && hasEntryId) {
                         // Cache confirmed non-SMART status for 60s so subsequent polls skip mutex sleeps
                         pthread_mutex_lock(&sStaticCacheMutex);
-                        for (int i = 0; i < sStaticCacheCount; i++) {
-                            if (sStaticCache[i].entryId == entryId && !sStaticCache[i].hasValidSmartCache) {
-                                sStaticCache[i].smartUnsupportedCached = true;
-                                sStaticCache[i].lastSmartUnsupportedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                                break;
+                        if (sSmartCacheGeneration == readGeneration) {
+                            for (int i = 0; i < sStaticCacheCount; i++) {
+                                if (sStaticCache[i].entryId == entryId && !sStaticCache[i].hasValidSmartCache) {
+                                    sStaticCache[i].smartUnsupportedCached = true;
+                                    sStaticCache[i].lastSmartUnsupportedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                                    strlcpy(sStaticCache[i].cachedSmartBsdName, outMetrics->bsdName, sizeof(sStaticCache[i].cachedSmartBsdName));
+                                    strlcpy(sStaticCache[i].cachedSmartMediaUUID, outMetrics->mediaUUID, sizeof(sStaticCache[i].cachedSmartMediaUUID));
+                                    strlcpy(sStaticCache[i].cachedSmartSerial, outMetrics->serialNumber, sizeof(sStaticCache[i].cachedSmartSerial));
+                                    break;
+                                }
                             }
                         }
                         pthread_mutex_unlock(&sStaticCacheMutex);
@@ -1163,17 +1314,33 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
             }
             // Commit fresh SMART payload into sStaticCache BEFORE unlocking sSmartClientMutex
             if (!freshSmartHit && outMetrics->smartValid && hasEntryId && !isVirtualDiskDevice(outMetrics)) {
+                bool invalidatedDuringRead = false;
                 pthread_mutex_lock(&sStaticCacheMutex);
-                for (int i = 0; i < sStaticCacheCount; i++) {
-                    if (sStaticCache[i].entryId == entryId) {
-                        sStaticCache[i].hasValidSmartCache = true;
-                        sStaticCache[i].smartUnsupportedCached = false;
-                        sStaticCache[i].lastSmartReadTimeNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                        saveMetricsSmartToCache(outMetrics, &sStaticCache[i].smart);
-                        break;
+                if (sSmartCacheGeneration != readGeneration) {
+                    invalidatedDuringRead = true;
+                } else {
+                    for (int i = 0; i < sStaticCacheCount; i++) {
+                        if (sStaticCache[i].entryId == entryId) {
+                            sStaticCache[i].hasValidSmartCache = true;
+                            sStaticCache[i].smartUnsupportedCached = false;
+                            sStaticCache[i].lastSmartUnsupportedNs = 0;
+                            sStaticCache[i].lastSmartReadTimeNs = outMetrics->smartReadUptimeNs;
+                            strlcpy(sStaticCache[i].cachedSmartBsdName, outMetrics->bsdName, sizeof(sStaticCache[i].cachedSmartBsdName));
+                            strlcpy(sStaticCache[i].cachedSmartMediaUUID, outMetrics->mediaUUID, sizeof(sStaticCache[i].cachedSmartMediaUUID));
+                            strlcpy(sStaticCache[i].cachedSmartSerial, outMetrics->serialNumber, sizeof(sStaticCache[i].cachedSmartSerial));
+                            saveMetricsSmartToCache(outMetrics, &sStaticCache[i].smart);
+                            break;
+                        }
                     }
                 }
                 pthread_mutex_unlock(&sStaticCacheMutex);
+                if (invalidatedDuringRead) {
+                    outMetrics->smartValid = false;
+                    outMetrics->smartFromCache = false;
+                    outMetrics->smartReadUptimeNs = 0;
+                    outMetrics->smartSampleAgeNs = 0;
+                    outMetrics->smartSourceType = 0;
+                }
             }
             pthread_mutex_unlock(&sSmartClientMutex);
         }
@@ -1198,6 +1365,9 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
                     strlcpy(outMetrics->protocolType, "SCSI/Block", sizeof(outMetrics->protocolType));
                 }
                 outMetrics->smartSourceType = 0;
+                outMetrics->smartFromCache = false;
+                outMetrics->smartReadUptimeNs = 0;
+                outMetrics->smartSampleAgeNs = 0;
             }
         }
     } else if (!freshSmartHit && outMetrics->protocolType[0] == '\0') {
