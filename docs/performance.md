@@ -1,0 +1,29 @@
+# v3.9 Phase 1 measurements
+
+## Workload
+
+Baseline revision `0909f96` and the Phase 1 changes on Apple M4, macOS 27.3.1 (26C91), arm64.
+Each run used a fresh private configuration, one AppKit agent built with Swift `-O -whole-module-optimization` and C `-O2`, and the same temporary measurement entry point. Settings stayed closed. Polling targeted `/` every 30 seconds with external storage attached. Metrics, action rules, native alerts and active canary writes were disabled. No remote destinations or pending retries were configured.
+
+After five minutes of warmup, collect three successive 15-minute windows. Sample resident bytes with Mach task info every ten seconds. Divide the change in process user plus system CPU seconds by 900 and multiply by 100. Observe top-level JSON modification times every five seconds. Multiple changes between observations can count once. These counts exclude archives, logs and physical I/O. The process block-output counter was uninformative.
+
+After idle sampling, invoke the real menu delegate on the main thread with its dashboard and cached devices. Discard one warmup, then time 50 consecutive `menuWillOpen` callbacks with the monotonic clock, closing between calls. Report sorted sample 48. This measures synchronous work only. Background evaluations and display presentation can finish later.
+
+## Results
+
+| Measure | Baseline | Phase 1 |
+| --- | --- | --- |
+| CPU per window (% of one core) | 0.0774, 0.0810, 0.0805 | 0.0726, 0.0748, 0.0727 |
+| Mean CPU (%) | 0.0797 | 0.0733 |
+| Median resident MB per window | 71.6, 69.0, 37.9 | 64.4, 33.1, 32.9 |
+| State / latest status / history updates in 45 minutes | 90 / 90 / 9 | 90 / 90 / 9 |
+| Observed JSON updates per hour, extrapolated | 252 | 252 |
+| Menu callback p95 (ms) | 0.0393 | 0.0403 |
+
+Both runs stayed below the proposed 0.1% mean CPU budget. Resident memory varied considerably and exceeded 50 MB in some windows. Idle sampling excluded menu opens, so the CPU and memory differences cannot be attributed to the menu change. Callback time was effectively unchanged.
+
+Both runs recorded ten history points with successive intervals rounding to 300 seconds. The engine already skipped rejected batches. The new store guard also prevents direct empty calls from opening a lock file. The menu decision test simulates 20 opens and admits zero warm evaluations, one cold or expired evaluation and no pending repeat during active work. Scheduled and manual callers bypass this decision. A newly arising fault may now wait until the scheduled poll instead of being detected by an incidental warm open.
+
+## Remaining release evidence
+
+Instruments and xctrace were unavailable. Repeat with Time Profiler, Allocations, File Activity and Network traces, an agent-off control, separate internal-only and USB workloads, and 50 event-to-visible menu timings. Actual fault latency, drive wakes, outbound traffic, first-visible p95, Intel behavior and causes of RSS variability remain unverified. Keep raw traces private.

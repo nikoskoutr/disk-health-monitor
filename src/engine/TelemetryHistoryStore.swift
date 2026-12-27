@@ -650,6 +650,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
 
     /// Persists in-memory history.json and appends archive records for a batch of recorded snapshots.
     func flushBatch(snapshots: [DiskHealthSnapshot], metadataByDriveKey: [String: TelemetrySampleMetadata] = [:]) {
+        guard !snapshots.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
         saveLocked()

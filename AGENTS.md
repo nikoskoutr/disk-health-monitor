@@ -8,6 +8,12 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ---
 
+### v3.9 work in progress — Phase 1
+
+- Menu opens render the dashboard first. Under `cacheLock`, `AppDelegate.shouldRefreshOnOpen` admits a refresh only for a missing, expired or future poll timestamp when no evaluation is running. The timestamp comes from the completed snapshot, independent of main-queue publication. Timer, explicit, configuration and mount requests retain their pending flags.
+- `TelemetryHistoryStore.flushBatch` skips empty input before locking. The engine already forwards only accepted points. Keep severity transitions and forced history inserts intact.
+- See `testWarmMenu` in DiagnosticsAndUI and `docs/performance.md` for scope and measurement limits.
+
 ### Build 21 review fixes
 
 - Redacted diagnostic action history masks drive keys, trigger reasons and command output even for offline secondary drives. Redacted status always rebuilds disk snapshots, including UUID-only identities, retaining ATA and temperature evidence.
@@ -307,7 +313,7 @@ clang -O2 -Wall -Wextra -Isrc/bridge -I. tests/test_disk_health_bridge.c .build-
 
 ## 6. KNOWN PITFALLS & FUTURE ROADMAP
 
-See the [v3.7–v4.0 release roadmap](docs/superpowers/roadmap.md) for proposed implementation plans, acceptance tests, migration and rollback. `v3.8.0` (Build 21) is implemented; `v3.9`–`v4.0` remain planned.
+See the [v3.7–v4.0 release roadmap](docs/superpowers/roadmap.md) for proposed implementation plans, acceptance tests, migration and rollback. `v3.8.0` (Build 21) is implemented; `v3.9` Phase 1 is implemented and later phases remain planned.
 
 ### What Must NEVER Be Done (Anti-Patterns)
 - **DO NOT** call `monitor.currentSnapshot`, `monitor.currentMultiSnapshot`, or `evaluateAllMonitoredDisks` synchronously on the main thread (`@MainActor` / SwiftUI `body` / `NSMenuDelegate.menuWillOpen`). Always read `monitor.publishedMultiSnapshot` and `monitor.publishedSnapshot`.

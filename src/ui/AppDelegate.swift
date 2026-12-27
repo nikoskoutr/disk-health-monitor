@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var wakeWorkItem: DispatchWorkItem?
     private var configRefreshWorkItem: DispatchWorkItem?
     private var isRefreshingHealth: Bool = false
+    private var lastPollTimestamp: TimeInterval?
     private var pendingRefresh: Bool = false
     private var pendingForceCanary: Bool = false
     private var pendingRefreshDiskCache: Bool = false
@@ -462,6 +463,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    static func shouldRefreshOnOpen(lastPoll: TimeInterval?, now: TimeInterval,
+                                    interval: TimeInterval, isRefreshing: Bool = false) -> Bool {
+        guard !isRefreshing else { return false }
+        guard let lastPoll else { return true }
+        return now < lastPoll || now - lastPoll >= interval
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
         pendingMenuRebuildAfterClose = false
@@ -469,8 +477,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dailyDigestItem.title = String(format: "Daily Fleet Health Digest (%02d:00)", digestHour)
         dailyDigestItem.state = DiskHealthMonitor.shared.publishedDailySummaryEnabled ? .on : .off
         populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: false)
-        refreshHealth(forceCanary: false, refreshDiskCache: true)
         resizeDashboardHostingView(in: menu)
+        refreshHealth(forceCanary: false, refreshDiskCache: true, menuInterval: currentPollInterval)
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -566,8 +574,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cacheLock.unlock()
     }
 
-    private func refreshHealth(forceCanary: Bool, refreshDiskCache: Bool = false) {
+    private func refreshHealth(forceCanary: Bool, refreshDiskCache: Bool = false,
+                               menuInterval: TimeInterval? = nil) {
         cacheLock.lock()
+        // Decide under the same lock as poll completion so opens never queue a second pass.
+        if let menuInterval,
+           !Self.shouldRefreshOnOpen(lastPoll: lastPollTimestamp, now: Date().timeIntervalSince1970,
+                                     interval: menuInterval, isRefreshing: isRefreshingHealth) {
+            cacheLock.unlock()
+            return
+        }
         if isRefreshingHealth {
             pendingRefresh = true
             if forceCanary { pendingForceCanary = true }
@@ -604,6 +620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
 
                 self.cacheLock.lock()
+                self.lastPollTimestamp = multi.timestamp
                 if self.pendingRefresh || self.pendingForceCanary || self.pendingRefreshDiskCache {
                     runForceCanary = self.pendingForceCanary
                     runRefreshDiskCache = self.pendingRefreshDiskCache

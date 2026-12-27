@@ -3,6 +3,7 @@ import Darwin
 import AppKit
 
 func runDiagnosticsAndUITests() {
+    testWarmMenu()
     let cfgMgr = ConfigManager.shared
     let monitor = DiskHealthMonitor.shared
     let normalSnap = makeSharedNormalSnap()
@@ -2363,4 +2364,39 @@ func runDiagnosticsAndUITests() {
     }
     testAdvicePriority()
 
+}
+
+private func testWarmMenu() {
+    func countStarts(lastPoll: TimeInterval?, busy: Bool = false) -> Int {
+        var starts = 0
+        for _ in 0..<20 {
+            if AppDelegate.shouldRefreshOnOpen(lastPoll: lastPoll, now: 100, interval: 30,
+                                               isRefreshing: busy || starts > 0) {
+                starts += 1
+            }
+        }
+        return starts
+    }
+    assertTrue(!AppDelegate.shouldRefreshOnOpen(lastPoll: 99, now: 100, interval: 30),
+               "A warm menu must use the published snapshot")
+    assertTrue(countStarts(lastPoll: 71) == 0, "Twenty warm opens must start no evaluations")
+    assertTrue(countStarts(lastPoll: 70) == 1, "Poll expires exactly at the interval")
+    assertTrue(countStarts(lastPoll: nil) == 1, "Missing data needs one evaluation")
+    assertTrue(countStarts(lastPoll: 101) == 1, "Reversed clock needs one evaluation")
+    assertTrue(countStarts(lastPoll: 60, busy: true) == 0, "Busy poll absorbs stale opens")
+
+    let path = ConfigManager.shared.configDir + "/warm-menu-history.json"
+    let store = TelemetryHistoryStore(customFilePath: path)
+    store.flushBatch(snapshots: [])
+    assertTrue(!FileManager.default.fileExists(atPath: path + ".lock"), "Empty batches must skip disk I/O")
+    let snapshot = makeSharedNormalSnap()
+    var accepted = 0
+    for _ in 0..<20 {
+        if store.recordSnapshot(snapshot, persistToDisk: false) {
+            accepted += 1
+            store.flushBatch(snapshots: [snapshot])
+        }
+    }
+    assertTrue(accepted == 1 && FileManager.default.fileExists(atPath: path),
+               "Twenty identical timestamps should persist one accepted batch")
 }
