@@ -741,6 +741,18 @@ static void inspectChildrenForDriverStatsRecursive(io_registry_entry_t entry, Di
                     copyCFStringRefToBuffer(bsdRef, outMetrics->bsdName, sizeof(outMetrics->bsdName));
                     CFRelease(bsdRef);
                 }
+                // Read whole physical IOMedia UUID live (never from volumes, synthetic APFS containers, or static cache).
+                if (outMetrics->mediaUUID[0] == '\0' &&
+                    !IOObjectConformsTo(child, "AppleAPFSContainerScheme") &&
+                    !IOObjectConformsTo(child, "AppleAPFSContainer") &&
+                    !IOObjectConformsTo(child, "AppleAPFSMedia") &&
+                    !IOObjectConformsTo(child, "AppleAPFSVolume")) {
+                    CFTypeRef uuidRef = IORegistryEntryCreateCFProperty(child, CFSTR(kIOMediaUUIDKey), kCFAllocatorDefault, 0);
+                    if (uuidRef) {
+                        copyCFStringRefToBuffer(uuidRef, outMetrics->mediaUUID, sizeof(outMetrics->mediaUUID));
+                        CFRelease(uuidRef);
+                    }
+                }
             }
         }
 

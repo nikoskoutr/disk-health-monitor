@@ -230,6 +230,7 @@ struct KnownDriveRecord: Codable, Sendable, Equatable {
     var lastBsdName: String
     var lastSeenTimestamp: TimeInterval
     var cleanlyUnmountedAt: TimeInterval? = nil
+    var mediaUUID: String? = nil
 
     init(
         driveKey: String,
@@ -238,7 +239,8 @@ struct KnownDriveRecord: Codable, Sendable, Equatable {
         lastMountPoint: String,
         lastBsdName: String,
         lastSeenTimestamp: TimeInterval,
-        cleanlyUnmountedAt: TimeInterval? = nil
+        cleanlyUnmountedAt: TimeInterval? = nil,
+        mediaUUID: String? = nil
     ) {
         self.driveKey = driveKey
         self.productName = productName
@@ -247,6 +249,23 @@ struct KnownDriveRecord: Codable, Sendable, Equatable {
         self.lastBsdName = lastBsdName
         self.lastSeenTimestamp = lastSeenTimestamp
         self.cleanlyUnmountedAt = cleanlyUnmountedAt
+        self.mediaUUID = mediaUUID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case driveKey, productName, serialNumber, lastMountPoint, lastBsdName, lastSeenTimestamp, cleanlyUnmountedAt, mediaUUID
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        driveKey = try c.decode(String.self, forKey: .driveKey)
+        productName = try c.decode(String.self, forKey: .productName)
+        serialNumber = try c.decode(String.self, forKey: .serialNumber)
+        lastMountPoint = try c.decode(String.self, forKey: .lastMountPoint)
+        lastBsdName = try c.decode(String.self, forKey: .lastBsdName)
+        lastSeenTimestamp = try c.decode(TimeInterval.self, forKey: .lastSeenTimestamp)
+        cleanlyUnmountedAt = try c.decodeIfPresent(TimeInterval.self, forKey: .cleanlyUnmountedAt)
+        mediaUUID = try c.decodeIfPresent(String.self, forKey: .mediaUUID)
     }
 }
 
@@ -387,6 +406,8 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
 
     // Disambiguated Identity
     var customDriveKey: String? = nil
+    var mediaUUID: String? = nil
+    var identityUnresolved: Bool = false
 
     // USB Bus Power & Interconnect Topology (v2.8.0+)
     var usbCurrentAvailableMa: UInt32 = 0
@@ -663,6 +684,8 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         lastVerifyResult = try c.decodeIfPresent(String.self, forKey: .lastVerifyResult) ?? ""
         lastVerifyOk = try c.decodeIfPresent(Bool.self, forKey: .lastVerifyOk) ?? true
         customDriveKey = try c.decodeIfPresent(String.self, forKey: .customDriveKey)
+        mediaUUID = try c.decodeIfPresent(String.self, forKey: .mediaUUID)
+        identityUnresolved = try c.decodeIfPresent(Bool.self, forKey: .identityUnresolved) ?? false
         usbCurrentAvailableMa = try c.decodeIfPresent(UInt32.self, forKey: .usbCurrentAvailableMa) ?? 0
         usbCurrentRequiredMa = try c.decodeIfPresent(UInt32.self, forKey: .usbCurrentRequiredMa) ?? 0
         linkWidthLanes = try c.decodeIfPresent(UInt32.self, forKey: .linkWidthLanes) ?? 0
@@ -856,6 +879,148 @@ let shortMonthDateFormatter: SynchronizedDateFormatter = {
 
 // Enable DiskHardwareMetrics C struct to cross Swift concurrency boundaries safely
 extension DiskHardwareMetrics: @unchecked Sendable {}
+
+// MARK: - Conservative Drive Identity Resolution (v3.7)
+
+enum DriveIdentity {
+    static func normalizeUUID(_ raw: String?) -> String? {
+        guard let raw = raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let upper = trimmed.uppercased()
+        if upper.allSatisfy({ $0 == "0" || $0 == "-" }) { return nil }
+        if DiskHealthSnapshot.isPlaceholderSerial(upper) { return nil }
+        return upper
+    }
+
+    static func sessionOnlyIdentifier(bsd: String, mountPoint: String = "", fallback: String = "unknown") -> String {
+        let cleanBsd = bsd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanBsd.isEmpty { return "session:\(cleanBsd)" }
+        let cleanMount = mountPoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanMount.isEmpty { return "session:\(cleanMount)" }
+        let cleanFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "session:\(cleanFallback.isEmpty ? "unknown" : cleanFallback)"
+    }
+
+    static func physicalSerialCounts(in devices: [DiskHardwareMetrics]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for dev in devices where dev.found && !DiskHealthMonitor.isVirtualDiskMetrics(dev) {
+            let ser = cStringToSwift(dev.serialNumber).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !DiskHealthSnapshot.isPlaceholderSerial(ser) {
+                counts[ser, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
+    static func effectiveSerialCount(
+        for hardware: DiskHardwareMetrics,
+        in inventory: [DiskHardwareMetrics],
+        serialCounts: [String: Int]
+    ) -> Int {
+        let ser = cStringToSwift(hardware.serialNumber).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hardware.found, !DiskHealthSnapshot.isPlaceholderSerial(ser) else { return 0 }
+        let baseCount = serialCounts[ser] ?? 0
+        let bsd = cStringToSwift(hardware.bsdName).trimmingCharacters(in: .whitespacesAndNewlines)
+        let uuid = normalizeUUID(cStringToSwift(hardware.mediaUUID))
+        let representedInInventory = inventory.contains { dev in
+            guard dev.found && !DiskHealthMonitor.isVirtualDiskMetrics(dev) else { return false }
+            let devSer = cStringToSwift(dev.serialNumber).trimmingCharacters(in: .whitespacesAndNewlines)
+            let devBsd = cStringToSwift(dev.bsdName).trimmingCharacters(in: .whitespacesAndNewlines)
+            let devUuid = normalizeUUID(cStringToSwift(dev.mediaUUID))
+            return devSer == ser && devBsd == bsd && devUuid == uuid
+        }
+        return representedInInventory ? baseCount : (baseCount + 1)
+    }
+
+    static func resolve(
+        serial: String,
+        bsd: String,
+        mediaUUID: String?,
+        known: [KnownDriveRecord],
+        serialCount: Int
+    ) -> String? {
+        let cleanSerial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBsd = bsd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasRealSerial = !DiskHealthSnapshot.isPlaceholderSerial(cleanSerial)
+        let cleanUUID = normalizeUUID(mediaUUID)
+
+        // 1. Prefer an unambiguous existing identity matching both media UUID and serial consistency.
+        if let uuid = cleanUUID {
+            let uuidMatches = known.filter { normalizeUUID($0.mediaUUID) == uuid }
+            let uniqueUuidKeys = Set(uuidMatches.map(\.driveKey))
+            if uniqueUuidKeys.count > 1 {
+                return nil
+            }
+            if let matched = uuidMatches.first {
+                let recSerial = matched.serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+                let recHasRealSerial = !DiskHealthSnapshot.isPlaceholderSerial(recSerial)
+                if hasRealSerial != recHasRealSerial {
+                    return nil
+                }
+                if hasRealSerial && recSerial != cleanSerial {
+                    return nil
+                }
+                return matched.driveKey
+            }
+        }
+
+        // 2. Placeholder or empty serial without a matched known media UUID.
+        guard hasRealSerial else {
+            if let uuid = cleanUUID {
+                return cleanSerial.isEmpty ? "uuid:\(uuid)" : "\(cleanSerial)#\(uuid)"
+            }
+            return nil
+        }
+
+        let serialMatches = known.filter {
+            let recSerial = $0.serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !DiskHealthSnapshot.isPlaceholderSerial(recSerial) && recSerial == cleanSerial
+        }
+        let uniqueSerialKeys = Set(serialMatches.map(\.driveKey))
+
+        // 3. Multiple connected drives share this serial.
+        if serialCount > 1 {
+            if let uuid = cleanUUID {
+                let hasLegacyUuidlessRecord = serialMatches.contains { normalizeUUID($0.mediaUUID) == nil }
+                if hasLegacyUuidlessRecord {
+                    return nil
+                }
+                return "\(cleanSerial)#\(uuid)"
+            }
+            return nil
+        }
+
+        guard serialCount == 1 else {
+            return nil
+        }
+
+        // Reject ambiguity if multiple known records share this serial without a matching UUID.
+        if uniqueSerialKeys.count > 1 {
+            return nil
+        }
+
+        // 4. Single known record with matching unique serial: verify no UUID conflict.
+        if let existing = serialMatches.first {
+            let existingUUID = normalizeUUID(existing.mediaUUID)
+            if let curUUID = cleanUUID, let exUUID = existingUUID, curUUID != exUUID {
+                return nil
+            }
+            if cleanUUID == nil && existingUUID != nil {
+                return nil
+            }
+            return existing.driveKey
+        }
+
+        // 5. Unseen unique valid serial: preserve canonical serial key.
+        return DiskHealthSnapshot.canonicalDriveKey(
+            serialNumber: cleanSerial,
+            bsdName: cleanBsd,
+            mountPoint: "",
+            fallback: cleanBsd
+        )
+    }
+}
 
 // MARK: - Multi-Disk Fleet Models & Snapshot Extensions
 

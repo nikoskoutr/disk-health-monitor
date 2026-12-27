@@ -78,6 +78,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let targetQuery: String
         let driveKeyHint: String
         let disambiguatedDriveKey: String?
+        let serialCount: Int
         let hardware: DiskHardwareMetrics
         let mountToInspect: String
         let isAutoDiscovered: Bool
@@ -87,6 +88,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     private struct PreparedTargetTelemetry {
         let targetQuery: String
         let disambiguatedDriveKey: String?
+        let serialCount: Int
         let hardware: DiskHardwareMetrics
         let mountToInspect: String
         let fsMetrics: FilesystemMountMetrics
@@ -478,7 +480,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             }
             return []
         }()
-        PersistentStateStore.resetBaselines(in: &self.state, activeSnapshots: activeSnapshots)
+        PersistentStateStore.resetBaselines(
+            in: &self.state,
+            activeSnapshots: activeSnapshots.filter { !$0.identityUnresolved }
+        )
         self.recentTemperatureSamples.removeAll()
         saveStateLocked(force: true, replaceAll: true)
         ConfigManager.shared.log("Persistent baselines and health state reset for active fleet.")
@@ -488,6 +493,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
     private func applyTransientSmartRecovery(
         _ hw: inout DiskHardwareMetrics,
+        serialCount: Int,
         prevMulti: MultiDiskHealthSnapshot?,
         prevSingle: DiskHealthSnapshot?,
         nowTs: TimeInterval
@@ -496,14 +502,25 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         if !hw.smartValid && hw.temperatureCelsius > 0 { return }
         guard hw.found, (!hw.smartValid || hw.temperatureCelsius <= 0) else { return }
 
-        let bsdName = cStringToSwift(hw.bsdName)
         let serialNumber = cStringToSwift(hw.serialNumber)
         let hasRealSerial = !serialNumber.isEmpty && !DiskHealthSnapshot.isPlaceholderSerial(serialNumber)
+        let mediaUUID = DriveIdentity.normalizeUUID(cStringToSwift(hw.mediaUUID))
 
         let matchesDrive: (DiskHealthSnapshot) -> Bool = { candidate in
-            if !bsdName.isEmpty && candidate.bsdName == bsdName { return true }
-            if hasRealSerial && candidate.serialNumber == serialNumber { return true }
-            return false
+            guard !candidate.identityUnresolved else { return false }
+            let candUUID = DriveIdentity.normalizeUUID(candidate.mediaUUID)
+            if let curUUID = mediaUUID, let prevUUID = candUUID {
+                guard curUUID == prevUUID else { return false }
+                if hasRealSerial {
+                    return candidate.serialNumber == serialNumber
+                }
+                return DiskHealthSnapshot.isPlaceholderSerial(candidate.serialNumber)
+            }
+            if mediaUUID != nil || candUUID != nil {
+                return false
+            }
+            // Without UUID, recover only for a unique valid serial (never across clones or BSD reuse).
+            return hasRealSerial && serialCount == 1 && candidate.serialNumber == serialNumber
         }
 
         let prevSnap: DiskHealthSnapshot?
@@ -547,8 +564,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     private func prepareInput(
         targetMount: String,
         targetQuery: String,
-        disambiguatedDriveKey: String?,
         preloadedHardware: DiskHardwareMetrics?,
+        inventory: [DiskHardwareMetrics],
+        serialCounts: [String: Int],
+        knownRecords: [KnownDriveRecord],
         isAutoDiscovered: Bool,
         cfg: DiskHealthConfig,
         provider: any DiskTelemetryProvider,
@@ -563,9 +582,12 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             let queryToPass = !targetMount.isEmpty ? targetMount : (!targetQuery.isEmpty ? targetQuery : "auto")
             hw = provider.readHardwareMetrics(query: queryToPass)
         }
-        applyTransientSmartRecovery(&hw, prevMulti: prevMulti, prevSingle: prevSingle, nowTs: nowTs)
+        let effSerialCount = DriveIdentity.effectiveSerialCount(for: hw, in: inventory, serialCounts: serialCounts)
+        applyTransientSmartRecovery(&hw, serialCount: effSerialCount, prevMulti: prevMulti, prevSingle: prevSingle, nowTs: nowTs)
 
         let bsdName = hw.found ? cStringToSwift(hw.bsdName) : ""
+        let serialNumber = hw.found ? cStringToSwift(hw.serialNumber) : ""
+        let mediaUUID = hw.found ? DriveIdentity.normalizeUUID(cStringToSwift(hw.mediaUUID)) : nil
         var resolvedMount = targetMount
         if !isAutoDiscovered && resolvedMount.isEmpty && hw.found && !bsdName.isEmpty {
             if let m = provider.findMountPoint(forBsdName: bsdName) {
@@ -576,13 +598,34 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         if isAutoDiscovered && resolvedMount.isEmpty {
             mountToInspect = ""
         }
-        let hint = disambiguatedDriveKey ?? (bsdName.isEmpty ? (targetMount.isEmpty ? "default" : targetMount) : bsdName)
+        let resolvedKey: String? = hw.found
+            ? DriveIdentity.resolve(
+                serial: serialNumber,
+                bsd: bsdName,
+                mediaUUID: mediaUUID,
+                known: knownRecords,
+                serialCount: effSerialCount
+            )
+            : nil
+        let hint: String
+        if let resolvedKey {
+            hint = resolvedKey
+        } else if hw.found {
+            hint = DriveIdentity.sessionOnlyIdentifier(
+                bsd: bsdName,
+                mountPoint: mountToInspect,
+                fallback: targetQuery.isEmpty ? "default" : targetQuery
+            )
+        } else {
+            hint = bsdName.isEmpty ? (targetMount.isEmpty ? (targetQuery.isEmpty ? "default" : targetQuery) : targetMount) : bsdName
+        }
         let checkSub = shouldCheckSubpaths(cfg: cfg, mountPoint: mountToInspect)
 
         return PreparedTargetInput(
             targetQuery: targetQuery,
             driveKeyHint: hint,
-            disambiguatedDriveKey: disambiguatedDriveKey,
+            disambiguatedDriveKey: resolvedKey,
+            serialCount: effSerialCount,
             hardware: hw,
             mountToInspect: mountToInspect,
             isAutoDiscovered: isAutoDiscovered,
@@ -602,53 +645,55 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let prevSingle = self.latestSnapshotInternal
         snapshotLock.unlock()
 
+        engineLock.lock()
+        let knownRecords = Array(state.knownDrives.values)
+        engineLock.unlock()
+
+        let inventory = provider.physicalDeviceInventory(maxCount: 32)
+        let serialCounts = DriveIdentity.physicalSerialCounts(in: inventory)
+
         var inputs: [PreparedTargetInput] = []
 
         let isAllMode = cfg.monitorAllDisks || cfg.targetMode == .all
         let effectiveSelectedTargets = !cfg.monitoredTargets.isEmpty ? cfg.monitoredTargets : cfg.selectedTargets
 
         if isAllMode {
-            let all = provider.listAllDevices(maxCount: 32)
-            var serialCounts: [String: Int] = [:]
-            for dev in all where dev.found && !DiskHealthMonitor.isVirtualDiskMetrics(dev) {
-                let ser = cStringToSwift(dev.serialNumber).trimmingCharacters(in: .whitespacesAndNewlines)
-                if DiskHealthMonitor.isValidUniqueSerial(ser) {
-                    serialCounts[ser, default: 0] += 1
-                }
-            }
-
             var seenKeys = Set<String>()
-            var enumeratedDevices: [(dev: DiskHardwareMetrics, key: String)] = []
-            enumeratedDevices.reserveCapacity(all.count)
-            for dev in all where dev.found && !DiskHealthMonitor.isVirtualDiskMetrics(dev) {
+            var enumeratedDevices: [(dev: DiskHardwareMetrics, resolvedKey: String?, displayKey: String)] = []
+            enumeratedDevices.reserveCapacity(inventory.count)
+            for dev in inventory {
                 let ser = cStringToSwift(dev.serialNumber).trimmingCharacters(in: .whitespacesAndNewlines)
                 let bsd = cStringToSwift(dev.bsdName).trimmingCharacters(in: .whitespacesAndNewlines)
-                let key: String
-                if DiskHealthMonitor.isValidUniqueSerial(ser) && (serialCounts[ser] ?? 0) == 1 {
-                    key = ser
-                } else if !ser.isEmpty && !bsd.isEmpty {
-                    key = "\(ser)#\(bsd)"
-                } else {
-                    key = bsd
-                }
-                if key.isEmpty || !seenKeys.contains(key) {
-                    if !key.isEmpty { seenKeys.insert(key) }
-                    enumeratedDevices.append((dev, key))
+                let uuid = DriveIdentity.normalizeUUID(cStringToSwift(dev.mediaUUID))
+                let effCount = DriveIdentity.effectiveSerialCount(for: dev, in: inventory, serialCounts: serialCounts)
+                let resolvedKey = DriveIdentity.resolve(
+                    serial: ser,
+                    bsd: bsd,
+                    mediaUUID: uuid,
+                    known: knownRecords,
+                    serialCount: effCount
+                )
+                let displayKey = resolvedKey ?? DriveIdentity.sessionOnlyIdentifier(bsd: bsd)
+                if displayKey.isEmpty || !seenKeys.contains(displayKey) {
+                    if !displayKey.isEmpty { seenKeys.insert(displayKey) }
+                    enumeratedDevices.append((dev, resolvedKey, displayKey))
                 }
             }
 
             if !enumeratedDevices.isEmpty {
-                for (dev, key) in enumeratedDevices {
+                for (dev, resolvedKey, _) in enumeratedDevices {
                     let bsd = cStringToSwift(dev.bsdName)
                     let mnt = !bsd.isEmpty ? (provider.findMountPoint(forBsdName: bsd) ?? "") : ""
-                    if cfg.isDriveExcluded(driveKey: key, bsdName: bsd, mountPoint: mnt) {
+                    if cfg.isDriveExcluded(driveKey: resolvedKey ?? "", bsdName: bsd, mountPoint: mnt) {
                         continue
                     }
                     inputs.append(prepareInput(
                         targetMount: mnt,
                         targetQuery: bsd,
-                        disambiguatedDriveKey: key,
                         preloadedHardware: dev,
+                        inventory: inventory,
+                        serialCounts: serialCounts,
+                        knownRecords: knownRecords,
                         isAutoDiscovered: true,
                         cfg: cfg,
                         provider: provider,
@@ -661,8 +706,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 inputs.append(prepareInput(
                     targetMount: cfg.targetVolumePath ?? "",
                     targetQuery: cfg.targetDeviceQuery ?? "",
-                    disambiguatedDriveKey: nil,
                     preloadedHardware: nil,
+                    inventory: inventory,
+                    serialCounts: serialCounts,
+                    knownRecords: knownRecords,
                     isAutoDiscovered: false,
                     cfg: cfg,
                     provider: provider,
@@ -677,8 +724,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 inputs.append(prepareInput(
                     targetMount: isMount ? target : "",
                     targetQuery: isMount ? "" : target,
-                    disambiguatedDriveKey: nil,
                     preloadedHardware: nil,
+                    inventory: inventory,
+                    serialCounts: serialCounts,
+                    knownRecords: knownRecords,
                     isAutoDiscovered: false,
                     cfg: cfg,
                     provider: provider,
@@ -691,8 +740,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             inputs.append(prepareInput(
                 targetMount: cfg.targetVolumePath ?? "",
                 targetQuery: cfg.targetDeviceQuery ?? "",
-                disambiguatedDriveKey: nil,
                 preloadedHardware: nil,
+                inventory: inventory,
+                serialCounts: serialCounts,
+                knownRecords: knownRecords,
                 isAutoDiscovered: false,
                 cfg: cfg,
                 provider: provider,
@@ -826,6 +877,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             return PreparedTargetTelemetry(
                 targetQuery: inp.targetQuery,
                 disambiguatedDriveKey: inp.disambiguatedDriveKey,
+                serialCount: inp.serialCount,
                 hardware: inp.hardware,
                 mountToInspect: effectiveMount,
                 fsMetrics: fsMetrics,
@@ -859,22 +911,37 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let productRevision = hw.found ? cStringToSwift(hw.productRevision) : ""
         let bsdName = hw.found ? cStringToSwift(hw.bsdName) : ""
         let serialNumber = hw.found ? cStringToSwift(hw.serialNumber) : ""
+        let mediaUUID = hw.found ? DriveIdentity.normalizeUUID(cStringToSwift(hw.mediaUUID)) : nil
         let interconnect = hw.found ? cStringToSwift(hw.interconnectType) : "Storage"
         let protocolType = hw.found ? cStringToSwift(hw.protocolType) : ""
         let linkSpeedFormatted = formatLinkSpeed(hw.linkSpeedBps, interconnect: interconnect)
         let fsMetrics = prepared.fsMetrics
 
-        let driveKey: String = {
-            if let disambiguated = prepared.disambiguatedDriveKey, !disambiguated.isEmpty {
-                return disambiguated
-            }
-            return DiskHealthSnapshot.canonicalDriveKey(
+        let resolvedKey: String?
+        let identityUnresolved: Bool
+        if hw.found {
+            resolvedKey = DriveIdentity.resolve(
+                serial: serialNumber,
+                bsd: bsdName,
+                mediaUUID: mediaUUID,
+                known: Array(state.knownDrives.values),
+                serialCount: prepared.serialCount
+            )
+            identityUnresolved = (resolvedKey == nil)
+        } else {
+            resolvedKey = DiskHealthSnapshot.canonicalDriveKey(
                 serialNumber: serialNumber,
                 bsdName: bsdName,
                 mountPoint: prepared.mountToInspect,
                 fallback: prepared.targetQuery.isEmpty ? "\(vendorName)-\(productName)" : prepared.targetQuery
             )
-        }()
+            identityUnresolved = false
+        }
+        let driveKey: String = resolvedKey ?? DriveIdentity.sessionOnlyIdentifier(
+            bsd: bsdName,
+            mountPoint: prepared.mountToInspect,
+            fallback: prepared.targetQuery.isEmpty ? "\(vendorName)-\(productName)" : prepared.targetQuery
+        )
 
         // Throughput & Latency Calculations (tracked independently per read/write channel)
         var readMBps = 0.0
@@ -928,9 +995,15 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             ? (Double(hw.totalTimeWriteNs) / Double(hw.operationsWritten) / 1_000_000.0)
             : 0.0)
 
-        var driveState = state.getDriveState(key: driveKey, bsdName: bsdName, serial: serialNumber)
-        PersistentStateStore.synchronizeBaselines(driveState: &driveState, hardware: hw, filesystem: fsMetrics)
-        state.drives[driveKey] = driveState
+        var driveState: DriveBaselineState
+        if identityUnresolved {
+            // Unresolved devices never read or write durable drive baselines.
+            driveState = DriveBaselineState(bsdName: bsdName, serialNumber: serialNumber)
+        } else {
+            driveState = state.getDriveState(key: driveKey, bsdName: bsdName, serial: serialNumber)
+            PersistentStateStore.synchronizeBaselines(driveState: &driveState, hardware: hw, filesystem: fsMetrics)
+            state.drives[driveKey] = driveState
+        }
 
         let effectiveCfg = cfg.effectiveThresholds(forDriveKey: driveKey, hardware: hw)
         let sleepingNow = self.isSystemSleeping
@@ -979,20 +1052,37 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 let healedResult = driveState.lastVerifyResult.starts(with: "Skipped")
                     ? driveState.lastVerifyResult
                     : "Skipped: Requires administrator privileges (-69863)"
-                state.updateDriveState(key: driveKey) {
-                    $0.lastVerifyOk = true
-                    $0.lastVerifyResult = healedResult
+                if !identityUnresolved {
+                    state.updateDriveState(key: driveKey) {
+                        $0.lastVerifyOk = true
+                        $0.lastVerifyResult = healedResult
+                    }
                 }
                 driveState.lastVerifyOk = true
                 driveState.lastVerifyResult = healedResult
             }
         }
 
+        if identityUnresolved {
+            issues.append(HealthIssue(
+                code: "IDENTITY_UNRESOLVED",
+                severity: .warning,
+                title: "Drive Identity Unresolved (Session-Only)",
+                detail: "Physical drive identity could not be uniquely verified (duplicate or placeholder serial, or missing/conflicting media UUID). Showing session-only identifier '\(driveKey)'; durable history, fault attribution, and automated actions are disabled for this device."
+            ))
+            ConfigManager.shared.log(
+                "Unresolved drive identity for \(bsdName.isEmpty ? prepared.mountToInspect : bsdName); using session-only ID '\(driveKey)' and skipping durable association/automation.",
+                deduplicateBurstWindow: 60.0
+            )
+        }
+
         score = max(0, min(100, score))
 
-        // Persist exact per-rule active issue codes so hysteresis never leaks across unrelated rules
-        state.updateDriveState(key: driveKey) {
-            $0.activeIssueCodes = Set(issues.map(\.code))
+        if !identityUnresolved {
+            // Persist exact per-rule active issue codes so hysteresis never leaks across unrelated rules
+            state.updateDriveState(key: driveKey) {
+                $0.activeIssueCodes = Set(issues.map(\.code))
+            }
         }
 
         let overallSeverity: HealthSeverity = issues.reduce(.healthy) { current, issue in
@@ -1003,7 +1093,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let tbWritten = Double(hw.dataUnitsWritten) * 512_000.0 / 1_000_000_000_000.0
         let lifeRemaining = max(0, 100 - Int(hw.percentageUsed))
         let tempC = Int(hw.temperatureCelsius)
-        let effectiveCustomKey: String? = (driveKey != DiskHealthSnapshot.canonicalDriveKey(
+        let effectiveCustomKey: String? = (identityUnresolved || driveKey != DiskHealthSnapshot.canonicalDriveKey(
             serialNumber: serialNumber,
             bsdName: bsdName,
             mountPoint: fsMetrics.mountPoint,
@@ -1107,9 +1197,11 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         finalSnapshot.ataThresholdExceeded = hw.ataThresholdExceeded
         finalSnapshot.canaryStatus = prepared.canaryStatus
         finalSnapshot.firstSeenTimestamp = driveState.firstSeenTimestamp
+        finalSnapshot.mediaUUID = mediaUUID
+        finalSnapshot.identityUnresolved = identityUnresolved
 
-        // Update knownDrives registry whenever hardware is detected
-        if hw.found && !driveKey.isEmpty {
+        // Update knownDrives registry only when physical identity resolved unambiguously
+        if hw.found && !identityUnresolved && !driveKey.isEmpty {
             state.knownDrives[driveKey] = KnownDriveRecord(
                 driveKey: driveKey,
                 productName: productName,
@@ -1117,11 +1209,12 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 lastMountPoint: fsMetrics.mountPoint,
                 lastBsdName: bsdName,
                 lastSeenTimestamp: nowTs,
-                cleanlyUnmountedAt: nil
+                cleanlyUnmountedAt: nil,
+                mediaUUID: mediaUUID
             )
         }
 
-        if allowNotifications {
+        if allowNotifications && !identityUnresolved {
             let planned = AlertCoordinator.shared.processAlertsAndDigestLocked(
                 snapshot: finalSnapshot,
                 rawMetrics: hw,
@@ -1134,7 +1227,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             }
         }
 
-        if allowNotifications && !sleepingNow && !isVerifyingInternal && pendingScheduledVerify == nil &&
+        if allowNotifications && !identityUnresolved && !sleepingNow && !isVerifyingInternal && pendingScheduledVerify == nil &&
            cfg.scheduledVerifyIntervalHours > 0 && fsMetrics.isMounted && !prepared.isQuarantined {
             let intervalSec = Double(cfg.scheduledVerifyIntervalHours) * 3600.0
             if (nowTs - driveState.lastVerifyTimestamp) >= intervalSec {
@@ -1318,7 +1411,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         if persistState, let primary {
             var newlyRecorded: [DiskHealthSnapshot] = []
-            for snap in snapshots {
+            for snap in snapshots where !snap.identityUnresolved {
                 if TelemetryHistoryStore.shared.recordSnapshot(snap, persistToDisk: false) {
                     newlyRecorded.append(snap)
                 }
@@ -1512,15 +1605,17 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             guard let self = self else { return }
 
             self.engineLock.lock()
-            let wasSkipped = summary.starts(with: "Skipped")
-            self.state.updateDriveState(key: capturedDriveKey) {
-                if !wasSkipped {
-                    $0.lastVerifyTimestamp = Date().timeIntervalSince1970
+            if !resolvedSnap.identityUnresolved {
+                let wasSkipped = summary.starts(with: "Skipped")
+                self.state.updateDriveState(key: capturedDriveKey) {
+                    if !wasSkipped {
+                        $0.lastVerifyTimestamp = Date().timeIntervalSince1970
+                    }
+                    $0.lastVerifyOk = ok
+                    $0.lastVerifyResult = summary
                 }
-                $0.lastVerifyOk = ok
-                $0.lastVerifyResult = summary
+                self.saveStateLocked()
             }
-            self.saveStateLocked()
             self.engineLock.unlock()
 
             ConfigManager.shared.log("Volume verification finished: ok=\(ok), result=\(summary)")
@@ -1681,14 +1776,45 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
     // MARK: - Surface Read Scan Delegation
 
+    func resolveIdentityForScan(
+        mountPoint: String,
+        telemetryProvider: (any DiskTelemetryProvider)? = nil
+    ) -> (resolvedKey: String?, sessionKey: String, identityUnresolved: Bool, mediaUUID: String?) {
+        let provider = telemetryProvider ?? self.defaultTelemetryProvider
+        let hardware = provider.readHardwareMetrics(query: mountPoint)
+        let inventory = provider.physicalDeviceInventory(maxCount: 32)
+        let serialCounts = DriveIdentity.physicalSerialCounts(in: inventory)
+        let effSerialCount = DriveIdentity.effectiveSerialCount(for: hardware, in: inventory, serialCounts: serialCounts)
+        let bsdName = hardware.found ? cStringToSwift(hardware.bsdName) : ""
+        let serialNumber = hardware.found ? cStringToSwift(hardware.serialNumber) : ""
+        let mediaUUID = hardware.found ? DriveIdentity.normalizeUUID(cStringToSwift(hardware.mediaUUID)) : nil
+        let knownRecords: [KnownDriveRecord] = {
+            engineLock.lock()
+            defer { engineLock.unlock() }
+            return Array(state.knownDrives.values)
+        }()
+        let resolvedKey: String? = hardware.found
+            ? DriveIdentity.resolve(
+                serial: serialNumber,
+                bsd: bsdName,
+                mediaUUID: mediaUUID,
+                known: knownRecords,
+                serialCount: effSerialCount
+            )
+            : nil
+        let sessionKey = DriveIdentity.sessionOnlyIdentifier(bsd: bsdName, mountPoint: mountPoint)
+        return (resolvedKey, sessionKey, resolvedKey == nil, mediaUUID)
+    }
+
     func runSurfaceReadScan(
         targetMount: String? = nil,
         mode: SurfaceScanMode = .quick,
         maxBytesToScan: UInt64? = nil,
         cancellationToken: SurfaceScanCancellationToken? = nil,
-        progressHandler: ((SurfaceScanProgress) -> Void)? = nil
+        progressHandler: ((SurfaceScanProgress) -> Void)? = nil,
+        telemetryProvider: (any DiskTelemetryProvider)? = nil
     ) -> SurfaceScannerService.ScanResult {
-        let provider = self.defaultTelemetryProvider
+        let provider = telemetryProvider ?? self.defaultTelemetryProvider
         let cfg = ConfigManager.shared.currentConfig
         let targetPath: String
         if let mount = targetMount ?? cfg.targetVolumePath, !mount.isEmpty {
@@ -1718,19 +1844,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             return .init(ok: false, summary: "Surface scan aborted: Target volume '\(targetPath)' is not mounted.")
         }
 
-        // Capture identity before I/O. A disconnect can remove the disk from the next poll.
+        // Capture physical identity before I/O via the shared conservative resolver.
         let mount = fsMetrics.mountPoint
-        let driveKey: String = {
-            if let disk = currentMultiSnapshot?.disks.first(where: { $0.isMounted && $0.mountPoint == mount }) {
-                return disk.driveKey
-            }
-            let hardware = provider.readHardwareMetrics(query: mount)
-            return DiskHealthSnapshot.canonicalDriveKey(
-                serialNumber: cStringToSwift(hardware.serialNumber),
-                bsdName: cStringToSwift(hardware.bsdName),
-                mountPoint: mount
-            )
-        }()
+        let identity = resolveIdentityForScan(mountPoint: mount, telemetryProvider: provider)
 
         let res = SurfaceScannerService.shared.runSurfaceReadScan(
             mountPoint: fsMetrics.mountPoint,
@@ -1741,6 +1857,19 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             cancellationToken: cancellationToken,
             progressHandler: progressHandler
         )
+        guard let driveKey = identity.resolvedKey, !identity.identityUnresolved else {
+            let note = " Identity unresolved: displayed under session-only ID '\(identity.sessionKey)'; durable state was not updated."
+            return .init(
+                ok: res.ok,
+                summary: res.summary + note,
+                filesScanned: res.filesScanned,
+                bytesScanned: res.bytesScanned,
+                readErrors: res.readErrors,
+                elapsedMs: res.elapsedMs,
+                damagedExtents: res.damagedExtents,
+                completedFullScan: res.completedFullScan
+            )
+        }
         guard res.completedFullScan || !res.damagedExtents.isEmpty else { return res }
 
         // CLI exits immediately after this call. Commit the scan result before returning.

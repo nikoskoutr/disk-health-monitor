@@ -1792,7 +1792,8 @@ func runHealthRulesTests() {
             assertTrue(!DiskHealthMonitor.isValidUniqueSerial("unknown"), "isValidUniqueSerial must agree with !isPlaceholderSerial")
             assertTrue(DiskHealthMonitor.isValidUniqueSerial("S699NJ0R123456"), "Real hardware serial must be valid")
 
-            // 46b. Drive with placeholder serial ("000000000000") uses composite driveKey ("000000000000#disk15")
+            // 46b. Canonical composite key helper still handles placeholder serials, while unresolved runtime device stays session-only
+            assertTrue(DiskHealthSnapshot.canonicalDriveKey(serialNumber: "000000000000", bsdName: "disk15", mountPoint: "") == "000000000000#disk15", "canonicalDriveKey must preserve composite placeholder format")
             var placeholderDev = makeMockDiskHardwareMetrics(
                 found: true,
                 bsdName: "disk15",
@@ -1834,17 +1835,28 @@ func runHealthRulesTests() {
             let fleet = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: false, telemetryProvider: mock)
             assertTrue(fleet.disks.count == 1, "Virtual Disk Image must be excluded in monitorAllDisks mode, got \(fleet.disks.count)")
             let snap = fleet.disks[0]
-            assertTrue(snap.driveKey == "000000000000#disk15", "Expected composite driveKey '000000000000#disk15', got '\(snap.driveKey)'")
+            assertTrue(snap.identityUnresolved && snap.driveKey == "session:disk15", "Placeholder serial without UUID must be unresolved with session-only ID 'session:disk15', got '\(snap.driveKey)'")
+            monitor.resetBaselines()
+            assertTrue(monitor.persistentState.drives["session:disk15"] == nil, "resetBaselines() must not persist durable state under session-only identifier")
 
-            // Mutate baseline to stale value, then call resetBaselines() and verify composite driveKey is updated
+            // With an exposed whole physical mediaUUID, the same device resolves durably and resetBaselines() updates it
+            var uuidPlaceholderDev = placeholderDev
+            copyStringToTuple("33333333-3333-3333-3333-333333333333", &uuidPlaceholderDev.mediaUUID)
+            mock.allDevices = [uuidPlaceholderDev, dmgDev]
+            mock.hardwareMetricsByQuery["disk15"] = uuidPlaceholderDev
+            mock.hardwareMetrics = uuidPlaceholderDev
+            let uuidFleet = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: false, telemetryProvider: mock)
+            assertTrue(uuidFleet.disks.count == 1 && !uuidFleet.disks[0].identityUnresolved, "Device with mediaUUID must resolve durably")
+            let durableKey = uuidFleet.disks[0].driveKey
+            assertTrue(durableKey == "000000000000#33333333-3333-3333-3333-333333333333", "Expected durable UUID-scoped key, got '\(durableKey)'")
             monitor.mutateStateForTesting { s in
-                s.updateDriveState(key: snap.driveKey) { d in
+                s.updateDriveState(key: durableKey) { d in
                     d.baselineUnsafeShutdowns = 1
                 }
             }
             monitor.resetBaselines()
-            let updatedState = monitor.persistentState.getDriveState(key: snap.driveKey)
-            assertTrue(updatedState.baselineUnsafeShutdowns == 7, "resetBaselines() must update state under snap.driveKey ('\(snap.driveKey)'), got \(String(describing: updatedState.baselineUnsafeShutdowns))")
+            let updatedState = monitor.persistentState.getDriveState(key: durableKey)
+            assertTrue(updatedState.baselineUnsafeShutdowns == 7, "resetBaselines() must update state under snap.driveKey ('\(durableKey)'), got \(String(describing: updatedState.baselineUnsafeShutdowns))")
             print("  [OK] Composite driveKey baseline reset, unified placeholder serials, and virtual DMG exclusion verified")
         }
 
@@ -2632,5 +2644,237 @@ func runHealthRulesTests() {
 
         print("  [OK] Whole-Branch Review Regression Suite (79a-79f) verified")
     }
+
+    // ====================================================================
+    // Test 80 (v3.7 Task 1): Conservative Replug Identity Resolution
+    // ====================================================================
+    func testReplugIdentity() {
+        print("Swift Unit Test 80: Conservative Replug Identity Resolution (v3.7 Task 1)...")
+        let uuidA = "11111111-1111-1111-1111-111111111111"
+        let uuidB = "22222222-2222-2222-2222-222222222222"
+        let originalKey = "CLONE123#disk10"
+        let otherKey = "CLONE123#disk11"
+
+        let recA = KnownDriveRecord(
+            driveKey: originalKey,
+            productName: "CloneBridge",
+            serialNumber: "CLONE123",
+            lastMountPoint: "/Volumes/CloneA",
+            lastBsdName: "disk10",
+            lastSeenTimestamp: 1_760_000_000,
+            cleanlyUnmountedAt: nil,
+            mediaUUID: uuidA
+        )
+        let recB = KnownDriveRecord(
+            driveKey: otherKey,
+            productName: "CloneBridge",
+            serialNumber: "CLONE123",
+            lastMountPoint: "/Volumes/CloneB",
+            lastBsdName: "disk11",
+            lastSeenTimestamp: 1_760_000_000,
+            cleanlyUnmountedAt: nil,
+            mediaUUID: uuidB
+        )
+        let known = [recA, recB]
+
+        // Swapped BSD names with matching UUID -> reuse originalKey
+        let resolvedKey = DriveIdentity.resolve(
+            serial: "CLONE123",
+            bsd: "disk11",
+            mediaUUID: uuidA.lowercased(),
+            known: known,
+            serialCount: 2
+        )
+        assertTrue(resolvedKey == originalKey, "Expected matching UUID with swapped BSD to resolve to '\(originalKey)', got '\(String(describing: resolvedKey))'")
+
+        // Ambiguous clone without UUID -> nil
+        let ambiguousKey = DriveIdentity.resolve(
+            serial: "CLONE123",
+            bsd: "disk11",
+            mediaUUID: nil,
+            known: known,
+            serialCount: 2
+        )
+        assertTrue(ambiguousKey == nil, "Expected ambiguous clone without UUID to return nil, got '\(String(describing: ambiguousKey))'")
+
+        // Conflicting evidence (same UUID, different serial) -> nil
+        let conflictSerial = DriveIdentity.resolve(
+            serial: "DIFFERENT_SN",
+            bsd: "disk11",
+            mediaUUID: uuidA,
+            known: known,
+            serialCount: 1
+        )
+        assertTrue(conflictSerial == nil, "Conflicting serial for matching UUID must return nil")
+
+        // Conflicting evidence (same serial, different UUID when serialCount == 1) -> nil
+        let uniqueRec = KnownDriveRecord(
+            driveKey: "UNIQ999",
+            productName: "RealSSD",
+            serialNumber: "UNIQ999",
+            lastMountPoint: "/Volumes/Real",
+            lastBsdName: "disk4",
+            lastSeenTimestamp: 1_760_000_000,
+            mediaUUID: uuidA
+        )
+        assertTrue(DriveIdentity.resolve(serial: "UNIQ999", bsd: "disk6", mediaUUID: uuidB, known: [uniqueRec], serialCount: 1) == nil, "Conflicting UUID for known serial must return nil")
+        assertTrue(DriveIdentity.resolve(serial: "UNIQ999", bsd: "disk6", mediaUUID: nil, known: [uniqueRec], serialCount: 1) == nil, "Missing UUID when known record has UUID must return nil")
+
+        // Duplicate known records claiming same UUID -> nil
+        var dupUuidRec = recA
+        dupUuidRec.driveKey = "CLONE123#disk99"
+        assertTrue(DriveIdentity.resolve(serial: "CLONE123", bsd: "disk11", mediaUUID: uuidA, known: [recA, dupUuidRec], serialCount: 2) == nil, "Multiple known records claiming same UUID must return nil")
+
+        // Backward compatibility: Build 19 record without mediaUUID
+        let build19Json = """
+        {
+            "driveKey": "BUILD19_SN",
+            "productName": "LegacyNVMe",
+            "serialNumber": "BUILD19_SN",
+            "lastMountPoint": "/Volumes/Legacy",
+            "lastBsdName": "disk5",
+            "lastSeenTimestamp": 1760000000
+        }
+        """.data(using: .utf8)!
+        let decodedLegacyRecord = try? JSONDecoder().decode(KnownDriveRecord.self, from: build19Json)
+        assertTrue(decodedLegacyRecord != nil, "Build 19 KnownDriveRecord missing mediaUUID must decode")
+        assertTrue(decodedLegacyRecord?.mediaUUID == nil, "Decoded Build 19 KnownDriveRecord must have mediaUUID == nil")
+        assertTrue(decodedLegacyRecord?.driveKey == "BUILD19_SN", "Decoded Build 19 driveKey must match")
+
+        // Unique valid serial without mediaUUID remains compatible
+        let legacyResolved = DriveIdentity.resolve(
+            serial: "BUILD19_SN",
+            bsd: "disk8",
+            mediaUUID: nil,
+            known: decodedLegacyRecord.map { [$0] } ?? [],
+            serialCount: 1
+        )
+        assertTrue(legacyResolved == "BUILD19_SN", "Unique valid serial without mediaUUID must preserve key across renumbering")
+        assertTrue(DriveIdentity.resolve(serial: "BRAND_NEW_SN", bsd: "disk9", mediaUUID: nil, known: [], serialCount: 1) == "BRAND_NEW_SN", "Unseen unique valid serial must preserve canonical serial key")
+
+        // Legacy UUID-less record with connected clones -> nil (preserve old history untouched)
+        let legacyClone = KnownDriveRecord(
+            driveKey: "CLONE123",
+            productName: "CloneBridge",
+            serialNumber: "CLONE123",
+            lastMountPoint: "/Volumes/CloneA",
+            lastBsdName: "disk10",
+            lastSeenTimestamp: 1_760_000_000
+        )
+        assertTrue(DriveIdentity.resolve(serial: "CLONE123", bsd: "disk11", mediaUUID: uuidA, known: [legacyClone], serialCount: 2) == nil, "Connected clones must not inherit legacy UUID-less record")
+
+        // Multiple known records sharing serial when only one clone is connected without UUID -> nil
+        assertTrue(DriveIdentity.resolve(serial: "CLONE123", bsd: "disk11", mediaUUID: nil, known: known, serialCount: 1) == nil, "Multiple known records sharing serial without UUID must return nil even at serialCount==1")
+
+        // Placeholder serial without UUID -> nil
+        assertTrue(DriveIdentity.resolve(serial: "000000000000", bsd: "disk15", mediaUUID: nil, known: [], serialCount: 0) == nil, "Placeholder serial without UUID must return nil")
+
+        // Single-target query while both clones are connected
+        let mock = MockTelemetryProvider()
+        var cloneA = makeMockDiskHardwareMetrics(found: true, bsdName: "disk11", serialNumber: "CLONE123", productName: "CloneBridge", isInternal: false, smartValid: true, temperatureCelsius: 38)
+        copyStringToTuple(uuidA, &cloneA.mediaUUID)
+        var cloneB = makeMockDiskHardwareMetrics(found: true, bsdName: "disk10", serialNumber: "CLONE123", productName: "CloneBridge", isInternal: false, smartValid: true, temperatureCelsius: 35)
+        copyStringToTuple(uuidB, &cloneB.mediaUUID)
+
+        var cloneBNoUuid = cloneB
+        cloneBNoUuid.mediaUUID = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+        let fsCloneB = FilesystemMountMetrics(isMounted: true, mountPoint: "/Volumes/CloneB", filesystemType: "apfs", isReadOnly: false, totalBytes: 500_000_000_000, freeBytes: 250_000_000_000, purgeableBytes: 0, usedBytes: 250_000_000_000, usedPercent: 50.0)
+        mock.allDevices = [cloneA, cloneB]
+        mock.hardwareMetricsByQuery["/Volumes/CloneB"] = cloneA
+        mock.filesystemMetricsByMount["/Volumes/CloneB"] = fsCloneB
+
+        monitor.resetBaselines()
+        monitor.mutateStateForTesting { st in
+            st.knownDrives[originalKey] = recA
+            st.knownDrives[otherKey] = recB
+            st.updateDriveState(key: originalKey) { d in
+                d.bsdName = "disk10"
+                d.serialNumber = "CLONE123"
+                d.peakTemperatureCelsius = 61
+            }
+            st.updateDriveState(key: otherKey) { d in
+                d.bsdName = "disk11"
+                d.serialNumber = "CLONE123"
+                d.peakTemperatureCelsius = 44
+            }
+        }
+        let savedRulesEnabled = cfgMgr.currentConfig.enableActionRulesEngine
+        let savedRules = cfgMgr.currentConfig.actionRules
+        let ruleFlagPath = "\(ConfigManager.shared.configDir)/unresolved_action_ran_\(UUID().uuidString)"
+        let ruleScriptPath = "\(ConfigManager.shared.configDir)/unresolved_guard_\(UUID().uuidString).sh"
+        let scriptBody = "#!/bin/sh\ntouch \"\(ruleFlagPath)\"\n"
+        try? scriptBody.write(toFile: ruleScriptPath, atomically: true, encoding: .utf8)
+        chmod(ruleScriptPath, 0o700)
+        defer {
+            try? FileManager.default.removeItem(atPath: ruleFlagPath)
+            try? FileManager.default.removeItem(atPath: ruleScriptPath)
+        }
+        cfgMgr.updateConfig { cfg in
+            cfg.monitorAllDisks = false
+            cfg.targetMode = .selected
+            cfg.monitoredTargets = []
+            cfg.selectedTargets = []
+            cfg.targetVolumePath = "/Volumes/CloneB"
+            cfg.targetDeviceQuery = nil
+            cfg.enableActiveCanary = false
+            cfg.enableNativeNotifications = false
+            cfg.enableActionRulesEngine = true
+            cfg.actionRules = [
+                ActionRule(
+                    name: "UnresolvedActionGuard",
+                    isEnabled: true,
+                    scope: .externalOnly,
+                    triggerMetric: .temperatureCelsius,
+                    conditionOperator: .greaterThanOrEqual,
+                    thresholdValue: 10.0,
+                    requiredConsecutivePolls: 1,
+                    cooldownSeconds: 0,
+                    actionType: .runCustomScript,
+                    actionParameter: ruleScriptPath,
+                    dryRunOnly: false
+                )
+            ]
+        }
+
+        // Swapped BSD name with matching UUID resolves to originalKey and preserves prior peak temp
+        let resolvedSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, persistState: true, telemetryProvider: mock)
+        assertTrue(!resolvedSnap.identityUnresolved, "Swapped clone with matching UUID must resolve cleanly")
+        assertTrue(resolvedSnap.driveKey == originalKey, "Single-target query with swapped BSD and matching UUID must resolve to '\(originalKey)', got '\(resolvedSnap.driveKey)'")
+        assertTrue(resolvedSnap.peakTemperatureCelsius == 61, "Resolved clone must retain peakTemperatureCelsius=61 from originalKey, got \(resolvedSnap.peakTemperatureCelsius)")
+
+        // Same single-target query with both clones connected and missing UUID -> session-only, no durable writes, no automated actions
+        mock.allDevices = [cloneA, cloneBNoUuid]
+        mock.hardwareMetricsByQuery["/Volumes/CloneB"] = cloneBNoUuid
+        let preState = monitor.persistentState
+        let unresolvedSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: true, persistState: true, telemetryProvider: mock)
+        assertTrue(unresolvedSnap.identityUnresolved, "Ambiguous clone without UUID in single-target query must be marked identityUnresolved")
+        assertTrue(unresolvedSnap.driveKey.hasPrefix("session:"), "Unresolved device must use session-only identifier, got '\(unresolvedSnap.driveKey)'")
+        assertTrue(unresolvedSnap.issues.contains(where: { $0.code == "IDENTITY_UNRESOLVED" }), "Unresolved device must include IDENTITY_UNRESOLVED explanatory issue")
+        assertTrue(monitor.persistentState.drives[unresolvedSnap.driveKey] == nil, "Unresolved device must not write durable entry to state.drives")
+        assertTrue(monitor.persistentState.knownDrives[unresolvedSnap.driveKey] == nil, "Unresolved device must not write durable entry to state.knownDrives")
+        assertTrue(monitor.persistentState.drives[originalKey]?.peakTemperatureCelsius == preState.drives[originalKey]?.peakTemperatureCelsius, "Old history for originalKey must stay untouched")
+        assertTrue(monitor.persistentState.drives[otherKey]?.peakTemperatureCelsius == preState.drives[otherKey]?.peakTemperatureCelsius, "Old history for otherKey must stay untouched")
+        assertTrue(!FileManager.default.fileExists(atPath: ruleFlagPath), "Automated actions must not execute for unresolved devices")
+
+        // Scan acquisition helper uses the same resolver and skips durable association when ambiguous
+        let scanUnresolved = monitor.resolveIdentityForScan(mountPoint: "/Volumes/CloneB", telemetryProvider: mock)
+        assertTrue(scanUnresolved.resolvedKey == nil && scanUnresolved.identityUnresolved, "Scan identity acquisition must reject ambiguous clone without UUID")
+        mock.allDevices = [cloneA, cloneB]
+        mock.hardwareMetricsByQuery["/Volumes/CloneB"] = cloneA
+        let scanResolved = monitor.resolveIdentityForScan(mountPoint: "/Volumes/CloneB", telemetryProvider: mock)
+        assertTrue(scanResolved.resolvedKey == originalKey && !scanResolved.identityUnresolved, "Scan identity acquisition must resolve swapped clone via matching UUID")
+
+        // Restore prior config for subsequent tests and CLI integration stage
+        cfgMgr.updateConfig { cfg in
+            cfg.enableActionRulesEngine = savedRulesEnabled
+            cfg.actionRules = savedRules
+            cfg.targetVolumePath = "/"
+            cfg.targetDeviceQuery = nil
+            cfg.enableNativeNotifications = true
+        }
+        print("  [OK] Conservative replug identity resolution verified")
+    }
+    testReplugIdentity()
 
 }

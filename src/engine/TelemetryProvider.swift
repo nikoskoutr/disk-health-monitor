@@ -69,6 +69,10 @@ protocol DiskTelemetryProvider: Sendable {
 }
 
 extension DiskTelemetryProvider {
+    func physicalDeviceInventory(maxCount: Int = 32) -> [DiskHardwareMetrics] {
+        return listAllDevices(maxCount: maxCount).filter { $0.found && !DiskHealthMonitor.isVirtualDiskMetrics($0) }
+    }
+
     func listLocalMountedVolumes() -> [MountedVolumeInfo] {
         return IOKitTelemetryProvider.shared.listLocalMountedVolumes()
     }

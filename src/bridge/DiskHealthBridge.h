@@ -33,6 +33,7 @@ typedef struct {
     char vendorName[128];               ///< Storage controller vendor name (e.g. "Apple", "Samsung").
     char productRevision[64];           ///< Firmware / hardware revision string.
     char bsdName[64];                   ///< Darwin kernel BSD name for the whole disk (e.g. "disk0").
+    char mediaUUID[64];                 ///< Whole physical IOMedia UUID when exposed (excludes volume/APFS container UUIDs).
     char serialNumber[128];             ///< Drive hardware serial number.
     char usbSerialNumber[128];          ///< Backward-compatibility mirror of serialNumber.
     char interconnectType[64];          ///< Bus type (e.g. "Apple Fabric", "PCI-Express", "USB", "Thunderbolt", "SATA").

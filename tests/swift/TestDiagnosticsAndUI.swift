@@ -595,8 +595,11 @@ func runDiagnosticsAndUITests() {
             let fleet = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: true, telemetryProvider: mock)
             assertTrue(fleet.disks.count == 2, "Both drives with cloned bridge serial must be monitored in fleet")
             let keys = fleet.disks.map { $0.driveKey }
-            assertTrue(keys.contains("\(clonedSerial)#disk10"), "Drive A must disambiguate driveKey to RTL9210B_BRIDGE_CLONE#disk10")
-            assertTrue(keys.contains("\(clonedSerial)#disk11"), "Drive B must disambiguate driveKey to RTL9210B_BRIDGE_CLONE#disk11")
+            assertTrue(keys.contains("session:disk10"), "Drive A without UUID must use session-only key 'session:disk10', got \(keys)")
+            assertTrue(keys.contains("session:disk11"), "Drive B without UUID must use session-only key 'session:disk11', got \(keys)")
+            assertTrue(fleet.disks.allSatisfy { $0.identityUnresolved }, "Ambiguous clones without UUID must be marked identityUnresolved")
+            assertTrue(monitor.persistentState.knownDrives["session:disk10"] == nil && monitor.persistentState.knownDrives["session:disk11"] == nil, "Unresolved session keys must not persist to knownDrives")
+            assertTrue(monitor.persistentState.drives["\(clonedSerial)#disk10"] == nil && monitor.persistentState.drives["\(clonedSerial)#disk11"] == nil, "Ambiguous clones must not write durable drives state")
             assertTrue(keys[0] != keys[1], "Drive keys must be strictly unique to avoid SwiftUI ID collisions")
 
             // 49b. Non-blocking snapshotLock verification: reading currentSnapshot / currentMultiSnapshot returns instant copy
