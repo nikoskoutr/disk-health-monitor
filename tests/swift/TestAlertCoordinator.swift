@@ -477,6 +477,7 @@ func runAlertCoordinatorTests() {
     testWakeDrain()
     testLateProbeAfterRemount()
     testSemaphoreWaitTimeoutIsolation()
+    testMixedIncident()
 }
 
 private func testWakeDrain() {
@@ -914,4 +915,421 @@ private func testSemaphoreWaitTimeoutIsolation() {
     let leaksAfterDrain = prober.leakedWorkerCountForTesting() - baselineLeaks
     assertTrue(leaksAfterDrain == 0, "leakedWorkerCount must return to baseline after hung workers finish, got \(leaksAfterDrain)")
     print("  [OK] testSemaphoreWaitTimeoutIsolation verified")
+}
+
+private func testMixedIncident() {
+    print("=== Swift Unit Test: testMixedIncident (Grouping, Lifecycle, Retention, Merge & Alert Suppression) ===")
+    let t0: TimeInterval = 1_750_000_000.0
+    let driveA = "INC_DRV_A"
+    let driveB = "INC_DRV_B"
+
+    let mixedIssues: [HealthIssue] = [
+        HealthIssue(code: "BUS_PHY_ERRORS", severity: .warning, title: "Bus PHY Errors", detail: "2 resets on /Volumes/SecretMount SN_SECRET_999"),
+        HealthIssue(code: "USB_LINK_DEGRADED", severity: .warning, title: "USB Link Degraded", detail: "Negotiated 480 Mbps on /Volumes/SecretMount"),
+        HealthIssue(code: "MEDIA_ERRORS", severity: .critical, title: "NVMe Media Errors", detail: "3 errors on /Volumes/SecretMount/private/file.txt SECRET_TOKEN_XYZ")
+    ]
+
+    // 1. Exact required grouping API: BUS_PHY_ERRORS + USB_LINK_DEGRADED -> 1 connection; MEDIA_ERRORS -> 1 media
+    let groups = DriveIncident.group(driveKey: driveA, issues: mixedIssues)
+    assertTrue(groups.count == 2, "Mixed bus/link + media issues must produce exactly 2 incidents, got \(groups.count)")
+    guard let media = groups.first(where: { $0.category == .media }),
+          let conn = groups.first(where: { $0.category == .connection }) else {
+        assertTrue(false, "Expected both .media and .connection incidents")
+        return
+    }
+    assertTrue(media.severity == .critical, "Media incident severity must be .critical")
+    assertTrue(media.codes == ["MEDIA_ERRORS"], "Media incident codes must be [MEDIA_ERRORS]")
+    assertTrue(conn.severity == .warning, "Connection incident severity must be .warning")
+    assertTrue(conn.codes == ["BUS_PHY_ERRORS", "USB_LINK_DEGRADED"], "Connection incident must group sorted codes, got \(conn.codes)")
+    assertTrue(groups.first?.category == .media, "Highest-severity incident must sort first")
+    assertTrue(conn.summary.lowercased().contains("possible"), "Incident summary must use advisory possible-cause wording")
+    assertTrue(!conn.summary.contains("/Volumes/SecretMount") && !conn.summary.contains("SN_SECRET_999"), "Incident summary must omit paths and serials")
+    assertTrue(!media.summary.contains("file.txt") && !media.summary.contains("SECRET_TOKEN_XYZ"), "Media summary must omit file paths and secrets")
+
+    // Surface fault must remain distinct from media and connection faults
+    let withSurface = mixedIssues + [
+        HealthIssue(code: "SURFACE_READ_ERRORS", severity: .critical, title: "Surface Read Errors", detail: "/Volumes/SecretMount/bad.bin")
+    ]
+    let threeGroups = DriveIncident.group(driveKey: driveA, issues: withSurface)
+    assertTrue(threeGroups.count == 3, "Surface, media, and connection faults must remain distinct (got \(threeGroups.count))")
+    assertTrue(threeGroups.contains(where: { $0.category == .surface && $0.codes == ["SURFACE_READ_ERRORS"] }), "Surface group must isolate SURFACE_READ_ERRORS")
+
+    // 2. Power/cable suggestions gated strictly on observed power, link, or reset data
+    let retryOnly = [HealthIssue(code: "IO_DRIVER_RETRIES", severity: .warning, title: "Retries", detail: "Retries observed")]
+    let retryNoCtx = DriveIncident.group(driveKey: driveA, issues: retryOnly)
+    assertTrue(retryNoCtx.count == 1 && retryNoCtx[0].suggestions.isEmpty, "IO_DRIVER_RETRIES without power/link/reset evidence must not suggest power or cable changes")
+
+    let benignPowerCtx = IncidentContext(
+        usbCurrentAvailableMa: 900,
+        usbCurrentRequiredMa: 500,
+        linkSpeedBps: 10_000_000_000,
+        interconnectType: "USB",
+        busErrorCount: 0,
+        busResetCount: 0
+    )
+    let retryBenign = DriveIncident.group(driveKey: driveA, issues: retryOnly, context: benignPowerCtx)
+    assertTrue(retryBenign[0].suggestions.isEmpty, "Sufficient power budget and zero bus errors/resets must not emit power/cable suggestions")
+
+    let powerShortfallCtx = IncidentContext(
+        usbCurrentAvailableMa: 500,
+        usbCurrentRequiredMa: 900,
+        linkSpeedBps: 10_000_000_000,
+        interconnectType: "USB",
+        busErrorCount: 0,
+        busResetCount: 0
+    )
+    let retryShortfall = DriveIncident.group(driveKey: driveA, issues: retryOnly, context: powerShortfallCtx)
+    assertTrue(retryShortfall[0].suggestions.contains(where: { $0.lowercased().contains("power") }), "Observed USB power shortfall must emit power suggestion")
+    assertTrue(!retryShortfall[0].suggestions.contains(where: { $0.lowercased().contains("cable") }), "Power shortfall alone without link/PHY/reset data must not emit cable suggestion")
+
+    let resetCtx = IncidentContext(
+        usbCurrentAvailableMa: 0,
+        usbCurrentRequiredMa: 0,
+        linkSpeedBps: 0,
+        interconnectType: "USB",
+        busErrorCount: 0,
+        busResetCount: 2
+    )
+    let retryWithReset = DriveIncident.group(driveKey: driveA, issues: retryOnly, context: resetCtx)
+    assertTrue(retryWithReset[0].suggestions.contains(where: { $0.lowercased().contains("cable") || $0.lowercased().contains("port") }), "Observed bus resets must emit cable/port suggestion")
+    assertTrue(!retryWithReset[0].suggestions.contains(where: { $0.lowercased().contains("power") }), "Bus resets without power shortfall must not emit power suggestion")
+
+    assertTrue(conn.suggestions.contains(where: { $0.lowercased().contains("cable") || $0.lowercased().contains("port") }), "BUS_PHY_ERRORS/USB_LINK_DEGRADED must emit cable/port suggestion")
+
+    // 3. Persisted IncidentEvent lifecycle transitions, non-duplication, valid recovery evidence
+    var st = DiskPersistentState()
+    let liveEvidence = IncidentResolutionEvidence(
+        hardwareFound: true,
+        smartFreshness: .live,
+        smartValid: true,
+        temperatureValid: true,
+        statsValid: true,
+        isMounted: true,
+        isControllerUnresponsive: false,
+        inWakeGrace: false,
+        canaryStatus: .ok
+    )
+
+    let firstEvents = IncidentTransitionEngine.applyPoll(
+        driveKey: driveA,
+        incidents: groups,
+        evidence: liveEvidence,
+        nowTs: t0,
+        state: &st
+    )
+    assertTrue(firstEvents.count == 2, "First poll must append 2 opened events (got \(firstEvents.count))")
+    assertTrue(firstEvents.allSatisfy { $0.transition == .opened }, "First poll transitions must be .opened")
+    assertTrue(st.activeIncidentsByDrive[driveA]?.count == 2, "Active incidents must track both categories")
+
+    // Privacy invariant on persisted events JSON
+    let eventsJsonData = (try? JSONEncoder().encode(st.incidentEventsByDrive)) ?? Data()
+    let eventsJson = String(data: eventsJsonData, encoding: .utf8) ?? ""
+    assertTrue(!eventsJson.contains("/Volumes/SecretMount") && !eventsJson.contains("file.txt") && !eventsJson.contains("SN_SECRET_999") && !eventsJson.contains("SECRET_TOKEN_XYZ"), "IncidentEvent JSON must contain no paths, serials, or secrets")
+    if let firstObj = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(firstEvents[0]))) as? [String: Any] {
+        let allowedKeys: Set<String> = ["id", "timestamp", "category", "codes", "transition", "severity"]
+        assertTrue(Set(firstObj.keys) == allowedKeys, "IncidentEvent must store only allowed metadata fields, got \(firstObj.keys)")
+    } else {
+        assertTrue(false, "IncidentEvent must serialize as JSON object")
+    }
+
+    // Repeated poll with identical incidents must not duplicate timeline entries
+    let secondPollEvents = IncidentTransitionEngine.applyPoll(
+        driveKey: driveA,
+        incidents: groups,
+        evidence: liveEvidence,
+        nowTs: t0 + 60.0,
+        state: &st
+    )
+    assertTrue(secondPollEvents.isEmpty, "Repeated poll must produce empty events (secondPoll.events.isEmpty)")
+    assertTrue(st.incidentEventsByDrive[driveA]?.count == 2, "Repeated poll must not duplicate persisted events")
+
+    // Severity change appends severityChanged transition
+    let escalatedIssues = [
+        HealthIssue(code: "BUS_PHY_ERRORS", severity: .critical, title: "Bus Resets", detail: "5 resets"),
+        HealthIssue(code: "MEDIA_ERRORS", severity: .critical, title: "Media Errors", detail: "3 errors")
+    ]
+    let escalatedGroups = DriveIncident.group(driveKey: driveA, issues: escalatedIssues)
+    let sevChangeEvents = IncidentTransitionEngine.applyPoll(
+        driveKey: driveA,
+        incidents: escalatedGroups,
+        evidence: liveEvidence,
+        nowTs: t0 + 120.0,
+        state: &st
+    )
+    assertTrue(sevChangeEvents.count == 1 && sevChangeEvents[0].category == .connection && sevChangeEvents[0].transition == .severityChanged && sevChangeEvents[0].severity == .critical, "Escalation must append single severityChanged event")
+
+    // Cached/missing SMART must NOT falsely resolve active media incident
+    let cachedSmartEvidence = IncidentResolutionEvidence(
+        hardwareFound: true,
+        smartFreshness: .cached,
+        smartValid: true,
+        temperatureValid: true,
+        statsValid: true,
+        isMounted: true,
+        isControllerUnresponsive: false,
+        inWakeGrace: false,
+        canaryStatus: .ok
+    )
+    let connOnlyGroups = DriveIncident.group(driveKey: driveA, issues: [escalatedIssues[0]])
+    let cachedEvents = IncidentTransitionEngine.applyPoll(
+        driveKey: driveA,
+        incidents: connOnlyGroups,
+        evidence: cachedSmartEvidence,
+        nowTs: t0 + 180.0,
+        state: &st
+    )
+    assertTrue(cachedEvents.isEmpty, "Cached SMART must not resolve active media incident")
+    assertTrue(st.activeIncidentsByDrive[driveA]?[IncidentCategory.media.rawValue] != nil, "Media incident must remain active when SMART is cached")
+
+    // Valid live evidence clears both incidents with .resolved transitions
+    let recoveryEvents = IncidentTransitionEngine.applyPoll(
+        driveKey: driveA,
+        incidents: [],
+        evidence: liveEvidence,
+        nowTs: t0 + 240.0,
+        state: &st
+    )
+    assertTrue(recoveryEvents.count == 2 && recoveryEvents.allSatisfy { $0.transition == .resolved }, "Valid live evidence must resolve both active incidents")
+    assertTrue((st.activeIncidentsByDrive[driveA] ?? [:]).isEmpty, "Resolved incidents must be removed from active map")
+
+    // Surface/canary incident must not resolve when unmounted or canary deferred for sleep
+    let canaryIssues = [HealthIssue(code: "CANARY_IO_FAILED", severity: .critical, title: "Canary Failed", detail: "EIO")]
+    let canaryGroups = DriveIncident.group(driveKey: driveA, issues: canaryIssues)
+    _ = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: canaryGroups, evidence: liveEvidence, nowTs: t0 + 300.0, state: &st)
+    let sleepDeferEvidence = IncidentResolutionEvidence(
+        hardwareFound: true,
+        smartFreshness: .live,
+        smartValid: true,
+        temperatureValid: true,
+        statsValid: true,
+        isMounted: true,
+        isControllerUnresponsive: false,
+        inWakeGrace: false,
+        canaryStatus: .skippedSleep
+    )
+    let deferredRes = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: [], evidence: sleepDeferEvidence, nowTs: t0 + 360.0, state: &st)
+    assertTrue(deferredRes.isEmpty && st.activeIncidentsByDrive[driveA]?[IncidentCategory.surface.rawValue] != nil, "Canary incident must not resolve when canary was deferred for sleep")
+
+    let unmountedEvidence = IncidentResolutionEvidence(
+        hardwareFound: true,
+        smartFreshness: .live,
+        smartValid: true,
+        temperatureValid: true,
+        statsValid: true,
+        isMounted: false,
+        isControllerUnresponsive: false,
+        inWakeGrace: false,
+        canaryStatus: .disabled
+    )
+    let unmountRes = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: [], evidence: unmountedEvidence, nowTs: t0 + 420.0, state: &st)
+    assertTrue(unmountRes.isEmpty && st.activeIncidentsByDrive[driveA]?[IncidentCategory.surface.rawValue] != nil, "Surface incident must not resolve when unmounted")
+
+    // 4. Dirty disconnect opens critical .connection incident without resolving existing .media
+    let mediaOnlyGroups = DriveIncident.group(driveKey: driveA, issues: [mixedIssues[2]])
+    _ = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: mediaOnlyGroups, evidence: liveEvidence, nowTs: t0 + 500.0, state: &st)
+    let rec = KnownDriveRecord(driveKey: driveA, productName: "ExtSSD", serialNumber: "SN_DIRTY", lastMountPoint: "/Volumes/Ext", lastBsdName: "disk12", lastSeenTimestamp: t0 + 400.0)
+    let profile = DriveProfile(expectedConnected: true, offlineGraceSeconds: 30.0, criticalIfMissing: true)
+    guard let missingSnap = DiskHealthMonitor.synthesizeMissingDriveSnapshot(record: rec, profile: profile, nowTs: t0 + 520.0, observedCleanUnmount: false) else {
+        assertTrue(false, "Dirty disconnect past grace must synthesize snapshot")
+        return
+    }
+    let missingIncidents = missingSnap.incidents ?? []
+    assertTrue(missingIncidents.count == 1 && missingIncidents[0].category == .connection && missingIncidents[0].severity == .critical, "Dirty disconnect snapshot must carry critical .connection incident")
+    let offlineEvidence = IncidentResolutionEvidence(
+        hardwareFound: false,
+        smartFreshness: .unavailable,
+        smartValid: false,
+        temperatureValid: false,
+        statsValid: false,
+        isMounted: false,
+        isControllerUnresponsive: false,
+        inWakeGrace: false,
+        canaryStatus: .disabled
+    )
+    let dirtyEvents = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: missingIncidents, evidence: offlineEvidence, nowTs: t0 + 520.0, state: &st)
+    let openedCriticalConn = dirtyEvents.contains { ev in
+        ev.category == .connection && ev.transition == .opened && ev.severity == .critical
+    }
+    let resolvedAny = dirtyEvents.contains { $0.transition == .resolved }
+    assertTrue(openedCriticalConn, "Dirty disconnect must open critical connection incident")
+    assertTrue(!resolvedAny, "Dirty disconnect must never falsely resolve active media/surface incidents")
+
+    // 5. Non-persisted poll vs persisted poll via DiskHealthMonitor.evaluateHealthAt
+    let monitor = DiskHealthMonitor.shared
+    monitor.resetBaselines()
+    let mockDrvKey = "INC_MOCK_PERSIST"
+    var hwMock = DiskHardwareMetrics()
+    hwMock.found = true
+    hwMock.smartValid = true
+    hwMock.smartSourceType = 1
+    hwMock.mediaErrors = 2
+    hwMock.temperatureValid = true
+    hwMock.temperatureCelsius = 40
+    hwMock.busErrorCount = 10
+    hwMock.busResetCount = 2
+    _ = "disk44".withCString { strlcpy(&hwMock.bsdName.0, $0, 32) }
+    _ = mockDrvKey.withCString { strlcpy(&hwMock.serialNumber.0, $0, 64) }
+    _ = "USB".withCString { strlcpy(&hwMock.interconnectType.0, $0, 32) }
+    _ = "11111111-2222-3333-4444-555555555555".withCString { strlcpy(&hwMock.mediaUUID.0, $0, 64) }
+    let mockProvider = MockTelemetryProvider()
+    mockProvider.hardwareMetrics = hwMock
+    mockProvider.allDevices = [hwMock]
+    mockProvider.mountPointByBsd["disk44"] = "/Volumes/MockInc"
+    mockProvider.filesystemMetrics = FilesystemMountMetrics(isMounted: true, mountPoint: "/Volumes/MockInc", filesystemType: "apfs", totalBytes: 1_000_000_000_000, freeBytes: 500_000_000_000, usedBytes: 500_000_000_000, usedPercent: 50.0)
+    mockProvider.canaryResultOverride = CanaryProbeResult(ok: true, latencyMs: 1.0, error: "")
+    let eventCountBeforeNonPersist = monitor.persistentState.incidentEventsByDrive[mockDrvKey]?.count ?? 0
+    let nonPersistSnap = monitor.evaluateHealthAt(nowTs: t0 + 600.0, allowNotifications: false, persistState: false, telemetryProvider: mockProvider)
+    assertTrue((nonPersistSnap.incidents ?? []).contains(where: { $0.category == .media }), "Snapshot should carry computed incidents even on non-persisted poll")
+    assertTrue((monitor.persistentState.incidentEventsByDrive[mockDrvKey]?.count ?? 0) == eventCountBeforeNonPersist, "Non-persisted poll must NOT append IncidentEvent transitions")
+    _ = monitor.evaluateHealthAt(nowTs: t0 + 605.0, allowNotifications: false, persistState: true, telemetryProvider: mockProvider)
+    let countAfterFirstPersist = monitor.persistentState.incidentEventsByDrive[mockDrvKey]?.count ?? 0
+    assertTrue(countAfterFirstPersist > eventCountBeforeNonPersist, "Persisted poll must append IncidentEvent transitions")
+    _ = monitor.evaluateHealthAt(nowTs: t0 + 665.0, allowNotifications: false, persistState: true, telemetryProvider: mockProvider)
+    assertTrue((monitor.persistentState.incidentEventsByDrive[mockDrvKey]?.count ?? 0) == countAfterFirstPersist, "Second persisted poll with unchanged state must not duplicate transitions")
+
+    // 6. Retention (90 days) and per-drive cap (256 events)
+    var capEvents: [IncidentEvent] = [
+        IncidentEvent(timestamp: t0 - (91.0 * 86_400.0), category: .thermal, codes: ["TEMP_WARNING"], transition: .opened, severity: .warning),
+        IncidentEvent(timestamp: t0 - (92.0 * 86_400.0), category: .thermal, codes: ["TEMP_WARNING"], transition: .resolved, severity: .healthy)
+    ]
+    for i in 0..<270 {
+        capEvents.append(IncidentEvent(
+            timestamp: t0 + Double(i),
+            category: .connection,
+            codes: ["BUS_PHY_ERRORS"],
+            transition: (i % 2 == 0) ? .opened : .resolved,
+            severity: (i % 2 == 0) ? .warning : .healthy
+        ))
+    }
+    let pruned = IncidentEvent.pruneAndCap(capEvents, nowTs: t0 + 300.0)
+    assertTrue(pruned.count == 256, "Per-drive event timeline must cap at 256 (got \(pruned.count))")
+    assertTrue(pruned.allSatisfy { $0.timestamp >= t0 + 14.0 }, "Retention + cap must drop >90d and oldest events, keeping newest 256")
+
+    // 7. Build 19/20 backward compatibility, restart reload, and 3-way merge by stable event identity
+    let legacyStateJson = """
+    {"schemaVersion":2,"monitoredTarget":"/","drives":{},"knownDrives":{},"lastAlertTimestampByCode":{},"lastOverallSeverity":"HEALTHY","dailySummaryEnabled":true,"lastDailySummaryDate":""}
+    """.data(using: .utf8)!
+    let decodedLegacyState = try? JSONDecoder().decode(DiskPersistentState.self, from: legacyStateJson)
+    assertTrue(decodedLegacyState?.activeIncidentsByDrive.isEmpty == true && decodedLegacyState?.incidentEventsByDrive.isEmpty == true, "Legacy state JSON without incident keys must decode cleanly")
+
+    let legacySnapJson = """
+    {"timestamp":\(t0),"driveKey":"LEG1","productName":"OldSSD","bsdName":"disk1","serialNumber":"LEG1","overallSeverity":"HEALTHY","healthScore":100}
+    """.data(using: .utf8)!
+    let decodedLegacySnap = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: legacySnapJson)
+    assertTrue(decodedLegacySnap != nil && decodedLegacySnap?.incidents == nil, "Legacy snapshot JSON without incidents must decode with nil")
+
+    // Restart persistence round-trip
+    var savedRt: DiskPersistentState? = nil
+    _ = PersistentStateStore.saveState(st, lastSavedState: &savedRt, force: true)
+    let reloaded = PersistentStateStore.loadState()
+    assertTrue(reloaded.incidentEventsByDrive[driveA] == st.incidentEventsByDrive[driveA], "IncidentEvent timeline must persist across restart reload")
+    assertTrue(reloaded.activeIncidentsByDrive[driveA] == st.activeIncidentsByDrive[driveA], "Active incidents must persist across restart reload")
+
+    // 3-way merge by stable event identity (disjoint appends, dedup, pruning/removal preserved)
+    let eOld = IncidentEvent(timestamp: t0, category: .thermal, codes: ["TEMP_WARNING"], transition: .opened, severity: .warning)
+    let eDup = IncidentEvent(timestamp: t0 + 10, category: .media, codes: ["MEDIA_ERRORS"], transition: .opened, severity: .critical)
+    let eA = IncidentEvent(timestamp: t0 + 20, category: .connection, codes: ["BUS_PHY_ERRORS"], transition: .opened, severity: .warning)
+    let eB = IncidentEvent(timestamp: t0 + 30, category: .surface, codes: ["CANARY_IO_FAILED"], transition: .opened, severity: .critical)
+    let eOther = IncidentEvent(timestamp: t0 + 40, category: .capacity, codes: ["DISK_SPACE_WARNING"], transition: .opened, severity: .warning)
+
+    var baseMerge = DiskPersistentState()
+    baseMerge.incidentEventsByDrive[driveA] = [eOld, eDup]
+    var diskMerge = baseMerge
+    diskMerge.incidentEventsByDrive[driveA] = [eDup, eA] // removed eOld (pruned), added eA
+    var incMerge = baseMerge
+    incMerge.incidentEventsByDrive[driveA] = [eOld, eDup, eB] // kept eOld, added eB
+    incMerge.incidentEventsByDrive[driveB] = [eOther]
+
+    let merged3 = PersistentStateStore.mergeStates(onDisk: diskMerge, incoming: incMerge, base: baseMerge)
+    let mergedA = merged3.incidentEventsByDrive[driveA] ?? []
+    assertTrue(mergedA.map(\.id) == [eDup.id, eA.id, eB.id], "3-way merge must deduplicate by stable id, keep disjoint appends, and preserve removal of base eOld (got \(mergedA.map(\.id)))")
+    assertTrue(merged3.incidentEventsByDrive[driveB]?.map(\.id) == [eOther.id], "3-way merge must preserve disjoint drive timelines")
+
+    // 8. AlertCoordinator grouping after ack/snooze/cooldown across two drives with same codes & one snoozed member
+    let origCfg = ConfigManager.shared.currentConfig
+    defer { ConfigManager.shared.updateConfig { $0 = origCfg } }
+    let testRule = ActionRule(
+        id: "rule_snoozed_raw",
+        name: "Catch Raw USB Degraded",
+        isEnabled: true,
+        scope: .allDrives,
+        triggerMetric: .issueCode,
+        targetIssueCode: "USB_LINK_DEGRADED",
+        requiredConsecutivePolls: 1,
+        cooldownSeconds: 60,
+        actionType: .sendNotification,
+        dryRunOnly: true
+    )
+    ConfigManager.shared.updateConfig { cfg in
+        cfg.enableNativeNotifications = false
+        cfg.telegramBotToken = ""
+        cfg.webhookUrl = ""
+        cfg.alertScriptPath = ""
+        cfg.alertCooldownSeconds = 3600
+        cfg.enableActionRulesEngine = true
+        cfg.actionRules = [testRule]
+    }
+
+    let makeSnap = { (key: String, product: String, bsd: String) -> DiskHealthSnapshot in
+        let sData = """
+        {"timestamp":\(t0 + 1000),"driveKey":"\(key)","productName":"\(product)","bsdName":"\(bsd)","serialNumber":"\(key)","hardwareFound":true,"smartValid":true,"smartSourceType":1,"mediaErrors":3,"busResetCount":2,"overallSeverity":"CRITICAL","healthScore":40,"issues":[{"code":"BUS_PHY_ERRORS","severity":"WARNING","title":"Bus PHY Errors","detail":"resets"},{"code":"USB_LINK_DEGRADED","severity":"WARNING","title":"USB Link Degraded","detail":"480Mbps"},{"code":"MEDIA_ERRORS","severity":"CRITICAL","title":"NVMe Media Errors","detail":"3 errors"}]}
+        """.data(using: .utf8)!
+        return try! JSONDecoder().decode(DiskHealthSnapshot.self, from: sData)
+    }
+
+    let snapA = makeSnap(driveA, "IncDriveAlpha_\(UUID().uuidString.prefix(6))", "disk51")
+    let snapB = makeSnap(driveB, "IncDriveBravo_\(UUID().uuidString.prefix(6))", "disk52")
+    var hwAlert = DiskHardwareMetrics()
+    hwAlert.found = true
+    hwAlert.smartValid = true
+    hwAlert.smartSourceType = 1
+    hwAlert.mediaErrors = 3
+    hwAlert.busResetCount = 2
+
+    var alertState = DiskPersistentState()
+    alertState.dailySummaryEnabled = false
+    alertState.snoozedAlerts["\(driveA):USB_LINK_DEGRADED"] = t0 + 5000.0
+
+    let alertCfg = ConfigManager.shared.currentConfig
+    // Preview eligible filtering + grouped text on Drive A without mutating raw snapshot.issues
+    var previewStateA = alertState
+    let eligibleA = AlertCoordinator.filterEligibleIssues(snapshot: snapA, rawMetrics: hwAlert, driveKey: driveA, state: &previewStateA, cooldown: alertCfg.alertCooldownSeconds, nowTs: snapA.timestamp)
+    assertTrue(eligibleA.map(\.code).sorted() == ["BUS_PHY_ERRORS", "MEDIA_ERRORS"], "Drive A eligible issues must exclude snoozed USB_LINK_DEGRADED")
+    let groupedA = AlertCoordinator.composeGroupedNotification(driveKey: driveA, eligibleIssues: eligibleA, context: IncidentContext.from(snapshot: snapA))
+    assertTrue(groupedA.incidents.count == 2, "Drive A grouped notification must have 2 incidents")
+    assertTrue(groupedA.body.contains("BUS_PHY_ERRORS") && groupedA.body.contains("MEDIA_ERRORS") && !groupedA.body.contains("USB_LINK_DEGRADED"), "Drive A notification body must group eligible codes only and exclude snoozed member")
+    assertTrue(groupedA.htmlSection.contains("BUS_PHY_ERRORS") && groupedA.htmlSection.contains("MEDIA_ERRORS") && !groupedA.htmlSection.contains("USB_LINK_DEGRADED"), "Drive A HTML section must exclude snoozed member")
+
+    // Process Drive A and Drive B end-to-end
+    let plannedA = AlertCoordinator.shared.processAlertsAndDigestLocked(snapshot: snapA, rawMetrics: hwAlert, driveKey: driveA, state: &alertState, config: alertCfg)
+    let plannedB = AlertCoordinator.shared.processAlertsAndDigestLocked(snapshot: snapB, rawMetrics: hwAlert, driveKey: driveB, state: &alertState, config: alertCfg)
+
+    assertTrue(snapA.issues.count == 3 && snapA.issues.contains(where: { $0.code == "USB_LINK_DEGRADED" }), "Raw snapshot.issues must remain untouched")
+    assertTrue(alertState.lastAlertTimestampByCode["\(driveA):USB_LINK_DEGRADED"] == nil, "Snoozed member on Drive A must not record alert cooldown")
+    assertTrue(alertState.lastAlertTimestampByCode["\(driveA):BUS_PHY_ERRORS"] != nil && alertState.lastAlertTimestampByCode["\(driveA):MEDIA_ERRORS"] != nil, "Eligible codes on Drive A must record cooldown")
+    assertTrue(alertState.lastAlertTimestampByCode["\(driveB):USB_LINK_DEGRADED"] != nil && alertState.lastAlertTimestampByCode["\(driveB):BUS_PHY_ERRORS"] != nil && alertState.lastAlertTimestampByCode["\(driveB):MEDIA_ERRORS"] != nil, "Drive B must alert on all 3 codes including USB_LINK_DEGRADED")
+    assertTrue(plannedA.contains(where: { $0.rule.id == "rule_snoozed_raw" }), "Automation rule matching raw snoozed USB_LINK_DEGRADED must still trigger")
+    assertTrue(plannedB.contains(where: { $0.rule.id == "rule_snoozed_raw" }), "Automation rule must trigger for Drive B too")
+
+    let logText = (try? String(contentsOfFile: ConfigManager.shared.logFilePath, encoding: .utf8)) ?? ""
+    if let lineA = logText.components(separatedBy: "\n").last(where: { $0.contains(snapA.productName) }) {
+        assertTrue(lineA.contains("BUS_PHY_ERRORS") && lineA.contains("MEDIA_ERRORS") && !lineA.contains("USB_LINK_DEGRADED"), "Drive A alert log must reflect grouped eligible codes only: \(lineA)")
+    } else {
+        assertTrue(false, "Expected alert log line for Drive A")
+    }
+    if let lineB = logText.components(separatedBy: "\n").last(where: { $0.contains(snapB.productName) }) {
+        assertTrue(lineB.contains("BUS_PHY_ERRORS") && lineB.contains("USB_LINK_DEGRADED") && lineB.contains("MEDIA_ERRORS"), "Drive B alert log must include all 3 grouped eligible codes: \(lineB)")
+    } else {
+        assertTrue(false, "Expected alert log line for Drive B")
+    }
+
+    // Daily digest eligibility behavior must remain unchanged
+    var digestCheckState = DiskPersistentState()
+    digestCheckState.dailySummaryEnabled = true
+    digestCheckState.lastDailySummaryDate = ""
+    var digestCfg = DiskHealthConfig()
+    digestCfg.dailyDigestHour = 0
+    assertTrue(AlertCoordinator.shouldSendDailyDigest(state: digestCheckState, config: digestCfg, nowTs: t0), "Daily digest trigger behavior must remain unchanged")
+
+    print("  [OK] testMixedIncident verified")
 }

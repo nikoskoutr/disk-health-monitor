@@ -494,6 +494,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             title: observedCleanUnmount ? "Expected Drive Offline" : "Unexpected Drive Disconnect",
             detail: detail
         )
+        let incidents = DriveIncident.group(driveKey: record.driveKey, issues: [issue], context: nil)
         return DiskHealthSnapshot(
             timestamp: nowTs,
             formattedTime: formattedTime,
@@ -561,7 +562,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             lastVerifyOk: true,
             customDriveKey: record.driveKey,
             smartFreshness: .unavailable,
-            smartAgeSeconds: nil
+            smartAgeSeconds: nil,
+            incidents: incidents
         )
     }
 
@@ -1252,6 +1254,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     private func evaluatePreparedTargetLocked(
         prepared: PreparedTargetTelemetry,
         allowNotifications: Bool,
+        persistState: Bool,
         nowTs: TimeInterval,
         formattedTime: String,
         formattedShortTime: String,
@@ -1647,6 +1650,30 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         finalSnapshot.firstSeenTimestamp = driveState.firstSeenTimestamp
         finalSnapshot.mediaUUID = mediaUUID
         finalSnapshot.identityUnresolved = identityUnresolved
+        let incidentContext = IncidentContext.from(snapshot: finalSnapshot)
+        let groupedIncidents = DriveIncident.group(driveKey: driveKey, issues: issues, context: incidentContext)
+        finalSnapshot.incidents = groupedIncidents
+
+        if persistState && !identityUnresolved {
+            let resolutionEvidence = IncidentResolutionEvidence(
+                hardwareFound: hw.found,
+                smartFreshness: prepared.smartFreshness,
+                smartValid: hw.smartValid,
+                temperatureValid: hw.temperatureValid,
+                statsValid: hw.statsValid,
+                isMounted: fsMetrics.isMounted,
+                isControllerUnresponsive: prepared.isQuarantined,
+                inWakeGrace: inWakeGrace,
+                canaryStatus: prepared.canaryStatus
+            )
+            _ = IncidentTransitionEngine.applyPoll(
+                driveKey: driveKey,
+                incidents: groupedIncidents,
+                evidence: resolutionEvidence,
+                nowTs: nowTs,
+                state: &self.state
+            )
+        }
 
         if !identityUnresolved {
             let baselineHistory = TelemetryHistoryStore.shared.baselinePoints(for: driveKey, before: nowTs)
@@ -1772,6 +1799,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             evaluatePreparedTargetLocked(
                 prepared: prepared,
                 allowNotifications: allowNotifications,
+                persistState: persistState,
                 nowTs: nowTs,
                 formattedTime: formattedTime,
                 formattedShortTime: formattedShortTime,
@@ -1811,6 +1839,26 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                         observedCleanUnmount: observedClean
                     ) {
                         snapshots.append(missingSnap)
+                        if persistState {
+                            let offlineEvidence = IncidentResolutionEvidence(
+                                hardwareFound: false,
+                                smartFreshness: .unavailable,
+                                smartValid: false,
+                                temperatureValid: false,
+                                statsValid: false,
+                                isMounted: false,
+                                isControllerUnresponsive: false,
+                                inWakeGrace: false,
+                                canaryStatus: .disabled
+                            )
+                            _ = IncidentTransitionEngine.applyPoll(
+                                driveKey: knownKey,
+                                incidents: missingSnap.incidents ?? [],
+                                evidence: offlineEvidence,
+                                nowTs: nowTs,
+                                state: &self.state
+                            )
+                        }
                         if allowNotifications {
                             let planned = AlertCoordinator.shared.processAlertsAndDigestLocked(
                                 snapshot: missingSnap,

@@ -399,6 +399,133 @@ enum PersistentStateStore {
         return out
     }
 
+    private static func mergeIncidentEvents(
+        onDisk: [IncidentEvent],
+        incoming: [IncidentEvent],
+        base: [IncidentEvent]?
+    ) -> [IncidentEvent] {
+        if let base {
+            if incoming == base {
+                return IncidentEvent.pruneAndCap(onDisk)
+            }
+            if onDisk == base {
+                return IncidentEvent.pruneAndCap(incoming)
+            }
+            let baseIds = Set(base.map(\.id))
+            let diskIds = Set(onDisk.map(\.id))
+            let incIds = Set(incoming.map(\.id))
+            var combined: [IncidentEvent] = []
+            combined.reserveCapacity(onDisk.count + incoming.count)
+            for ev in incoming + onDisk {
+                if baseIds.contains(ev.id) && (!incIds.contains(ev.id) || !diskIds.contains(ev.id)) {
+                    continue
+                }
+                combined.append(ev)
+            }
+            return IncidentEvent.pruneAndCap(combined)
+        }
+        return IncidentEvent.pruneAndCap(onDisk + incoming)
+    }
+
+    private static func latestResolvedTimestamp(
+        events: [IncidentEvent],
+        category: IncidentCategory
+    ) -> TimeInterval? {
+        events
+            .filter { $0.category == category && $0.transition == .resolved }
+            .map(\.timestamp)
+            .max()
+    }
+
+    private static func mergeActiveIncidents(
+        onDisk: [String: ActiveIncidentState],
+        incoming: [String: ActiveIncidentState],
+        base: [String: ActiveIncidentState]?,
+        mergedEvents: [IncidentEvent]
+    ) -> [String: ActiveIncidentState] {
+        let allCats = Set(onDisk.keys).union(incoming.keys).union(base.map { Array($0.keys) } ?? [])
+        var out: [String: ActiveIncidentState] = [:]
+        for catKey in allCats {
+            let d = onDisk[catKey]
+            let i = incoming[catKey]
+            if let base {
+                let b = base[catKey]
+                if i == b {
+                    if let d { out[catKey] = d }
+                    continue
+                }
+                if d == b {
+                    if let i { out[catKey] = i }
+                    continue
+                }
+            }
+            switch (d, i) {
+            case let (disk?, inc?):
+                let useIncoming: Bool
+                if inc.lastChangedAt != disk.lastChangedAt {
+                    useIncoming = inc.lastChangedAt > disk.lastChangedAt
+                } else {
+                    useIncoming = inc.severity.rank >= disk.severity.rank
+                }
+                var winner = useIncoming ? inc : disk
+                winner.openedAt = min(disk.openedAt, inc.openedAt)
+                if inc.lastChangedAt == disk.lastChangedAt {
+                    winner.codes = Array(Set(disk.codes).union(inc.codes)).sorted()
+                }
+                out[catKey] = winner
+            case let (single?, nil), let (nil, single?):
+                if let resolvedAt = latestResolvedTimestamp(events: mergedEvents, category: single.category),
+                   resolvedAt >= single.lastChangedAt {
+                    continue
+                }
+                out[catKey] = single
+            case (nil, nil):
+                break
+            }
+        }
+        return out
+    }
+
+    private static func mergeIncidentState(
+        onDisk: DiskPersistentState,
+        incoming: DiskPersistentState,
+        base: DiskPersistentState?,
+        into merged: inout DiskPersistentState
+    ) {
+        let allEventKeys = Set(onDisk.incidentEventsByDrive.keys)
+            .union(incoming.incidentEventsByDrive.keys)
+            .union(base.map { Array($0.incidentEventsByDrive.keys) } ?? [])
+        var mergedEventsByDrive: [String: [IncidentEvent]] = [:]
+        for k in allEventKeys {
+            let events = mergeIncidentEvents(
+                onDisk: onDisk.incidentEventsByDrive[k] ?? [],
+                incoming: incoming.incidentEventsByDrive[k] ?? [],
+                base: base?.incidentEventsByDrive[k]
+            )
+            if !events.isEmpty {
+                mergedEventsByDrive[k] = events
+            }
+        }
+        merged.incidentEventsByDrive = mergedEventsByDrive
+
+        let allActiveKeys = Set(onDisk.activeIncidentsByDrive.keys)
+            .union(incoming.activeIncidentsByDrive.keys)
+            .union(base.map { Array($0.activeIncidentsByDrive.keys) } ?? [])
+        var mergedActiveByDrive: [String: [String: ActiveIncidentState]] = [:]
+        for k in allActiveKeys {
+            let active = mergeActiveIncidents(
+                onDisk: onDisk.activeIncidentsByDrive[k] ?? [:],
+                incoming: incoming.activeIncidentsByDrive[k] ?? [:],
+                base: base?.activeIncidentsByDrive[k],
+                mergedEvents: mergedEventsByDrive[k] ?? []
+            )
+            if !active.isEmpty {
+                mergedActiveByDrive[k] = active
+            }
+        }
+        merged.activeIncidentsByDrive = mergedActiveByDrive
+    }
+
     private static func mergeDisjointTwoWay(onDisk: DiskPersistentState, incoming: DiskPersistentState) -> DiskPersistentState {
         var merged = incoming
         if merged.monitoredTarget.isEmpty { merged.monitoredTarget = onDisk.monitoredTarget }
@@ -466,6 +593,7 @@ enum PersistentStateStore {
             }
             merged.recentActionExecutions = combined
         }
+        mergeIncidentState(onDisk: onDisk, incoming: incoming, base: nil, into: &merged)
         return merged
     }
 
@@ -649,6 +777,7 @@ enum PersistentStateStore {
             }
         }
         merged.recentActionExecutions = combined
+        mergeIncidentState(onDisk: onDisk, incoming: incoming, base: base, into: &merged)
         return merged
     }
 
@@ -915,5 +1044,6 @@ enum PersistentStateStore {
         }
         state.lastOverallSeverity = HealthSeverity.healthy.rawValue
         state.lastAlertTimestampByCode.removeAll()
+        state.activeIncidentsByDrive.removeAll()
     }
 }

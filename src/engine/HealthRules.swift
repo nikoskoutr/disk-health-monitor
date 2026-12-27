@@ -1206,3 +1206,237 @@ extension TrendAssessment {
         }
     }
 }
+
+// MARK: - Incident Grouping & Lifecycle Engine (v3.8)
+
+extension DriveIncident {
+    static func group(driveKey: String, issues: [HealthIssue]) -> [DriveIncident] {
+        group(driveKey: driveKey, issues: issues, context: nil)
+    }
+
+    static func group(driveKey: String, issues: [HealthIssue], context: IncidentContext?) -> [DriveIncident] {
+        guard !issues.isEmpty else { return [] }
+        var buckets: [IncidentCategory: [HealthIssue]] = [:]
+        for issue in issues {
+            let category = IncidentCategory.classify(code: issue.code)
+            buckets[category, default: []].append(issue)
+        }
+
+        let incidents: [DriveIncident] = buckets.map { category, members in
+            let sortedCodes = Array(Set(members.map(\.code))).sorted()
+            let maxSeverity = members.reduce(HealthSeverity.healthy) { best, issue in
+                issue.severity.rank > best.rank ? issue.severity : best
+            }
+            let codeList = sortedCodes.joined(separator: ", ")
+            let (summary, suggestions) = describeIncident(
+                category: category,
+                sortedCodes: sortedCodes,
+                codeList: codeList,
+                context: context
+            )
+            return DriveIncident(
+                id: "\(driveKey):\(category.rawValue)",
+                driveKey: driveKey,
+                category: category,
+                severity: maxSeverity,
+                codes: sortedCodes,
+                title: "\(category.displayLabel) Incident",
+                summary: summary,
+                suggestions: suggestions
+            )
+        }
+
+        return incidents.sorted { lhs, rhs in
+            if lhs.severity.rank != rhs.severity.rank {
+                return lhs.severity.rank > rhs.severity.rank
+            }
+            return lhs.category.rawValue < rhs.category.rawValue
+        }
+    }
+
+    private static func describeIncident(
+        category: IncidentCategory,
+        sortedCodes: [String],
+        codeList: String,
+        context: IncidentContext?
+    ) -> (summary: String, suggestions: [String]) {
+        switch category {
+        case .connection:
+            var suggestions: [String] = []
+            if let ctx = context, ctx.hasPowerBudgetWarning {
+                suggestions.append(
+                    "Verify enclosure power supply or use a powered hub (observed USB draw \(ctx.usbCurrentRequiredMa) mA exceeds \(ctx.usbCurrentAvailableMa) mA available)."
+                )
+            }
+            let hasLinkOrResetEvidence =
+                sortedCodes.contains("BUS_PHY_ERRORS") ||
+                sortedCodes.contains("USB_LINK_DEGRADED") ||
+                (context?.busResetCount ?? 0) > 0 ||
+                (context?.busErrorCount ?? 0) > 0
+            if hasLinkOrResetEvidence {
+                suggestions.append(
+                    "Consider testing a shorter certified cable or connecting directly to a host port."
+                )
+            }
+            let summary = "Grouped transport signals (\(codeList)). Possible causes include intermittent link instability, host controller stall, abrupt disconnect, sleep transition, or enclosure fault."
+            return (summary, suggestions)
+
+        case .media:
+            let summary = "Grouped media/SMART signals (\(codeList)). Possible causes include flash wear, unrecoverable read errors, controller-reported media degradation, or aging storage media."
+            let suggestions = ["Ensure backups are current and monitor for any further counter increases."]
+            return (summary, suggestions)
+
+        case .surface:
+            let summary = "Grouped surface/filesystem signals (\(codeList)). Possible causes include filesystem metadata corruption, unreadable sectors, mount disruption, or stalled I/O probes."
+            let suggestions = ["Run filesystem verification or a non-destructive surface scan once the volume is accessible."]
+            return (summary, suggestions)
+
+        case .thermal:
+            let summary = "Grouped thermal signals (\(codeList)). Possible causes include sustained heavy writes, restricted airflow, elevated ambient temperature, or host thermal pressure."
+            return (summary, [])
+
+        case .capacity:
+            let summary = "Grouped capacity signals (\(codeList)). Possible causes include large local files, APFS snapshots, or growing swap usage."
+            return (summary, [])
+
+        case .latency:
+            let summary = "Grouped latency signals (\(codeList)). Possible causes include heavy concurrent I/O, controller throttling, background indexing, or early media slowdown."
+            return (summary, [])
+
+        case .other:
+            let summary = "Grouped health signals (\(codeList)). Possible causes include configuration state, backup freshness, or unresolved device identity."
+            return (summary, [])
+        }
+    }
+}
+
+struct IncidentResolutionEvidence: Sendable {
+    var hardwareFound: Bool
+    var smartFreshness: SmartFreshness
+    var smartValid: Bool
+    var temperatureValid: Bool
+    var statsValid: Bool
+    var isMounted: Bool
+    var isControllerUnresponsive: Bool
+    var inWakeGrace: Bool
+    var canaryStatus: CanaryStatus = .ok
+
+    func canResolve(category: IncidentCategory, activeCodes: [String]) -> Bool {
+        guard hardwareFound, !isControllerUnresponsive, !inWakeGrace else {
+            return false
+        }
+        switch category {
+        case .connection:
+            return true
+        case .media:
+            return smartValid && smartFreshness == .live
+        case .surface:
+            guard isMounted else { return false }
+            let hasCanaryCode = activeCodes.contains("CANARY_IO_FAILED") || activeCodes.contains("CANARY_HIGH_LATENCY")
+            if hasCanaryCode {
+                return canaryStatus == .ok || canaryStatus == .fallbackReadDir
+            }
+            return true
+        case .thermal:
+            return smartFreshness != .cached && (temperatureValid || (smartValid && smartFreshness == .live))
+        case .capacity:
+            return isMounted
+        case .latency:
+            return statsValid
+        case .other:
+            return true
+        }
+    }
+}
+
+enum IncidentTransitionEngine {
+    @discardableResult
+    static func applyPoll(
+        driveKey: String,
+        incidents: [DriveIncident],
+        evidence: IncidentResolutionEvidence,
+        nowTs: TimeInterval,
+        state: inout DiskPersistentState
+    ) -> [IncidentEvent] {
+        guard !driveKey.isEmpty else { return [] }
+
+        var currentByCategory: [String: DriveIncident] = [:]
+        for inc in incidents {
+            currentByCategory[inc.category.rawValue] = inc
+        }
+
+        var active = state.activeIncidentsByDrive[driveKey] ?? [:]
+        var events = state.incidentEventsByDrive[driveKey] ?? []
+        var appended: [IncidentEvent] = []
+
+        for catKey in currentByCategory.keys.sorted() {
+            guard let inc = currentByCategory[catKey] else { continue }
+            if var existing = active[catKey] {
+                if existing.severity != inc.severity {
+                    let ev = IncidentEvent(
+                        timestamp: nowTs,
+                        category: inc.category,
+                        codes: inc.codes,
+                        transition: .severityChanged,
+                        severity: inc.severity
+                    )
+                    existing.severity = inc.severity
+                    existing.codes = inc.codes
+                    existing.lastChangedAt = nowTs
+                    events.append(ev)
+                    appended.append(ev)
+                } else {
+                    existing.codes = inc.codes
+                }
+                active[catKey] = existing
+            } else {
+                let ev = IncidentEvent(
+                    timestamp: nowTs,
+                    category: inc.category,
+                    codes: inc.codes,
+                    transition: .opened,
+                    severity: inc.severity
+                )
+                active[catKey] = ActiveIncidentState(
+                    category: inc.category,
+                    codes: inc.codes,
+                    severity: inc.severity,
+                    openedAt: nowTs,
+                    lastChangedAt: nowTs
+                )
+                events.append(ev)
+                appended.append(ev)
+            }
+        }
+
+        for catKey in active.keys.sorted() where currentByCategory[catKey] == nil {
+            guard let existing = active[catKey] else { continue }
+            guard evidence.canResolve(category: existing.category, activeCodes: existing.codes) else {
+                continue
+            }
+            let ev = IncidentEvent(
+                timestamp: nowTs,
+                category: existing.category,
+                codes: existing.codes,
+                transition: .resolved,
+                severity: .healthy
+            )
+            active.removeValue(forKey: catKey)
+            events.append(ev)
+            appended.append(ev)
+        }
+
+        let pruned = IncidentEvent.pruneAndCap(events, nowTs: nowTs)
+        if active.isEmpty {
+            state.activeIncidentsByDrive.removeValue(forKey: driveKey)
+        } else {
+            state.activeIncidentsByDrive[driveKey] = active
+        }
+        if pruned.isEmpty {
+            state.incidentEventsByDrive.removeValue(forKey: driveKey)
+        } else {
+            state.incidentEventsByDrive[driveKey] = pruned
+        }
+        return appended
+    }
+}

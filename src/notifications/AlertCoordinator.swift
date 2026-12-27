@@ -82,6 +82,82 @@ final class AlertCoordinator: @unchecked Sendable {
         }
     }
 
+    /// Filters per-drive issues by acknowledgement, snooze, and cooldown gates before grouping.
+    static func filterEligibleIssues(
+        snapshot: DiskHealthSnapshot,
+        rawMetrics hw: DiskHardwareMetrics,
+        driveKey: String,
+        state: inout DiskPersistentState,
+        cooldown: TimeInterval,
+        nowTs: TimeInterval
+    ) -> [HealthIssue] {
+        let prevAlertedMedia = state.getDriveState(key: driveKey).lastAlertedMediaErrors
+        let hasNewMediaErrorIncrement = hw.smartValid && hw.mediaErrors > 0 && (prevAlertedMedia == nil || hw.mediaErrors > prevAlertedMedia!)
+        var eligible: [HealthIssue] = []
+
+        for issue in snapshot.issues {
+            // Suppress repeat alerts for acknowledged permanent faults while at acknowledged count
+            if (issue.code == "MEDIA_ERRORS" || issue.code == "SURFACE_READ_ERRORS") &&
+                issue.severity == .warning &&
+                issue.detail.contains("Acknowledged") {
+                continue
+            }
+            // Suppress alerts while issue or drive is actively snoozed
+            if Self.isIssueSnoozed(driveKey: driveKey, issueCode: issue.code, in: state, nowTs: nowTs) {
+                continue
+            }
+            let scopedKey = "\(driveKey):\(issue.code)"
+            if let legacyTs = state.lastAlertTimestampByCode.removeValue(forKey: issue.code) {
+                if state.lastAlertTimestampByCode[scopedKey] == nil {
+                    state.lastAlertTimestampByCode[scopedKey] = legacyTs
+                }
+            }
+            let lastSent = state.lastAlertTimestampByCode[scopedKey] ?? 0
+            let forceMediaRealert = (issue.code == "MEDIA_ERRORS" && hasNewMediaErrorIncrement)
+            if forceMediaRealert || (nowTs - lastSent) >= cooldown {
+                eligible.append(issue)
+                state.lastAlertTimestampByCode[scopedKey] = nowTs
+            }
+        }
+        return eligible
+    }
+
+    /// Groups already-filtered eligible issues into incident notification text for log, native, and HTML channels.
+    static func composeGroupedNotification(
+        driveKey: String,
+        eligibleIssues: [HealthIssue],
+        context: IncidentContext?
+    ) -> (incidents: [DriveIncident], body: String, htmlSection: String, logSummary: String) {
+        let incidents = DriveIncident.group(driveKey: driveKey, issues: eligibleIssues, context: context)
+        guard !incidents.isEmpty else {
+            return ([], "", "", "")
+        }
+
+        let logSummary = incidents.map { incident in
+            "\(incident.title) [\(incident.codes.joined(separator: ", "))]"
+        }.joined(separator: "; ")
+
+        let bodyLines = incidents.map { incident -> String in
+            let header = "• \(incident.title) [\(incident.severity.rawValue)] (\(incident.codes.joined(separator: ", "))): \(incident.summary)"
+            if incident.suggestions.isEmpty {
+                return header
+            }
+            return "\(header) \(incident.suggestions.joined(separator: " "))"
+        }
+
+        let esc = TelegramNotifier.shared.escapeHTML
+        var htmlLines: [String] = ["🧩 <b>Grouped Eligible Incidents:</b>"]
+        for incident in incidents {
+            let codesText = esc(incident.codes.joined(separator: ", "))
+            htmlLines.append("  \(incident.severity.emoji) <b>\(esc(incident.title))</b> (<code>\(codesText)</code>): \(esc(incident.summary))")
+            for suggestion in incident.suggestions {
+                htmlLines.append("     ↳ \(esc(suggestion))")
+            }
+        }
+
+        return (incidents, bodyLines.joined(separator: "\n"), htmlLines.joined(separator: "\n"), logSummary)
+    }
+
     /// Evaluates alert hysteresis, dispatches multi-channel notifications, plans declarative automation rules
     /// (returned to caller for execution outside `engineLock`), and schedules the daily digest for one drive.
     @discardableResult
@@ -95,6 +171,7 @@ final class AlertCoordinator: @unchecked Sendable {
         let nowTs = snapshot.timestamp
         let cooldown = cfg.alertCooldownSeconds
         var shouldSendAlert = false
+        var eligibleIssues: [HealthIssue] = []
         var deferSeverityUpdateForHysteresis = false
         let group = self.notificationGroup
 
@@ -112,33 +189,15 @@ final class AlertCoordinator: @unchecked Sendable {
             if isPurelyTransientSpike && currentUnhealthyPolls < 2 {
                 deferSeverityUpdateForHysteresis = true
             } else {
-                let prevAlertedMedia = state.getDriveState(key: driveKey).lastAlertedMediaErrors
-                let hasNewMediaErrorIncrement = hw.smartValid && hw.mediaErrors > 0 && (prevAlertedMedia == nil || hw.mediaErrors > prevAlertedMedia!)
-
-                for issue in snapshot.issues {
-                    // Suppress repeat alerts for acknowledged permanent faults while at acknowledged count
-                    if (issue.code == "MEDIA_ERRORS" || issue.code == "SURFACE_READ_ERRORS") &&
-                        issue.severity == .warning &&
-                        issue.detail.contains("Acknowledged") {
-                        continue
-                    }
-                    // Suppress alerts while issue or drive is actively snoozed
-                    if Self.isIssueSnoozed(driveKey: driveKey, issueCode: issue.code, in: state, nowTs: nowTs) {
-                        continue
-                    }
-                    let scopedKey = "\(driveKey):\(issue.code)"
-                    if let legacyTs = state.lastAlertTimestampByCode.removeValue(forKey: issue.code) {
-                        if state.lastAlertTimestampByCode[scopedKey] == nil {
-                            state.lastAlertTimestampByCode[scopedKey] = legacyTs
-                        }
-                    }
-                    let lastSent = state.lastAlertTimestampByCode[scopedKey] ?? 0
-                    let forceMediaRealert = (issue.code == "MEDIA_ERRORS" && hasNewMediaErrorIncrement)
-                    if forceMediaRealert || (nowTs - lastSent) >= cooldown {
-                        shouldSendAlert = true
-                        state.lastAlertTimestampByCode[scopedKey] = nowTs
-                    }
-                }
+                eligibleIssues = Self.filterEligibleIssues(
+                    snapshot: snapshot,
+                    rawMetrics: hw,
+                    driveKey: driveKey,
+                    state: &state,
+                    cooldown: cooldown,
+                    nowTs: nowTs
+                )
+                shouldSendAlert = !eligibleIssues.isEmpty
             }
         }
 
@@ -147,7 +206,14 @@ final class AlertCoordinator: @unchecked Sendable {
                 ? "\(snapshot.productName) CRITICAL HEALTH ALERT"
                 : "\(snapshot.productName) HEALTH WARNING"
 
-            ConfigManager.shared.log("Alert triggered: \(alertTitle) — \(snapshot.issues.map { $0.title }.joined(separator: ", "))")
+            let grouped = Self.composeGroupedNotification(
+                driveKey: driveKey,
+                eligibleIssues: eligibleIssues,
+                context: IncidentContext.from(snapshot: snapshot)
+            )
+            let primaryIssueCode = grouped.incidents.first?.codes.first ?? eligibleIssues.first?.code ?? "HEALTH_ALERT"
+
+            ConfigManager.shared.log("Alert triggered: \(alertTitle) — \(grouped.logSummary)")
 
             if cfg.enableCriticalSoundAlert && snapshot.overallSeverity == .critical && MacOSNotifier.hasValidAppBundle {
                 DispatchQueue.main.async {
@@ -156,49 +222,48 @@ final class AlertCoordinator: @unchecked Sendable {
             }
 
             if cfg.enableNativeNotifications {
-                let body = snapshot.issues.map { "• \($0.title)" }.joined(separator: "\n")
                 group.enter()
                 MacOSNotifier.shared.postNotification(
                     title: alertTitle,
                     subtitle: "Score: \(snapshot.healthScore)/100 (\(snapshot.overallSeverity.rawValue))",
-                    body: body,
+                    body: grouped.body,
                     identifier: "disk-health-alert-\(driveKey)",
                     isCritical: snapshot.overallSeverity == .critical,
                     playSound: true,
                     driveKey: driveKey,
-                    issueCode: snapshot.issues.first?.code
+                    issueCode: primaryIssueCode
                 ) {
                     group.leave()
                 }
             }
 
-            // Advance persistent baselines so user is not repeatedly alerted for the same historical event
-            if snapshot.issues.contains(where: { $0.code == "NEW_UNSAFE_SHUTDOWN" }) && hw.smartValid {
+            // Advance persistent baselines only for eligible alerting issues so snoozed/suppressed events are not silenced
+            if eligibleIssues.contains(where: { $0.code == "NEW_UNSAFE_SHUTDOWN" }) && hw.smartValid {
                 state.updateDriveState(key: driveKey) { $0.baselineUnsafeShutdowns = hw.unsafeShutdowns }
             }
-            if snapshot.issues.contains(where: { $0.code == "ERROR_LOG_INCREASED" }) && hw.smartValid {
+            if eligibleIssues.contains(where: { $0.code == "ERROR_LOG_INCREASED" }) && hw.smartValid {
                 state.updateDriveState(key: driveKey) { $0.baselineErrorLogEntries = hw.errorInfoLogEntries }
             }
-            if snapshot.issues.contains(where: { $0.code == "IO_DRIVER_RETRIES" }) && hw.statsValid {
+            if eligibleIssues.contains(where: { $0.code == "IO_DRIVER_RETRIES" }) && hw.statsValid {
                 state.updateDriveState(key: driveKey) {
                     $0.baselineIoReadRetries = hw.retriesRead
                     $0.baselineIoWriteRetries = hw.retriesWritten
                 }
             }
-            if snapshot.issues.contains(where: { $0.code == "IO_DRIVER_ERRORS" }) && hw.statsValid {
+            if eligibleIssues.contains(where: { $0.code == "IO_DRIVER_ERRORS" }) && hw.statsValid {
                 state.updateDriveState(key: driveKey) {
                     $0.baselineIoReadErrors = hw.errorsRead
                     $0.baselineIoWriteErrors = hw.errorsWritten
                 }
             }
-            if snapshot.issues.contains(where: { $0.code == "MEDIA_ERRORS" }) && hw.smartValid {
+            if eligibleIssues.contains(where: { $0.code == "MEDIA_ERRORS" }) && hw.smartValid {
                 // Never advance baselineMediaErrors to silence permanent NAND media errors;
                 // only record lastAlertedMediaErrors to detect future increments.
                 state.updateDriveState(key: driveKey) {
                     $0.lastAlertedMediaErrors = hw.mediaErrors
                 }
             }
-            if snapshot.issues.contains(where: { $0.code == "BUS_PHY_ERRORS" }) && hw.found {
+            if eligibleIssues.contains(where: { $0.code == "BUS_PHY_ERRORS" }) && hw.found {
                 state.updateDriveState(key: driveKey) {
                     $0.baselineBusErrors = hw.busErrorCount
                     $0.baselineBusResets = hw.busResetCount
@@ -209,8 +274,8 @@ final class AlertCoordinator: @unchecked Sendable {
                 $0.lastNotifiedSeverity = snapshot.overallSeverity.rawValue
             }
 
-            let primaryIssueCode = snapshot.issues.first?.code ?? "HEALTH_ALERT"
-            let htmlMsg = TelegramNotifier.shared.formatReportHTML(snapshot: snapshot, title: alertTitle)
+            let baseHtmlMsg = TelegramNotifier.shared.formatReportHTML(snapshot: snapshot, title: alertTitle)
+            let htmlMsg = grouped.htmlSection.isEmpty ? baseHtmlMsg : "\(baseHtmlMsg)\n\n\(grouped.htmlSection)"
             let snapData = try? JSONEncoder().encode(snapshot)
 
             // Telegram dispatch with per-channel outbox fallback (including locked Keychain deferral)

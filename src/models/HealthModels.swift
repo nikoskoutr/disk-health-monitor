@@ -92,6 +92,178 @@ struct HealthIssue: Codable, Identifiable, Sendable, Equatable {
     let detail: String
 }
 
+// MARK: - Incident Grouping & Lifecycle Models (v3.8)
+
+enum IncidentCategory: String, Codable, Sendable, Equatable, CaseIterable {
+    case connection
+    case media
+    case surface
+    case thermal
+    case capacity
+    case latency
+    case other
+
+    var displayLabel: String {
+        switch self {
+        case .connection: return "Connection / Transport"
+        case .media: return "Media / Flash Integrity"
+        case .surface: return "Surface / Filesystem"
+        case .thermal: return "Thermal"
+        case .capacity: return "Capacity / Space"
+        case .latency: return "I/O Latency"
+        case .other: return "General Health"
+        }
+    }
+
+    static func classify(code: String) -> IncidentCategory {
+        switch code {
+        case "BUS_PHY_ERRORS",
+             "USB_LINK_DEGRADED",
+             "IO_DRIVER_RETRIES",
+             "IO_DRIVER_ERRORS",
+             "IO_CONTROLLER_UNRESPONSIVE",
+             "NEW_UNSAFE_SHUTDOWN",
+             "HW_DISCONNECTED":
+            return .connection
+        case "MEDIA_ERRORS",
+             "SMART_CRITICAL_WARNING",
+             "SPARE_CRITICAL",
+             "SPARE_WARNING",
+             "WEAR_CRITICAL",
+             "WEAR_WARNING",
+             "ERROR_LOG_INCREASED",
+             "ATA_SMART_FAILED",
+             "ATA_PENDING_UNCORRECTABLE",
+             "ATA_REALLOCATED_SECTORS":
+            return .media
+        case "SURFACE_READ_ERRORS",
+             "CANARY_IO_FAILED",
+             "CANARY_HIGH_LATENCY",
+             "VOLUME_UNMOUNTED",
+             "VOLUME_READONLY",
+             "REQUIRED_PATH_MISSING",
+             "VOLUME_VERIFY_FAILED":
+            return .surface
+        case "TEMP_CRITICAL",
+             "TEMP_WARNING",
+             "TEMP_RAPID_RISE",
+             "HOST_THERMAL_CRITICAL":
+            return .thermal
+        case "DISK_SPACE_CRITICAL",
+             "DISK_SPACE_WARNING",
+             "APFS_SWAP_PRESSURE":
+            return .capacity
+        case "IO_LATENCY_CRITICAL",
+             "IO_LATENCY_WARNING":
+            return .latency
+        default:
+            return .other
+        }
+    }
+}
+
+struct IncidentContext: Codable, Sendable, Equatable {
+    var usbCurrentAvailableMa: UInt32 = 0
+    var usbCurrentRequiredMa: UInt32 = 0
+    var linkSpeedBps: UInt64 = 0
+    var interconnectType: String = ""
+    var busErrorCount: UInt32 = 0
+    var busResetCount: UInt32 = 0
+
+    var hasPowerBudgetWarning: Bool {
+        usbCurrentAvailableMa > 0 && usbCurrentRequiredMa > 0 && usbCurrentRequiredMa > usbCurrentAvailableMa
+    }
+
+    static func from(snapshot: DiskHealthSnapshot) -> IncidentContext {
+        IncidentContext(
+            usbCurrentAvailableMa: snapshot.usbCurrentAvailableMa,
+            usbCurrentRequiredMa: snapshot.usbCurrentRequiredMa,
+            linkSpeedBps: snapshot.linkSpeedBps,
+            interconnectType: snapshot.interconnectType,
+            busErrorCount: snapshot.busErrorCount,
+            busResetCount: snapshot.busResetCount
+        )
+    }
+}
+
+struct DriveIncident: Codable, Sendable, Equatable, Identifiable {
+    let id: String
+    let driveKey: String
+    let category: IncidentCategory
+    let severity: HealthSeverity
+    let codes: [String]
+    let title: String
+    let summary: String
+    let suggestions: [String]
+}
+
+enum IncidentTransitionKind: String, Codable, Sendable, Equatable {
+    case opened
+    case severityChanged
+    case resolved
+}
+
+struct ActiveIncidentState: Codable, Sendable, Equatable {
+    var category: IncidentCategory
+    var codes: [String]
+    var severity: HealthSeverity
+    var openedAt: TimeInterval
+    var lastChangedAt: TimeInterval
+}
+
+struct IncidentEvent: Codable, Sendable, Equatable, Identifiable {
+    static let retentionSeconds: TimeInterval = 90.0 * 86_400.0
+    static let maxEventsPerDrive = 256
+
+    let id: String
+    let timestamp: TimeInterval
+    let category: IncidentCategory
+    let codes: [String]
+    let transition: IncidentTransitionKind
+    let severity: HealthSeverity
+
+    init(
+        timestamp: TimeInterval,
+        category: IncidentCategory,
+        codes: [String],
+        transition: IncidentTransitionKind,
+        severity: HealthSeverity
+    ) {
+        let sortedCodes = Array(Set(codes)).sorted()
+        let safeTs = timestamp.isFinite ? timestamp : 0.0
+        let tsMs = Int64((safeTs * 1000.0).rounded())
+        self.id = "\(category.rawValue)|\(transition.rawValue)|\(severity.rawValue)|\(sortedCodes.joined(separator: ","))|\(tsMs)"
+        self.timestamp = safeTs
+        self.category = category
+        self.codes = sortedCodes
+        self.transition = transition
+        self.severity = severity
+    }
+
+    static func pruneAndCap(_ events: [IncidentEvent], nowTs: TimeInterval? = nil) -> [IncidentEvent] {
+        guard !events.isEmpty else { return [] }
+        let refNow = nowTs ?? events.map(\.timestamp).max() ?? 0.0
+        let cutoff = refNow - retentionSeconds
+        var byId: [String: IncidentEvent] = [:]
+        byId.reserveCapacity(events.count)
+        for ev in events where ev.timestamp.isFinite && ev.timestamp >= cutoff {
+            if byId[ev.id] == nil {
+                byId[ev.id] = ev
+            }
+        }
+        let sorted = byId.values.sorted { lhs, rhs in
+            if lhs.timestamp != rhs.timestamp {
+                return lhs.timestamp < rhs.timestamp
+            }
+            return lhs.id < rhs.id
+        }
+        if sorted.count <= maxEventsPerDrive {
+            return sorted
+        }
+        return Array(sorted.suffix(maxEventsPerDrive))
+    }
+}
+
 // MARK: - Sustained Change Trend Models (v3.8)
 
 enum TrendState: String, Codable, Sendable, Equatable {
@@ -564,6 +736,8 @@ struct DiskPersistentState: Codable, Sendable, Equatable {
     var recentActionExecutions: [ActionExecutionRecord] = []
     var acknowledgedFaults: [String: UInt64] = [:]
     var snoozedAlerts: [String: TimeInterval] = [:]
+    var activeIncidentsByDrive: [String: [String: ActiveIncidentState]] = [:]
+    var incidentEventsByDrive: [String: [IncidentEvent]] = [:]
 
     init() {}
 
@@ -572,6 +746,7 @@ struct DiskPersistentState: Codable, Sendable, Equatable {
         case lastOverallSeverity, dailySummaryEnabled, lastDailySummaryDate
         case lastRuleFiredTimestampById, consecutiveRuleMatchPollsById, recentActionExecutions
         case acknowledgedFaults, snoozedAlerts
+        case activeIncidentsByDrive, incidentEventsByDrive
     }
 
     init(from decoder: Decoder) throws {
@@ -590,6 +765,8 @@ struct DiskPersistentState: Codable, Sendable, Equatable {
         recentActionExecutions = try c.decodeIfPresent([ActionExecutionRecord].self, forKey: .recentActionExecutions) ?? def.recentActionExecutions
         acknowledgedFaults = try c.decodeIfPresent([String: UInt64].self, forKey: .acknowledgedFaults) ?? def.acknowledgedFaults
         snoozedAlerts = try c.decodeIfPresent([String: TimeInterval].self, forKey: .snoozedAlerts) ?? def.snoozedAlerts
+        activeIncidentsByDrive = try c.decodeIfPresent([String: [String: ActiveIncidentState]].self, forKey: .activeIncidentsByDrive) ?? def.activeIncidentsByDrive
+        incidentEventsByDrive = try c.decodeIfPresent([String: [IncidentEvent]].self, forKey: .incidentEventsByDrive) ?? def.incidentEventsByDrive
     }
 
     func getDriveState(key: String, bsdName: String = "", serial: String = "") -> DriveBaselineState {
@@ -734,6 +911,9 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
     // Qualified Endurance Forecast from Measured Wear History (v3.8)
     var wearForecast: WearForecast? = nil
 
+    // Grouped Per-Drive Health Incidents (v3.8)
+    var incidents: [DriveIncident]? = nil
+
     init(
         timestamp: TimeInterval,
         formattedTime: String,
@@ -820,7 +1000,8 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         p95WriteLatencyMs: Double = 0.0,
         p95TemperatureCelsius: Int = 0,
         trendAssessment: TrendAssessment? = nil,
-        wearForecast: WearForecast? = nil
+        wearForecast: WearForecast? = nil,
+        incidents: [DriveIncident]? = nil
     ) {
         self.timestamp = timestamp
         self.formattedTime = formattedTime
@@ -908,6 +1089,7 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         self.p95TemperatureCelsius = p95TemperatureCelsius
         self.trendAssessment = trendAssessment
         self.wearForecast = wearForecast
+        self.incidents = incidents
     }
 
     init(from decoder: Decoder) throws {
@@ -1019,6 +1201,7 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         firstSeenTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .firstSeenTimestamp) ?? 0
         trendAssessment = try c.decodeIfPresent(TrendAssessment.self, forKey: .trendAssessment)
         wearForecast = try c.decodeIfPresent(WearForecast.self, forKey: .wearForecast)
+        incidents = try c.decodeIfPresent([DriveIncident].self, forKey: .incidents)
     }
 
     var isWearForecastSupported: Bool {
