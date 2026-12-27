@@ -3071,6 +3071,23 @@ func runHealthRulesTests() {
         mock.hardwareMetricsByQuery[mount81] = failedHw
         let afterWake = monitor.evaluateHealthAt(nowTs: baseTs + 202.0, uptimeNs: baseNs + 202 * secNs, telemetryProvider: mock)
         assertTrue(!afterWake.smartValid && afterWake.smartFreshness == .unavailable && afterWake.smartAgeSeconds == nil, "Wake must invalidate Swift SMART recovery cache")
+
+        // 81e-2. Pre-wake bridge-cached input must be rejected (no stale temp, no origin seeding)
+        var preWakeBridgeHw = liveHw
+        preWakeBridgeHw.smartFromCache = true
+        preWakeBridgeHw.smartReadUptimeNs = baseNs + 200 * secNs
+        preWakeBridgeHw.smartSampleAgeNs = 2 * secNs
+        preWakeBridgeHw.percentageUsed = 12
+        preWakeBridgeHw.mediaErrors = 3
+        mock.allDevices = [preWakeBridgeHw]
+        mock.hardwareMetricsByQuery[mount81] = preWakeBridgeHw
+        let preWakeBridgeSnap = monitor.evaluateHealthAt(nowTs: baseTs + 202.0, uptimeNs: baseNs + 202 * secNs, telemetryProvider: mock)
+        assertTrue(!preWakeBridgeSnap.smartValid && preWakeBridgeSnap.smartFreshness == .unavailable && preWakeBridgeSnap.smartAgeSeconds == nil, "Pre-wake bridge-cached input must report unavailable")
+        assertTrue(!preWakeBridgeSnap.hasTemperature && preWakeBridgeSnap.temperatureCelsius == 0 && preWakeBridgeSnap.percentageUsed == 0 && preWakeBridgeSnap.mediaErrors == 0, "Pre-wake bridge-cached invalidation must clear temperature and SMART payload fields")
+        mock.allDevices = [failedHw]
+        mock.hardwareMetricsByQuery[mount81] = failedHw
+        let afterPreWakeFail = monitor.evaluateHealthAt(nowTs: baseTs + 203.0, uptimeNs: baseNs + 203 * secNs, telemetryProvider: mock)
+        assertTrue(!afterPreWakeFail.smartValid && afterPreWakeFail.smartFreshness == .unavailable, "Rejected pre-wake bridge-cached sample must not seed Swift recovery origin")
         // Note: lastWakeTime is now baseTs + 201.0, so subsequent tests (81f/81g) start at baseTs + 300.0+.
 
         // 81f. Identity change invalidation (mediaUUID, serial, bsdName)
@@ -3119,10 +3136,26 @@ func runHealthRulesTests() {
         reversedBridgeHw.smartFromCache = true
         reversedBridgeHw.smartReadUptimeNs = baseNs + 450 * secNs
         reversedBridgeHw.smartSampleAgeNs = 0
+        reversedBridgeHw.percentageUsed = 9
+        reversedBridgeHw.mediaErrors = 2
         mock.allDevices = [reversedBridgeHw]
         mock.hardwareMetricsByQuery[mount81] = reversedBridgeHw
         let reversedBridgeSnap = monitor.evaluateHealthAt(nowTs: baseTs + 440.0, uptimeNs: baseNs + 440 * secNs, telemetryProvider: mock)
         assertTrue(!reversedBridgeSnap.smartValid && reversedBridgeSnap.smartFreshness == .unavailable && reversedBridgeSnap.smartAgeSeconds == nil, "Reversed uptime clock on bridge cache must report unavailable")
+        assertTrue(!reversedBridgeSnap.hasTemperature && reversedBridgeSnap.temperatureCelsius == 0 && reversedBridgeSnap.percentageUsed == 0 && reversedBridgeSnap.mediaErrors == 0, "Reversed-clock bridge cache invalidation must clear temperature and SMART payload fields")
+
+        // 81g-2. >= 60s bridge-cache expiry must clear stale temperature and SMART fields
+        var expiredBridgeHw = liveHw
+        expiredBridgeHw.smartFromCache = true
+        expiredBridgeHw.smartReadUptimeNs = baseNs + 400 * secNs
+        expiredBridgeHw.smartSampleAgeNs = 60 * secNs
+        expiredBridgeHw.percentageUsed = 15
+        expiredBridgeHw.mediaErrors = 4
+        mock.allDevices = [expiredBridgeHw]
+        mock.hardwareMetricsByQuery[mount81] = expiredBridgeHw
+        let expiredBridgeSnap = monitor.evaluateHealthAt(nowTs: baseTs + 460.0, uptimeNs: baseNs + 460 * secNs, telemetryProvider: mock)
+        assertTrue(!expiredBridgeSnap.smartValid && expiredBridgeSnap.smartFreshness == .unavailable && expiredBridgeSnap.smartAgeSeconds == nil, "Expired >=60s bridge cache must report unavailable")
+        assertTrue(!expiredBridgeSnap.hasTemperature && expiredBridgeSnap.temperatureCelsius == 0 && expiredBridgeSnap.percentageUsed == 0 && expiredBridgeSnap.mediaErrors == 0, "Expired >=60s bridge cache must clear temperature and SMART payload fields")
 
         // 81h. Independent Apple Silicon HID temperature remains visible when SMART is unavailable
         var hidOnlyHw = failedHw
@@ -3146,9 +3179,12 @@ func runHealthRulesTests() {
         assertTrue(decodedBuild19?.smartAgeSeconds == nil, "Old Build 19 snapshot must decode with smartAgeSeconds == nil")
 
         // 81j. OpenMetrics emits disk_smart_age_seconds when known, omits when unknown/unavailable, preserves disk_smart_valid
-        mock.allDevices = [cached1Hw]
-        mock.hardwareMetricsByQuery[mount81] = cached1Hw
-        _ = monitor.evaluateHealthAt(nowTs: baseTs + 101.0, uptimeNs: baseNs + 101 * secNs, telemetryProvider: mock)
+        var postWakeCachedHw = cached1Hw
+        postWakeCachedHw.smartReadUptimeNs = baseNs + 550 * secNs
+        postWakeCachedHw.smartSampleAgeNs = 1 * secNs
+        mock.allDevices = [postWakeCachedHw]
+        mock.hardwareMetricsByQuery[mount81] = postWakeCachedHw
+        _ = monitor.evaluateHealthAt(nowTs: baseTs + 551.0, uptimeNs: baseNs + 551 * secNs, telemetryProvider: mock)
         let metricsKnown = OpenMetricsServer.shared.generatePrometheusMetrics()
         assertTrue(metricsKnown.contains("disk_smart_valid{"), "OpenMetrics must keep disk_smart_valid")
         assertTrue(metricsKnown.contains("disk_smart_age_seconds{") && metricsKnown.contains("1.000"), "OpenMetrics must emit disk_smart_age_seconds when known")
@@ -3171,9 +3207,9 @@ func runHealthRulesTests() {
         assertTrue(decodedUnknownDict?["smartAgeSeconds"] == nil, "JSON must omit smartAgeSeconds when unknown")
 
         // 81l. /status.json redaction preserves smartFreshness & smartAgeSeconds
-        mock.allDevices = [cached1Hw]
-        mock.hardwareMetricsByQuery[mount81] = cached1Hw
-        _ = monitor.evaluateHealthAt(nowTs: baseTs + 101.0, uptimeNs: baseNs + 101 * secNs, telemetryProvider: mock)
+        mock.allDevices = [postWakeCachedHw]
+        mock.hardwareMetricsByQuery[mount81] = postWakeCachedHw
+        _ = monitor.evaluateHealthAt(nowTs: baseTs + 551.0, uptimeNs: baseNs + 551 * secNs, telemetryProvider: mock)
         cfgMgr.updateConfig { cfg in cfg.redactSerialsInExternalAlerts = true }
         let redactedResp = OpenMetricsServer.shared.routeRequest("GET /status.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
         assertTrue(redactedResp.contains("\"smartFreshness\" : \"cached\"") && redactedResp.contains("\"smartAgeSeconds\" : 1"), "Redacted /status.json must preserve smartFreshness and smartAgeSeconds")

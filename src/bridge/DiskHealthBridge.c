@@ -98,6 +98,39 @@ typedef struct {
 
 static uint64_t sSmartCacheGeneration = 0;
 
+static void clearSmartPayloadFields(DiskHardwareMetrics *dst) {
+    if (!dst) return;
+    dst->smartValid = false;
+    dst->smartSourceType = 0;
+    dst->smartFromCache = false;
+    dst->smartReadUptimeNs = 0;
+    dst->smartSampleAgeNs = 0;
+    dst->criticalWarning = 0;
+    dst->temperatureValid = false;
+    dst->temperatureCelsius = 0;
+    dst->temperatureKelvin = 0;
+    dst->warningTempThresholdC = 0;
+    dst->criticalTempThresholdC = 0;
+    dst->availableSpare = 0;
+    dst->availableSpareThreshold = 0;
+    dst->percentageUsed = 0;
+    dst->dataUnitsRead = 0;
+    dst->dataUnitsWritten = 0;
+    dst->hostReadCommands = 0;
+    dst->hostWriteCommands = 0;
+    dst->controllerBusyTime = 0;
+    dst->powerCycles = 0;
+    dst->powerOnHours = 0;
+    dst->unsafeShutdowns = 0;
+    dst->mediaErrors = 0;
+    dst->errorInfoLogEntries = 0;
+    dst->ataReallocatedSectors = 0;
+    dst->ataPendingSectors = 0;
+    dst->ataUncorrectableSectors = 0;
+    dst->ataThresholdExceeded = false;
+    dst->protocolType[0] = '\0';
+}
+
 static void clearSmartCacheEntryLocked(StaticDeviceCacheEntry *entry) {
     if (!entry) return;
     entry->hasValidSmartCache = false;
@@ -1335,11 +1368,7 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
                 }
                 pthread_mutex_unlock(&sStaticCacheMutex);
                 if (invalidatedDuringRead) {
-                    outMetrics->smartValid = false;
-                    outMetrics->smartFromCache = false;
-                    outMetrics->smartReadUptimeNs = 0;
-                    outMetrics->smartSampleAgeNs = 0;
-                    outMetrics->smartSourceType = 0;
+                    clearSmartPayloadFields(outMetrics);
                 }
             }
             pthread_mutex_unlock(&sSmartClientMutex);

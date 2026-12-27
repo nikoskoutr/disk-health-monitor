@@ -549,6 +549,40 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
     // MARK: - Phase A Unlocked Telemetry Collection
 
+    private static func clearSmartPayloadFields(_ hw: inout DiskHardwareMetrics) {
+        hw.smartValid = false
+        hw.smartSourceType = 0
+        hw.smartFromCache = false
+        hw.smartReadUptimeNs = 0
+        hw.smartSampleAgeNs = 0
+        hw.criticalWarning = 0
+        hw.temperatureValid = false
+        hw.temperatureCelsius = 0
+        hw.temperatureKelvin = 0
+        hw.warningTempThresholdC = 0
+        hw.criticalTempThresholdC = 0
+        hw.availableSpare = 0
+        hw.availableSpareThreshold = 0
+        hw.percentageUsed = 0
+        hw.dataUnitsRead = 0
+        hw.dataUnitsWritten = 0
+        hw.hostReadCommands = 0
+        hw.hostWriteCommands = 0
+        hw.controllerBusyTime = 0
+        hw.powerCycles = 0
+        hw.powerOnHours = 0
+        hw.unsafeShutdowns = 0
+        hw.mediaErrors = 0
+        hw.errorInfoLogEntries = 0
+        hw.ataReallocatedSectors = 0
+        hw.ataPendingSectors = 0
+        hw.ataUncorrectableSectors = 0
+        hw.ataThresholdExceeded = false
+        _ = withUnsafeMutableBytes(of: &hw.protocolType) { buf in
+            buf.initializeMemory(as: UInt8.self, repeating: 0)
+        }
+    }
+
     private func applyTransientSmartRecovery(
         _ hw: inout DiskHardwareMetrics,
         serialCount: Int,
@@ -644,11 +678,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 return (.cached, nil)
             }
             if currentUptimeNs < hw.smartReadUptimeNs {
-                hw.smartValid = false
-                hw.smartFromCache = false
-                hw.smartReadUptimeNs = 0
-                hw.smartSampleAgeNs = 0
-                hw.smartSourceType = 0
+                Self.clearSmartPayloadFields(&hw)
                 if let originKey {
                     engineLock.lock()
                     lastLiveSmartOrigins.removeValue(forKey: originKey)
@@ -660,11 +690,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 ? (currentUptimeNs - hw.smartReadUptimeNs)
                 : max(hw.smartSampleAgeNs, currentUptimeNs - hw.smartReadUptimeNs)
             if ageNs >= kBridgeFallbackMaxAgeNs {
-                hw.smartValid = false
-                hw.smartFromCache = false
-                hw.smartReadUptimeNs = 0
-                hw.smartSampleAgeNs = 0
-                hw.smartSourceType = 0
+                Self.clearSmartPayloadFields(&hw)
                 if let originKey {
                     engineLock.lock()
                     lastLiveSmartOrigins.removeValue(forKey: originKey)
@@ -673,8 +699,19 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 return (.unavailable, nil)
             }
             let ageSec = Double(ageNs) / 1_000_000_000.0
+            let acquiredAtTs = nowTs - ageSec
+            engineLock.lock()
+            let wakeInvalidated = (lastWakeTime > 0 && acquiredAtTs < lastWakeTime)
+                || (!uptimeNsOverridden && lastWakeUptimeNs > 0 && hw.smartReadUptimeNs < lastWakeUptimeNs)
+            if wakeInvalidated {
+                Self.clearSmartPayloadFields(&hw)
+                if let originKey {
+                    lastLiveSmartOrigins.removeValue(forKey: originKey)
+                }
+                engineLock.unlock()
+                return (.unavailable, nil)
+            }
             if let originKey {
-                engineLock.lock()
                 let existing = lastLiveSmartOrigins[originKey]
                 let shouldUpdateOrigin = existing == nil
                     || !originMatches(existing!)
@@ -684,7 +721,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                         mediaUUID: mediaUUID,
                         serialNumber: serialNumber,
                         bsdName: bsdName,
-                        acquiredAtTs: nowTs - ageSec,
+                        acquiredAtTs: acquiredAtTs,
                         acquiredUptimeNs: hw.smartReadUptimeNs,
                         smartSourceType: hw.smartSourceType,
                         temperatureValid: hw.temperatureValid,
@@ -703,8 +740,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                         errorInfoLogEntries: hw.errorInfoLogEntries
                     )
                 }
-                engineLock.unlock()
             }
+            engineLock.unlock()
             return (.cached, ageSec)
         }
 
