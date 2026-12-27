@@ -1882,6 +1882,14 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             config: cfg
         )
 
+        for idx in snapshots.indices {
+            snapshots[idx].advice = DriveAdvice.make(
+                snapshot: snapshots[idx],
+                backup: timeMachineStatus,
+                staleThresholdHours: cfg.timeMachineStaleWarningHours
+            )
+        }
+
         var worstSeverity: HealthSeverity = .healthy
         var worstScore: Int = snapshots.isEmpty ? 100 : Int.max
         var scoreSum: Int = 0

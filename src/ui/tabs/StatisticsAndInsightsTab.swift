@@ -17,6 +17,18 @@ struct StatisticsAndInsightsTab: View {
     @ObservedObject var configMgr: ConfigManager = ConfigManager.shared
     @ObservedObject var viewModel: SettingsViewModel
 
+    static func formattedAdvice(
+        for disk: DiskHealthSnapshot,
+        backup: TimeMachineStatus?,
+        staleThresholdHours: Int = 72
+    ) -> [DriveAdvice] {
+        disk.advice ?? DriveAdvice.make(snapshot: disk, backup: backup, staleThresholdHours: staleThresholdHours)
+    }
+
+    static func smartAvailabilityBadgeText(for disk: DiskHealthSnapshot) -> String {
+        disk.smartAvailabilityLabel
+    }
+
     private var currentMulti: MultiDiskHealthSnapshot? {
         monitor.publishedMultiSnapshot
     }
@@ -42,7 +54,10 @@ struct StatisticsAndInsightsTab: View {
                 // 1. Fleet Health Summary Header Card
                 fleetSummaryCard
 
-                // 2. Drive Lifetime & Endurance Comparison
+                // 2. Backup Coverage & Recommended Actions (v3.8)
+                backupAndAdviceCard
+
+                // 3. Drive Lifetime & Endurance Comparison
                 enduranceComparisonCard
 
                 // 3. Operating Thermal Profile Comparison
@@ -148,7 +163,95 @@ struct StatisticsAndInsightsTab: View {
         }
     }
 
-    // MARK: - 2. Drive Endurance Comparison Card
+    // MARK: - 2. Backup Coverage & Recommended Actions (v3.8)
+
+    @ViewBuilder
+    private var backupAndAdviceCard: some View {
+        let backup = currentMulti?.timeMachineStatus
+        let thresholdHours = configMgr.config.timeMachineStaleWarningHours
+        SettingsCard(title: "Backup Coverage & Recommended Actions", icon: "checkmark.shield.fill", iconColor: .blue) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(activeDisks) { disk in
+                    let items = Self.formattedAdvice(for: disk, backup: backup, staleThresholdHours: thresholdHours)
+                    let smartLabel = Self.smartAvailabilityBadgeText(for: disk)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName.isEmpty ? "offline" : disk.bsdName))")
+                                .font(.system(size: 12, weight: .semibold))
+                            Spacer()
+                            Text(disk.overallSeverity.rawValue)
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(disk.overallSeverity.statusColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(disk.overallSeverity.statusColor.opacity(0.14)))
+                            Text(smartLabel)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(disk.smartValid && disk.smartFreshness != .unavailable ? .secondary : .orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                        }
+
+                        if let be = items.first?.backupEvidence {
+                            Text("Backup: \(be.summary) [\(be.coverage.displayLabel)]")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(items) { item in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(item.priority.displayLabel.uppercased())
+                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                            .foregroundColor(advicePriorityColor(item.priority))
+                                        Text(item.action.displayLabel)
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Spacer()
+                                        Text("Confidence: \(item.confidence.displayLabel)")
+                                            .font(.system(size: 9.5))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Text(item.title)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                    if !item.sourceCodes.isEmpty {
+                                        Text("Codes: \(item.sourceCodes.joined(separator: ", "))")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Text("Evidence: \(item.evidence)")
+                                        .font(.system(size: 9.5))
+                                        .foregroundColor(.secondary)
+                                    Text("Uncertainty: \(item.uncertainty)")
+                                        .font(.system(size: 9.5))
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.03)))
+                            }
+                        }
+
+                        if disk.id != activeDisks.last?.id {
+                            Divider().padding(.top, 4)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func advicePriorityColor(_ priority: AdvicePriority) -> Color {
+        switch priority {
+        case .urgent: return .red
+        case .high: return .orange
+        case .advisory: return .blue
+        case .info: return .secondary
+        }
+    }
+
+    // MARK: - 3. Drive Endurance Comparison Card
 
     @ViewBuilder
     private var enduranceComparisonCard: some View {

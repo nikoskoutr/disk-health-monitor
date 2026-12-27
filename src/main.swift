@@ -12,277 +12,6 @@ import AppKit
 import SwiftUI
 import Darwin
 
-// MARK: - Usage Manual
-
-func printUsage() {
-    print("""
-    Universal macOS Disk Health Monitor & Telemetry Agent [\(kAppArchitecture)]
-    Version: \(kAppVersion) (Build \(kAppBuildNumber))
-    Usage: disk-health [COMMAND] [OPTIONS]
-
-    Inspection & Monitoring Commands:
-      --status                      Print disk health summary and active issues
-      --check                       Run a check cycle, persist state, dispatch alerts, and drain outbox
-      --all                         Monitor and evaluate all connected physical disks simultaneously
-      --watch-mounts                Run a mount-triggered health check cycle
-      --deep                        Include filesystem verification (diskutil verifyVolume) in check
-      --list-disks                  List all detected block storage devices, buses, and SMART/HID status
-      --json                        Dump current telemetry snapshot as pretty-printed JSON
-      --history [--since <range>]   Show historical telemetry trends (1h, 24h, 7d, 30d, 90d)
-      --audit-log                   Display recent automation rule execution audit history
-
-    Diagnostics, Maintenance & Alert Control:
-      --surface-scan [mode]         Run non-destructive F_NOCACHE surface scan (quick, standard, full)
-      --verify                      Run volume filesystem verification (diskutil verifyVolume; supports --all)
-      --export-diagnostics [path]   Generate JSON diagnostic report (supports --redact)
-      --export-html [path]          Generate standalone HTML health & RMA report (supports --redact)
-      --who-blocks <path>           Inspect processes holding open files/CWDs preventing unmount
-      --snapshots [path]            List APFS local Time Machine snapshots
-      --thin-snapshots [path] [GB]  Thin APFS local snapshots by GB (default: 20; supports --dry-run)
-      --container-info [bsd|mount]  Show APFS container volume pool and role breakdown
-      --pre-sleep-shield [action]   Manage pre-sleep external drive shield (on|off|status|trigger)
-      --snooze <drive> <code> <hrs> Suppress alerts for drive/issue code (or '*' for all) for N hours
-      --acknowledge <drv> <code> <n> Acknowledge permanent fault (MEDIA_ERRORS/SURFACE_READ_ERRORS) at count n
-      --reset-baselines             Reset recorded peak temps, error baselines, and alert cooldowns
-
-    Configuration, Automation & Notification Testing:
-      --validate-config             Validate ~/.config/disk-health-monitor/config.json syntax & ranges
-      --export-config               Export configuration as sanitized JSON (--unmasked for secrets)
-      --import-config <file>        Import configuration profile JSON (--local-secrets for headless Keychain fallback)
-      --list-rules                  List all configured 'When X, Do Y' automation rules
-      --simulate-rule [id|index]    Dry-run simulate an automation rule against live/synthetic telemetry
-      --top-io                      Sample active processes performing disk I/O via Darwin libproc
-      --test-telegram               Send a test notification to configured Telegram Bot & Chat ID
-      --test-webhook                Send a test payload to configured Webhook URL
-      --test-alert-script           Test execution of configured custom alert shell script
-      --send-report                 Dispatch on-demand health report to Telegram (supports --all)
-
-    Server & Daemon Modes:
-      --metrics-server              Launch standalone OpenMetrics / Prometheus HTTP exporter
-      --metrics-port <port>         Override OpenMetrics port (1024-65535, default: 9102)
-      --metrics-bind <addr>         Override OpenMetrics bind address (default: loopback)
-      --menubar                     Launch the macOS Menu Bar status item application (default)
-      --version, -v                 Display application version and binary architecture
-      --help, -h                    Show this help manual
-
-    Modifiers & Output Controls:
-      --volume <path>               Target mount path override (e.g., /Volumes/MyDrive or /)
-      --device <query>              Target device override (BSD name, product name, or serial)
-      --format <text|json>          Output format for inspection commands (text or json)
-      --since <1h|24h|7d|30d|90d>   Time window for --history (default: 24h)
-      --quiet, -q                   Suppress stdout summary on --status/--check (exit code only)
-      --redact                      Mask serial numbers, hostname, and user paths in exports
-      --dry-run                     Simulate mutating commands without making changes
-      --notify                      Dispatch alerts on --status/--verify if unhealthy
-      --no-alerts                   Suppress alert notifications during --check/--metrics-server
-      --force-notify                Dispatch alerts even when Menu Bar agent holds menubar.lock
-      --unmasked, --include-secrets Include resolved secrets in --export-config output
-      --local-secrets               Allow headless --import-config to write secrets to local 0600 file
-    """)
-}
-
-// MARK: - Uniform Declarative CLI Flag Parser
-
-private struct ParsedCLI {
-    var flags: Set<String> = []
-    var values: [String: String] = [:]
-    var extraArgs: [String: [String]] = [:]
-
-    func has(_ flag: String) -> Bool { flags.contains(flag) }
-    func value(for flag: String) -> String? { values[flag] }
-    var isJsonFormat: Bool {
-        (values["--format"]?.lowercased() == "json") || has("--json")
-    }
-    var isQuiet: Bool { has("--quiet") || has("-q") }
-}
-
-private enum CLIFlagSpec {
-    /// Flags requiring a mandatory single argument (`--flag val` or `--flag=val`).
-    static let requiredValueFlags: Set<String> = [
-        "--volume", "--device", "--import-config", "--metrics-port", "--metrics-bind",
-        "--since", "--format", "--who-blocks"
-    ]
-
-    /// Flags accepting an optional single argument (`--flag [val]` or `--flag=val`).
-    static let optionalValueFlags: Set<String> = [
-        "--export-diagnostics", "--export-html", "--surface-scan",
-        "--simulate-rule", "--snapshots", "--container-info", "--pre-sleep-shield"
-    ]
-
-    /// Flags accepting multiple positional arguments (`flag arg1 [arg2 [arg3]]`).
-    static let multiArgCounts: [String: ClosedRange<Int>] = [
-        "--thin-snapshots": 0...2,
-        "--snooze": 3...3,
-        "--acknowledge": 3...3
-    ]
-
-    /// Pure boolean flags taking zero arguments.
-    static let booleanFlags: Set<String> = [
-        "--version", "-v", "--help", "-h",
-        "--export-config", "--unmasked", "--include-secrets", "--local-secrets",
-        "--test-alert-script", "--test-telegram", "--test-webhook",
-        "--list-disks", "--json", "--cli", "--status", "--check",
-        "--watch-mounts", "--deep", "--all", "--send-report",
-        "--verify", "--verify-volume", "--verify-apfs",
-        "--list-rules", "--top-io", "--metrics-server",
-        "--history", "--audit-log", "--reset-baselines", "--validate-config",
-        "--notify", "--notify-if-unhealthy", "--no-alerts", "--force-notify",
-        "--quiet", "-q", "--redact", "--dry-run", "--menubar"
-    ]
-
-    static let headlessFlags: Set<String> = [
-        "--version", "-v", "--help", "-h",
-        "--export-config", "--import-config", "--validate-config",
-        "--export-diagnostics", "--export-html",
-        "--surface-scan", "--test-alert-script", "--test-telegram", "--test-webhook",
-        "--list-disks", "--json", "--cli", "--status", "--check", "--watch-mounts",
-        "--deep", "--all", "--send-report", "--verify", "--verify-volume", "--verify-apfs",
-        "--list-rules", "--simulate-rule", "--top-io",
-        "--who-blocks", "--snapshots", "--thin-snapshots",
-        "--metrics-server", "--metrics-port", "--metrics-bind",
-        "--container-info", "--pre-sleep-shield",
-        "--history", "--audit-log", "--snooze", "--acknowledge", "--reset-baselines"
-    ]
-
-    static func parseAndValidate(args: [String]) -> ParsedCLI {
-        var parsed = ParsedCLI()
-        var i = 1
-        while i < args.count {
-            let raw = args[i]
-
-            // Ignore macOS LaunchServices / AppKit synthetic arguments
-            if raw.hasPrefix("-psn_") || raw.hasPrefix("-NS") || raw.hasPrefix("-Apple") {
-                if i + 1 < args.count && !args[i + 1].hasPrefix("-") && !raw.hasPrefix("-psn_") {
-                    i += 2
-                } else {
-                    i += 1
-                }
-                continue
-            }
-
-            if !raw.hasPrefix("-") {
-                fputs("Error: Unexpected positional argument '\(raw)'. Use --help for usage information.\n", stderr)
-                exit(64)
-            }
-
-            // Support unified --flag=value form
-            let flagName: String
-            let inlineValue: String?
-            if let eqIdx = raw.firstIndex(of: "=") {
-                flagName = String(raw[..<eqIdx])
-                inlineValue = String(raw[raw.index(after: eqIdx)...])
-            } else {
-                flagName = raw
-                inlineValue = nil
-            }
-
-            if booleanFlags.contains(flagName) {
-                if inlineValue != nil {
-                    fputs("Error: Flag '\(flagName)' does not accept a value.\n", stderr)
-                    exit(64)
-                }
-                parsed.flags.insert(flagName)
-                i += 1
-                continue
-            }
-
-            if requiredValueFlags.contains(flagName) {
-                parsed.flags.insert(flagName)
-                if let val = inlineValue {
-                    if val.isEmpty {
-                        fputs("Error: Option '\(flagName)' requires a non-empty value.\n", stderr)
-                        exit(64)
-                    }
-                    parsed.values[flagName] = val
-                    i += 1
-                } else if i + 1 < args.count && !args[i + 1].hasPrefix("-") {
-                    parsed.values[flagName] = args[i + 1]
-                    i += 2
-                } else {
-                    fputs("Error: Option '\(flagName)' requires a value.\n", stderr)
-                    exit(64)
-                }
-                continue
-            }
-
-            if optionalValueFlags.contains(flagName) {
-                parsed.flags.insert(flagName)
-                if let val = inlineValue {
-                    parsed.values[flagName] = val
-                    i += 1
-                } else if i + 1 < args.count && !args[i + 1].hasPrefix("-") {
-                    parsed.values[flagName] = args[i + 1]
-                    i += 2
-                } else {
-                    i += 1
-                }
-                continue
-            }
-
-            if let range = multiArgCounts[flagName] {
-                parsed.flags.insert(flagName)
-                var collected: [String] = []
-                if let val = inlineValue, !val.isEmpty {
-                    collected.append(contentsOf: val.split(separator: ",").map(String.init))
-                    i += 1
-                } else {
-                    i += 1
-                }
-                while collected.count < range.upperBound && i < args.count && !args[i].hasPrefix("-") {
-                    collected.append(args[i])
-                    i += 1
-                }
-                if collected.count < range.lowerBound {
-                    fputs("Error: Option '\(flagName)' requires \(range.lowerBound) argument(s), got \(collected.count).\n", stderr)
-                    exit(64)
-                }
-                parsed.extraArgs[flagName] = collected
-                if let first = collected.first {
-                    parsed.values[flagName] = first
-                }
-                continue
-            }
-
-            fputs("Error: Unrecognized option '\(raw)'. Use --help for usage information.\n", stderr)
-            exit(64)
-        }
-
-        if let fmt = parsed.value(for: "--format")?.lowercased(), fmt != "text" && fmt != "json" {
-            fputs("Error: Invalid --format '\(fmt)'. Supported formats: text, json.\n", stderr)
-            exit(64)
-        }
-        return parsed
-    }
-}
-
-private func formatSmartFreshnessLabel(freshness: SmartFreshness?, ageSeconds: Double?) -> String {
-    let source = freshness?.displayLabel ?? "Unknown"
-    if let age = ageSeconds, age.isFinite, age >= 0 {
-        return "\(source), \(String(format: "%.1fs", age))"
-    }
-    return source
-}
-
-private func printJSONObject(_ obj: Any) {
-    if JSONSerialization.isValidJSONObject(obj),
-       let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
-       let str = String(data: data, encoding: .utf8) {
-        print(str)
-    } else {
-        print("{}")
-    }
-}
-
-private func printJSONEncodable<T: Encodable>(_ value: T) {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    if let data = try? encoder.encode(value), let str = String(data: data, encoding: .utf8) {
-        print(str)
-    } else {
-        print("{}")
-    }
-}
-
 // MARK: - Command Dispatch
 
 func parseCommandLine() {
@@ -304,7 +33,7 @@ func parseCommandLine() {
     }
 
     if cli.has("--help") || cli.has("-h") {
-        printUsage()
+        HealthOutput.printUsage()
         exit(0)
     }
 
@@ -330,7 +59,7 @@ func parseCommandLine() {
                 notes.append("Warning: non-loopback metricsServerBindAddress '\(validated.metricsServerBindAddress)' requires a Bearer auth token.")
             }
             if cli.isJsonFormat {
-                printJSONObject([
+                HealthOutput.printJSONObject([
                     "valid": true,
                     "path": path,
                     "schemaVersion": validated.schemaVersion,
@@ -481,7 +210,7 @@ func parseCommandLine() {
                     ] }
                 ]
             }
-            printJSONObject(out)
+            HealthOutput.printJSONObject(out)
             exit(0)
         }
         print("================================================================================")
@@ -505,7 +234,7 @@ func parseCommandLine() {
     if cli.has("--audit-log") {
         let records = DiskHealthMonitor.shared.persistentState.recentActionExecutions
         if cli.isJsonFormat {
-            printJSONEncodable(records)
+            HealthOutput.printJSONEncodable(records)
             exit(0)
         }
         print("================================================================================")
@@ -610,7 +339,7 @@ func parseCommandLine() {
     if cli.has("--list-rules") {
         let cfg = ConfigManager.shared.currentConfig
         if cli.isJsonFormat {
-            printJSONEncodable(cfg.actionRules)
+            HealthOutput.printJSONEncodable(cfg.actionRules)
             exit(0)
         }
         print("================================================================================")
@@ -653,7 +382,7 @@ func parseCommandLine() {
         }
         let rec = DiskHealthMonitor.shared.simulateActionRule(rule, executeLive: false, persistAuditRecord: false)
         if cli.isJsonFormat {
-            printJSONEncodable(rec)
+            HealthOutput.printJSONEncodable(rec)
             exit(0)
         }
         print("================================================================================")
@@ -672,7 +401,7 @@ func parseCommandLine() {
     if cli.has("--top-io") {
         let culprits = ProcessIoInspector.shared.sampleActiveCulpritsWindow(durationSec: 0.35, topN: 8)
         if cli.isJsonFormat {
-            printJSONObject(culprits.map { [
+            HealthOutput.printJSONObject(culprits.map { [
                 "pid": $0.pid,
                 "processName": $0.processName,
                 "readMBps": $0.readMBps,
@@ -700,7 +429,7 @@ func parseCommandLine() {
         let targetMount = cli.value(for: "--who-blocks") ?? "/"
         let blockers = OpenFileBlockerInspector.shared.inspectBlockers(mountPath: targetMount)
         if cli.isJsonFormat {
-            printJSONObject(blockers.map { [
+            HealthOutput.printJSONObject(blockers.map { [
                 "pid": $0.pid,
                 "processName": $0.processName,
                 "fd": $0.fd,
@@ -727,7 +456,7 @@ func parseCommandLine() {
         let targetMount = cli.value(for: "--snapshots") ?? "/"
         let list = ApfsSnapshotService.shared.listSnapshots(mountPath: targetMount)
         if cli.isJsonFormat {
-            printJSONObject(list.map { [
+            HealthOutput.printJSONObject(list.map { [
                 "snapshotName": $0.snapshotName,
                 "timestampString": $0.timestampString,
                 "formattedAge": $0.formattedAge
@@ -868,7 +597,7 @@ func parseCommandLine() {
                     "isEncrypted": v.isEncrypted
                 ])
             }
-            printJSONObject([
+            HealthOutput.printJSONObject([
                 "containerBsd": cStringToSwift(cMetrics.containerBsd),
                 "totalCapacityBytes": cMetrics.totalCapacityBytes,
                 "freeSpaceBytes": cMetrics.freeSpaceBytes,
@@ -979,7 +708,7 @@ func parseCommandLine() {
                 }
                 list.append(entry)
             }
-            printJSONObject(list)
+            HealthOutput.printJSONObject(list)
             exit(0)
         }
         print("================================================================================")
@@ -1000,7 +729,7 @@ func parseCommandLine() {
                 let src = (d.smartSourceType == 2) ? "ATA SMART" : "NVMe SMART"
                 let fresh: SmartFreshness = d.smartFromCache ? .cached : .live
                 let ageOpt: Double? = d.smartReadUptimeNs > 0 ? (Double(d.smartSampleAgeNs) / 1_000_000_000.0) : nil
-                let freshTag = formatSmartFreshnessLabel(freshness: fresh, ageSeconds: ageOpt)
+                let freshTag = HealthOutput.formatSmartFreshnessLabel(freshness: fresh, ageSeconds: ageOpt)
                 let tempPart = (d.temperatureValid || d.temperatureCelsius > 0) ? " (\(d.temperatureCelsius)°C)" : ""
                 smart = "\(src) [\(freshTag)]\(tempPart)"
             } else if d.temperatureValid || d.temperatureCelsius > 0 {
@@ -1029,11 +758,11 @@ func parseCommandLine() {
         let isMultiJson = cli.has("--all") || ConfigManager.shared.currentConfig.monitorAllDisks || ConfigManager.shared.currentConfig.monitoredTargets.count > 1
         if isMultiJson {
             let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: false, persistState: false)
-            printJSONEncodable(multi)
+            HealthOutput.printJSONEncodable(multi)
             exit(Int32(multi.overallSeverity.rank))
         } else {
             let snap = DiskHealthMonitor.shared.evaluateHealth(forceCanary: true, allowNotifications: false, persistState: false)
-            printJSONEncodable(snap)
+            HealthOutput.printJSONEncodable(snap)
             exit(Int32(snap.overallSeverity.rank))
         }
     }
@@ -1062,40 +791,9 @@ func parseCommandLine() {
         if isMulti {
             let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: notify, persistState: notify)
             if cli.isJsonFormat {
-                printJSONEncodable(multi)
+                HealthOutput.printJSONEncodable(multi)
             } else if !cli.isQuiet {
-                print("============================================================")
-                print("  \(multi.overallSeverity.emoji) FLEET DISK HEALTH MONITOR — \(multi.overallSeverity.rawValue) (Worst: \(multi.worstHealthScore)/100, Avg: \(multi.averageHealthScore)/100) [\(multi.disks.count) Disks]")
-                print("============================================================")
-                for (idx, snap) in multi.disks.enumerated() {
-                    print("  [\(idx + 1)/\(multi.disks.count)] \(snap.overallSeverity.emoji) \(snap.vendorName) \(snap.productName) (\(snap.bsdName.isEmpty ? "offline" : snap.bsdName)) — Score: \(snap.healthScore)%")
-                    print("      Mount    : \(snap.isMounted ? "\(snap.mountPoint) (\(snap.filesystemType), \(snap.isReadOnly ? "RO" : "RW"))" : "UNMOUNTED")")
-                    let freshnessLabel = formatSmartFreshnessLabel(freshness: snap.smartFreshness, ageSeconds: snap.smartAgeSeconds)
-                    if snap.smartValid {
-                        print(String(format: "      SMART    : %d°C | Wear: %d%% Left | TBW: %.2f TB | Unsafe: %llu | %@ (%@)", snap.temperatureCelsius, snap.lifeRemainingPercent, snap.totalTerabytesWritten, snap.unsafeShutdowns, snap.smartSourceTypeFormatted, freshnessLabel))
-                    } else if snap.hasTemperature {
-                        print("      Thermal  : \(snap.temperatureCelsius)°C (Die Sensor | SMART: \(freshnessLabel))")
-                    }
-                    if snap.statsValid {
-                        print(String(format: "      IO Stats : Read: %@, Write: %@ | Latency: %.2f ms R / %.2f ms W", formatBytes(snap.sessionBytesRead), formatBytes(snap.sessionBytesWritten), snap.avgReadLatencyMs, snap.avgWriteLatencyMs))
-                    }
-                    if !snap.issues.isEmpty {
-                        for issue in snap.issues {
-                            print("      \(issue.severity.emoji) [\(issue.code)] \(issue.title): \(issue.detail)")
-                        }
-                    }
-                    if idx < multi.disks.count - 1 {
-                        print("  ----------------------------------------------------------")
-                    }
-                }
-                if !multi.fleetIssues.isEmpty {
-                    print("  ----------------------------------------------------------")
-                    print("  Fleet Issues:")
-                    for issue in multi.fleetIssues {
-                        print("   \(issue.severity.emoji) [\(issue.code)] \(issue.title): \(issue.detail)")
-                    }
-                }
-                print("============================================================")
+                print(HealthOutput.formatFleetStatusReport(multi: multi, config: ConfigManager.shared.currentConfig))
             }
             if notify {
                 DiskHealthMonitor.shared.waitForPendingNotifications(timeout: 16.0)
@@ -1104,48 +802,11 @@ func parseCommandLine() {
             exit(Int32(multi.overallSeverity.rank))
         } else {
             let snap = DiskHealthMonitor.shared.evaluateHealth(forceCanary: true, allowNotifications: notify, persistState: notify)
+            let backup = DiskHealthMonitor.shared.currentMultiSnapshot?.timeMachineStatus
             if cli.isJsonFormat {
-                printJSONEncodable(snap)
+                HealthOutput.printJSONEncodable(snap)
             } else if !cli.isQuiet {
-                print("============================================================")
-                print("  \(snap.overallSeverity.emoji) DISK HEALTH MONITOR — \(snap.overallSeverity.rawValue) (Score: \(snap.healthScore)/100) [\(kAppArchShort)]")
-                print("============================================================")
-                print("  Device         : \(snap.vendorName) \(snap.productName) (\(snap.bsdName.isEmpty ? "offline" : snap.bsdName))")
-                print("  Interconnect   : \(snap.interconnectType) (\(snap.isInternal ? "Internal" : "External")) • \(snap.linkSpeedFormatted)")
-                print("  Serial Number  : \(snap.serialNumber.isEmpty ? "N/A" : snap.serialNumber)")
-                print("  Mount Status   : \(snap.isMounted ? "Mounted at \(snap.mountPoint) (\(snap.isReadOnly ? "READ-ONLY" : "R/W")) [\(snap.filesystemType)]" : "UNMOUNTED")")
-                if snap.isMounted {
-                    let purgeableSuffix = snap.purgeableBytes > 0 ? " [Purgeable: \(formatBytes(snap.purgeableBytes))]" : ""
-                    print(String(format: "  Capacity       : %@ used / %@ free (%.1f%% of %@)%@",
-                                 formatBytes(snap.usedBytes), formatBytes(snap.freeBytes), snap.usedPercent, formatBytes(snap.totalBytes), purgeableSuffix))
-                }
-                if snap.hasTemperature {
-                    let cfg = ConfigManager.shared.currentConfig
-                    let sensorSuffix = snap.smartValid ? "Peak: \(snap.peakTemperatureCelsius)°C" : "Die Sensor"
-                    print("  Temperature    : \(snap.temperatureCelsius)°C (\(sensorSuffix) | Warn: \(cfg.tempWarningCelsius)°C | Crit: \(cfg.tempCriticalCelsius)°C)")
-                }
-                let freshnessLabel = formatSmartFreshnessLabel(freshness: snap.smartFreshness, ageSeconds: snap.smartAgeSeconds)
-                print("  SMART Sample   : \(snap.smartSourceTypeFormatted) (\(freshnessLabel))")
-                if snap.smartValid {
-                    print("  SSD Lifespan   : \(snap.lifeRemainingPercent)% Remaining (Percentage Used: \(snap.percentageUsed)%, Spare: \(snap.availableSpare)% / Thresh: \(snap.availableSpareThreshold)%)")
-                    print(String(format: "  Lifetime I/O   : %.2f TB Written (TBW) / %.2f TB Read", snap.totalTerabytesWritten, snap.totalTerabytesRead))
-                    print("  SMART Counters : Power On: \(snap.powerOnHours)h (\(snap.powerOnHours / 24)d) | Cycles: \(snap.powerCycles) | Unsafe Shutdowns: \(snap.unsafeShutdowns)")
-                    print("  SMART Errors   : Critical Warning: 0x\(String(format: "%02X", snap.criticalWarning)) | Media Errors: \(snap.mediaErrors) | Error Log: \(snap.errorInfoLogEntries)")
-                }
-                if snap.statsValid {
-                    print(String(format: "  Driver Stats   : Errors: %llu R / %llu W | Retries: %llu R / %llu W | Avg Latency: %.2f ms R / %.2f ms W",
-                                 snap.errorsRead, snap.errorsWritten, snap.retriesRead, snap.retriesWritten, snap.avgReadLatencyMs, snap.avgWriteLatencyMs))
-                }
-                print("  I/O Canary     : \(snap.canaryStatus.displayLabel)\(snap.canaryOk ? String(format: " (%.2f ms)", snap.canaryLatencyMs) : (snap.canaryError.isEmpty ? "" : " (\(snap.canaryError))"))")
-                print("  File System    : \(snap.lastVerifyResult)")
-                if !snap.issues.isEmpty {
-                    print("------------------------------------------------------------")
-                    print("  Active Issues:")
-                    for issue in snap.issues {
-                        print("   \(issue.severity.emoji) [\(issue.code)] \(issue.title): \(issue.detail)")
-                    }
-                }
-                print("============================================================")
+                print(HealthOutput.formatSingleStatusReport(snapshot: snap, backup: backup, config: ConfigManager.shared.currentConfig))
             }
             if notify {
                 DiskHealthMonitor.shared.waitForPendingNotifications(timeout: 16.0)
@@ -1233,18 +894,7 @@ func parseCommandLine() {
 }
 
 func isHeadlessCLIMode(args: [String]) -> Bool {
-    for raw in args.dropFirst() {
-        let flagName: String
-        if let eqIdx = raw.firstIndex(of: "=") {
-            flagName = String(raw[..<eqIdx])
-        } else {
-            flagName = raw
-        }
-        if CLIFlagSpec.headlessFlags.contains(flagName) {
-            return true
-        }
-    }
-    return false
+    CLIFlagSpec.isHeadlessMode(args: args)
 }
 
 func resolveAppBundleExecutableURL() -> (bundleURL: URL, executableURL: URL)? {

@@ -57,6 +57,49 @@ final class DiagnosticExporter: @unchecked Sendable {
         ]
     }
 
+    private static func backupEvidenceJSON(_ be: BackupEvidence?, maskPath: (String) -> String) -> Any {
+        guard let be = be else { return NSNull() }
+        let tsObj: Any = {
+            guard let ts = be.latestBackupTimestamp, ts.isFinite else { return NSNull() }
+            return ts
+        }()
+        let ageObj: Any = {
+            guard let age = be.ageHours, age.isFinite, age >= 0 else { return NSNull() }
+            return age
+        }()
+        return [
+            "hostState": be.hostState.rawValue,
+            "hostStateLabel": be.hostState.displayLabel,
+            "coverage": be.coverage.rawValue,
+            "coverageLabel": be.coverage.displayLabel,
+            "latestBackupTimestamp": tsObj,
+            "ageHours": ageObj,
+            "isExternalTarget": be.isExternalTarget,
+            "summary": maskPath(be.summary)
+        ] as [String: Any]
+    }
+
+    private static func adviceItemJSON(_ item: DriveAdvice, maskPath: (String) -> String) -> [String: Any] {
+        return [
+            "id": maskPath(item.id),
+            "priority": item.priority.rawValue,
+            "priorityLabel": item.priority.displayLabel,
+            "action": item.action.rawValue,
+            "actionLabel": item.action.displayLabel,
+            "title": maskPath(item.title),
+            "reason": maskPath(item.reason),
+            "evidence": maskPath(item.evidence),
+            "uncertainty": maskPath(item.uncertainty),
+            "sourceCodes": item.sourceCodes,
+            "confidence": item.confidence.rawValue,
+            "confidenceLabel": item.confidence.displayLabel,
+            "coverage": item.coverage.rawValue,
+            "coverageLabel": item.coverage.displayLabel,
+            "showsMissingSMART": item.showsMissingSMART,
+            "backupEvidence": backupEvidenceJSON(item.backupEvidence, maskPath: maskPath)
+        ]
+    }
+
     private static func sanitizeJSONObject(_ value: Any) -> Any {
         if let d = value as? Double {
             return d.isFinite ? d : 0.0
@@ -227,6 +270,9 @@ final class DiagnosticExporter: @unchecked Sendable {
             ]
         }
 
+        let resolvedBackup = multi?.timeMachineStatus
+        let snapAdvice = snap.advice ?? DriveAdvice.make(snapshot: snap, backup: resolvedBackup, staleThresholdHours: cfg.timeMachineStaleWarningHours)
+
         let report: [String: Any] = [
             "reportVersion": kAppVersion,
             "redacted": redact,
@@ -245,7 +291,8 @@ final class DiagnosticExporter: @unchecked Sendable {
                 "monitoredTargets": cfg.monitoredTargets.map(maskPath)
             ],
             "monitoredFleet": (multi?.disks ?? [snap]).map { d in
-                [
+                let dAdvice = d.advice ?? DriveAdvice.make(snapshot: d, backup: resolvedBackup, staleThresholdHours: cfg.timeMachineStaleWarningHours)
+                return [
                     "driveKey": maskDriveKey(d.driveKey, d.serialNumber),
                     "bsdName": d.bsdName,
                     "vendorName": d.vendorName,
@@ -259,6 +306,7 @@ final class DiagnosticExporter: @unchecked Sendable {
                     "lifeRemainingPercent": d.lifeRemainingPercent,
                     "totalTerabytesWritten": d.totalTerabytesWritten,
                     "smartSourceType": d.smartSourceTypeFormatted,
+                    "smartAvailability": d.smartAvailabilityLabel,
                     "canaryStatus": d.canaryStatus.rawValue,
                     "busErrorCount": d.busErrorCount,
                     "busResetCount": d.busResetCount,
@@ -269,7 +317,8 @@ final class DiagnosticExporter: @unchecked Sendable {
                     "p95WriteLatencyMs": Self.safeJSONDouble(d.p95WriteLatencyMs),
                     "p95TemperatureCelsius": d.p95TemperatureCelsius,
                     "isControllerUnresponsive": d.isControllerUnresponsive,
-                    "issuesCount": d.issues.count
+                    "issuesCount": d.issues.count,
+                    "advice": dAdvice.map { Self.adviceItemJSON($0, maskPath: maskPath) }
                 ]
             },
             "fleetIssues": fleetIssuesList,
@@ -301,6 +350,7 @@ final class DiagnosticExporter: @unchecked Sendable {
             ],
             "smart": [
                 "valid": snap.smartValid,
+                "availability": snap.smartAvailabilityLabel,
                 "hasTemperature": snap.hasTemperature,
                 "temperatureCelsius": snap.temperatureCelsius,
                 "temperatureKelvin": snap.temperatureKelvin,
@@ -355,6 +405,8 @@ final class DiagnosticExporter: @unchecked Sendable {
             "evaluation": [
                 "overallSeverity": snap.overallSeverity.rawValue,
                 "healthScore": snap.healthScore,
+                "smartAvailability": snap.smartAvailabilityLabel,
+                "backupCoverage": snapAdvice.first?.coverage.rawValue ?? BackupCoverageStatus.unknown.rawValue,
                 "issues": snap.issues.map { [
                     "code": $0.code,
                     "title": $0.title,
@@ -362,6 +414,7 @@ final class DiagnosticExporter: @unchecked Sendable {
                     "severity": $0.severity.rawValue
                 ]}
             ],
+            "advice": snapAdvice.map { Self.adviceItemJSON($0, maskPath: maskPath) },
             "baselines": baselinesSummary,
             "recentActionExecutions": recentActionsList,
             "configuration": [
@@ -546,6 +599,33 @@ final class DiagnosticExporter: @unchecked Sendable {
             }
         }
 
+        let adviceItems = snap.advice ?? DriveAdvice.make(
+            snapshot: snap,
+            backup: multi?.timeMachineStatus,
+            staleThresholdHours: ConfigManager.shared.currentConfig.timeMachineStaleWarningHours
+        )
+        let backupSummaryHTML: String = {
+            if let be = adviceItems.first?.backupEvidence {
+                return "<p><b>Backup Evidence:</b> \(esc(maskPath(be.summary))) • <b>Coverage:</b> <code>\(esc(be.coverage.displayLabel))</code></p>"
+            }
+            return "<p><b>Backup Evidence:</b> Unknown</p>"
+        }()
+        var adviceRows = ""
+        for item in adviceItems {
+            let codesHTML = item.sourceCodes.isEmpty
+                ? "<span style='color:#94a3b8;'>—</span>"
+                : item.sourceCodes.map { "<code>\(esc($0))</code>" }.joined(separator: " ")
+            adviceRows += """
+            <tr>
+              <td><b>\(esc(item.priority.displayLabel))</b></td>
+              <td><b>\(esc(item.action.displayLabel))</b></td>
+              <td><b>\(esc(maskPath(item.title)))</b><br>\(esc(maskPath(item.reason)))<br><span style='color:#94a3b8;'>Evidence: \(esc(maskPath(item.evidence)))</span><br><span style='color:#94a3b8;'>Uncertainty: \(esc(maskPath(item.uncertainty)))</span></td>
+              <td>\(codesHTML)</td>
+              <td>\(esc(item.confidence.displayLabel))</td>
+            </tr>
+            """
+        }
+
         var apfsContainerSection = ""
         if let container = snap.apfsContainer {
             var volRows = ""
@@ -626,6 +706,7 @@ final class DiagnosticExporter: @unchecked Sendable {
           <div class="card">
             <h2>2. NVMe S.M.A.R.T. &amp; Kernel Driver Telemetry</h2>
             <table class="kv-table">
+              <tr><th>SMART Availability</th><td><code>\(esc(snap.smartAvailabilityLabel))</code></td></tr>
               <tr><th>Temperature</th><td>\(snap.hasTemperature ? (snap.smartValid ? "\(snap.temperatureCelsius)°C (Peak: \(snap.peakTemperatureCelsius)°C)" : "\(snap.temperatureCelsius)°C (Die Sensor)") : "N/A")</td></tr>
               <tr><th>SSD Wear &amp; Available Spare</th><td>\(snap.smartValid ? "\(snap.lifeRemainingPercent)% Life Remaining (Used: \(snap.percentageUsed)%, Available Spare: \(snap.availableSpare)% / Thresh: \(snap.availableSpareThreshold)%)" : "N/A")</td></tr>
               <tr><th>Lifetime Data Read / Written</th><td>\(snap.smartValid ? String(format: "%.2f TB Written (TBW) / %.2f TB Read", snap.totalTerabytesWritten, snap.totalTerabytesRead) : "N/A")</td></tr>
@@ -652,6 +733,14 @@ final class DiagnosticExporter: @unchecked Sendable {
             <table>
               <tr><th>Severity</th><th>Rule Code</th><th>Description</th></tr>
               \(issuesRows)
+            </table>
+          </div>
+          <div class="card">
+            <h2>7. Backup Coverage &amp; Recommended Next Actions</h2>
+            \(backupSummaryHTML)
+            <table>
+              <tr><th>Priority</th><th>Next Action</th><th>Finding, Evidence &amp; Uncertainty</th><th>Codes</th><th>Confidence</th></tr>
+              \(adviceRows)
             </table>
           </div>
         </body>

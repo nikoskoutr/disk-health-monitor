@@ -1866,4 +1866,403 @@ func runDiagnosticsAndUITests() {
     }
     testPartialCoverage()
 
+    func testAdvicePriority() {
+        print("=== Swift Unit Test: Task 5 DriveAdvice Priorities, Backup Evidence & CLI Extraction ===")
+
+        func makeAdviceTestSnapshot(
+            driveKey: String = "ADV_EXT_01",
+            bsdName: String = "disk9",
+            serial: String = "SECRET_ADV_SERIAL_99",
+            isInternal: Bool = false,
+            isRemovable: Bool = true,
+            severity: HealthSeverity = .healthy,
+            smartValid: Bool = false,
+            smartFreshness: SmartFreshness? = .unavailable,
+            smartSourceType: UInt8 = 0,
+            issues: [HealthIssue] = [],
+            usbAvailableMa: UInt32 = 0,
+            usbRequiredMa: UInt32 = 0,
+            busErrors: UInt32 = 0,
+            busResets: UInt32 = 0,
+            wearForecast: WearForecast? = nil,
+            trendAssessment: TrendAssessment? = nil,
+            mountPoint: String = "/Volumes/Work"
+        ) -> DiskHealthSnapshot {
+            DiskHealthSnapshot(
+                timestamp: 1_760_000_000,
+                formattedTime: "2026-10-09 12:00:00",
+                formattedShortTime: "12:00:00",
+                overallSeverity: severity,
+                healthScore: severity == .critical ? 45 : (severity == .warning ? 80 : 100),
+                issues: issues,
+                hardwareFound: true,
+                vendorName: "Vendor",
+                productName: "ExternalSSD",
+                productRevision: "1.0",
+                bsdName: bsdName,
+                serialNumber: serial,
+                usbSerialNumber: serial,
+                interconnectType: isInternal ? "PCI-Express" : "USB",
+                protocolType: "NVMe",
+                isInternal: isInternal,
+                isRemovable: isRemovable,
+                linkSpeedBps: isInternal ? 0 : 480_000_000,
+                linkSpeedFormatted: isInternal ? "PCIe NVMe" : "480 Mbps (High-Speed USB 2.0)",
+                isMounted: true,
+                mountPoint: mountPoint,
+                filesystemType: "apfs",
+                isReadOnly: false,
+                totalBytes: 1_000_000_000_000,
+                freeBytes: 700_000_000_000,
+                purgeableBytes: 0,
+                usedBytes: 300_000_000_000,
+                usedPercent: 30.0,
+                subpathsStatus: [:],
+                canaryOk: true,
+                canaryLatencyMs: 1.5,
+                canaryError: "",
+                smartValid: smartValid,
+                criticalWarning: 0,
+                temperatureCelsius: smartValid ? 38 : 0,
+                temperatureKelvin: smartValid ? 311 : 0,
+                peakTemperatureCelsius: smartValid ? 40 : 0,
+                availableSpare: 100,
+                availableSpareThreshold: 10,
+                percentageUsed: 12,
+                lifeRemainingPercent: 88,
+                totalTerabytesRead: 2.0,
+                totalTerabytesWritten: 4.0,
+                powerCycles: 12,
+                powerOnHours: 240,
+                unsafeShutdowns: 0,
+                mediaErrors: 0,
+                errorInfoLogEntries: 0,
+                statsValid: true,
+                sessionBytesRead: 0,
+                sessionBytesWritten: 0,
+                operationsRead: 0,
+                operationsWritten: 0,
+                errorsRead: 0,
+                errorsWritten: 0,
+                retriesRead: 0,
+                retriesWritten: 0,
+                avgReadLatencyMs: 0.4,
+                avgWriteLatencyMs: 0.5,
+                readThroughputMBps: 10.0,
+                writeThroughputMBps: 10.0,
+                lastVerifyResult: "Not run yet",
+                lastVerifyOk: true,
+                customDriveKey: driveKey,
+                usbCurrentAvailableMa: usbAvailableMa,
+                usbCurrentRequiredMa: usbRequiredMa,
+                smartSourceType: smartSourceType,
+                smartFreshness: smartFreshness,
+                busErrorCount: busErrors,
+                busResetCount: busResets,
+                trendAssessment: trendAssessment,
+                wearForecast: wearForecast
+            )
+        }
+
+        let recentBackupTs: TimeInterval = 1_759_992_800 // 2h earlier
+        let recentHostStamp = isoTimestampFormatter.string(from: Date(timeIntervalSince1970: recentBackupTs))
+        let recentHostTM = TimeMachineStatus(
+            isConfigured: true,
+            destinationNames: ["SecretBackupDisk"],
+            latestBackupTimestamp: recentBackupTs,
+            ageHours: 2.0,
+            lastCheckedTimestamp: 1_760_000_000
+        )
+
+        // 1. SURFACE_READ_ERRORS + missing SMART + recent host backup on external disk
+        let surfaceIssue = HealthIssue(
+            code: "SURFACE_READ_ERRORS",
+            severity: .critical,
+            title: "Physical Surface Read Errors Detected",
+            detail: "1 damaged extent detected at /Users/\(NSUserName())/secret.bin <script>&\"'"
+        )
+        var surfaceSnap = makeAdviceTestSnapshot(
+            severity: .critical,
+            smartValid: false,
+            smartFreshness: .unavailable,
+            issues: [surfaceIssue]
+        )
+        let surfaceAdvice = DriveAdvice.make(snapshot: surfaceSnap, backup: recentHostTM)
+        assertTrue(!surfaceAdvice.isEmpty, "SURFACE_READ_ERRORS must produce advice")
+        let firstAction = surfaceAdvice[0].action
+        let coverage = surfaceAdvice[0].coverage
+        let showsMissingSMART = surfaceAdvice[0].showsMissingSMART
+        assertTrue(firstAction == .verifyBackup, "Expected firstAction == .verifyBackup, got \(firstAction)")
+        assertTrue(coverage == .unknown, "Recent host backup must keep external coverage == .unknown, got \(coverage)")
+        assertTrue(showsMissingSMART, "Missing SMART must remain visible via showsMissingSMART")
+        assertTrue(surfaceAdvice[0].sourceCodes.contains("SURFACE_READ_ERRORS"), "First advice must include original SURFACE_READ_ERRORS code")
+        assertTrue(surfaceAdvice[0].confidence == .limited, "Missing SMART surface advice must report limited confidence")
+        assertTrue(surfaceAdvice[0].backupEvidence?.hostState == .recent, "Host backup state must be .recent")
+        assertTrue(surfaceAdvice[0].backupEvidence?.summary.contains(recentHostStamp) == true, "Recent backup evidence must include timestamp")
+        assertTrue(surfaceAdvice[0].backupEvidence?.summary.localizedCaseInsensitiveContains("external") == true, "Recent host backup must warn external disk inclusion is unverified")
+        assertTrue(surfaceAdvice[0].backupEvidence?.summary.contains("SecretBackupDisk") == false, "Advice text must not embed raw Time Machine destination name")
+        guard let backupIdx = surfaceAdvice.firstIndex(where: { $0.action == .verifyBackup }),
+              let replaceIdx = surfaceAdvice.firstIndex(where: { $0.action == .reviewReplacement }) else {
+            assertTrue(false, "SURFACE_READ_ERRORS must include both verifyBackup and reviewReplacement")
+            return
+        }
+        assertTrue(backupIdx < replaceIdx, "verifyBackup must precede reviewReplacement")
+        assertTrue(surfaceAdvice[replaceIdx].sourceCodes.contains("SURFACE_READ_ERRORS"), "reviewReplacement must carry original code")
+        surfaceSnap.advice = surfaceAdvice
+
+        // 2. Link-only events must show transport checks first and NEVER recommend replacement
+        let linkSnap = makeAdviceTestSnapshot(
+            severity: .warning,
+            smartValid: true,
+            smartFreshness: .live,
+            smartSourceType: 1,
+            issues: [HealthIssue(code: "USB_LINK_DEGRADED", severity: .warning, title: "Link Speed Degraded", detail: "480 Mbps")],
+            usbAvailableMa: 500,
+            usbRequiredMa: 900
+        )
+        let linkAdvice = DriveAdvice.make(snapshot: linkSnap, backup: recentHostTM)
+        assertTrue(linkAdvice.first?.action == .checkTransport, "USB_LINK_DEGRADED must show transport checks first")
+        assertTrue(!linkAdvice.contains(where: { $0.action == .reviewReplacement }), "Link-only USB_LINK_DEGRADED must never recommend replacement")
+        assertTrue(linkAdvice.first?.sourceCodes.contains("USB_LINK_DEGRADED") == true, "Transport advice must retain USB_LINK_DEGRADED code")
+        assertTrue(linkAdvice.first?.evidence.contains("900") == true && linkAdvice.first?.evidence.contains("500") == true, "Transport advice should cite observed power shortfall")
+
+        let phySnap = makeAdviceTestSnapshot(
+            severity: .critical,
+            smartValid: true,
+            smartFreshness: .live,
+            smartSourceType: 1,
+            issues: [HealthIssue(code: "BUS_PHY_ERRORS", severity: .critical, title: "Frequent Storage Bus Resets Detected", detail: "+3 resets")],
+            busErrors: 8,
+            busResets: 3
+        )
+        let phyAdvice = DriveAdvice.make(snapshot: phySnap, backup: nil)
+        assertTrue(phyAdvice.first?.action == .checkTransport, "BUS_PHY_ERRORS must show transport checks first")
+        assertTrue(!phyAdvice.contains(where: { $0.action == .reviewReplacement }), "Link-only BUS_PHY_ERRORS must never recommend replacement")
+        assertTrue(phyAdvice.first?.sourceCodes.contains("BUS_PHY_ERRORS") == true, "Transport advice must retain BUS_PHY_ERRORS code")
+
+        // 3. Confirmed media, spare, and sustained wear evidence prioritize verifyBackup then reviewReplacement
+        let mediaSnap = makeAdviceTestSnapshot(
+            severity: .critical,
+            smartValid: true,
+            smartFreshness: .live,
+            smartSourceType: 1,
+            issues: [HealthIssue(code: "MEDIA_ERRORS", severity: .critical, title: "Media Errors", detail: "2 errors")]
+        )
+        let mediaAdvice = DriveAdvice.make(snapshot: mediaSnap, backup: recentHostTM)
+        assertTrue(mediaAdvice.count >= 2 && mediaAdvice[0].action == .verifyBackup && mediaAdvice[1].action == .reviewReplacement, "MEDIA_ERRORS must order verifyBackup then reviewReplacement")
+        assertTrue(mediaAdvice[1].sourceCodes.contains("MEDIA_ERRORS") && mediaAdvice[1].confidence == .high, "Live MEDIA_ERRORS replacement advice must include code and high confidence")
+
+        let spareSnap = makeAdviceTestSnapshot(
+            severity: .critical,
+            smartValid: true,
+            smartFreshness: .live,
+            smartSourceType: 1,
+            issues: [HealthIssue(code: "SPARE_CRITICAL", severity: .critical, title: "Spare Depleted", detail: "5%")]
+        )
+        let spareAdvice = DriveAdvice.make(snapshot: spareSnap, backup: recentHostTM)
+        assertTrue(spareAdvice.count >= 2 && spareAdvice[0].action == .verifyBackup && spareAdvice[1].action == .reviewReplacement, "SPARE_CRITICAL must order verifyBackup then reviewReplacement")
+        assertTrue(spareAdvice[1].sourceCodes.contains("SPARE_CRITICAL"), "SPARE_CRITICAL replacement advice must carry original code")
+
+        let sustainedWearSnap = makeAdviceTestSnapshot(
+            severity: .healthy,
+            smartValid: true,
+            smartFreshness: .live,
+            smartSourceType: 1,
+            wearForecast: WearForecast(
+                status: .estimated,
+                daysRemaining: 90.0,
+                evidenceDays: 30,
+                percentagePointDelta: 8.0,
+                dailyWearSlopePercent: 0.25,
+                confidence: .high
+            )
+        )
+        let wearAdvice = DriveAdvice.make(snapshot: sustainedWearSnap, backup: recentHostTM)
+        assertTrue(wearAdvice.count >= 2 && wearAdvice[0].action == .verifyBackup && wearAdvice[1].action == .reviewReplacement, "Sustained wear forecast near exhaustion must prioritize verifyBackup then reviewReplacement")
+        assertTrue(wearAdvice[1].confidence == .high, "Sustained wear advice must preserve forecast confidence")
+
+        // 4. Backup evidence states: stale, unconfigured, unknown, failed check, disabled, and TM inspection off
+        let staleTs: TimeInterval = 1_759_654_400
+        let staleStamp = isoTimestampFormatter.string(from: Date(timeIntervalSince1970: staleTs))
+        let staleTM = TimeMachineStatus(isConfigured: true, destinationNames: ["TM"], latestBackupTimestamp: staleTs, ageHours: 96.0, lastCheckedTimestamp: 1_760_000_000)
+        let staleAdvice = DriveAdvice.make(snapshot: makeAdviceTestSnapshot(smartValid: true, smartFreshness: .live, smartSourceType: 1), backup: staleTM, staleThresholdHours: 72)
+        assertTrue(staleAdvice.first?.coverage == .stale && staleAdvice.first?.backupEvidence?.hostState == .stale, "Stale host backup must report .stale")
+        assertTrue(staleAdvice.first?.backupEvidence?.summary.contains(staleStamp) == true, "Stale backup evidence must include timestamp")
+
+        let unconfiguredTM = TimeMachineStatus(isConfigured: false, destinationNames: [], latestBackupTimestamp: nil, ageHours: nil, lastCheckedTimestamp: 1_760_000_000)
+        let unconfAdvice = DriveAdvice.make(snapshot: makeAdviceTestSnapshot(smartValid: true, smartFreshness: .live, smartSourceType: 1), backup: unconfiguredTM)
+        assertTrue(unconfAdvice.first?.coverage == .unconfigured && unconfAdvice.first?.backupEvidence?.hostState == .unconfigured, "Unconfigured TM must report .unconfigured")
+
+        let unknownTM = TimeMachineStatus(isConfigured: true, destinationNames: ["TM"], latestBackupTimestamp: nil, ageHours: nil, lastCheckedTimestamp: 1_760_000_000)
+        let unknownAdvice = DriveAdvice.make(snapshot: makeAdviceTestSnapshot(smartValid: true, smartFreshness: .live, smartSourceType: 1), backup: unknownTM)
+        assertTrue(unknownAdvice.first?.coverage == .unknown && unknownAdvice.first?.backupEvidence?.hostState == .unknown, "Configured TM with no verified timestamp must report .unknown")
+
+        let failedTM = TimeMachineStatus(isConfigured: false, destinationNames: [], latestBackupTimestamp: nil, ageHours: nil, lastCheckedTimestamp: 1_760_000_000, errorMessage: "tmutil destinationinfo timed out")
+        let failedTmAdvice = DriveAdvice.make(snapshot: makeAdviceTestSnapshot(smartValid: true, smartFreshness: .live, smartSourceType: 1), backup: failedTM)
+        assertTrue(failedTmAdvice.first?.coverage == .unknown && failedTmAdvice.first?.backupEvidence?.hostState == .unknown, "Timed-out TM check must report .unknown rather than unconfigured")
+
+        let disabledAdvice = DriveAdvice.make(snapshot: makeAdviceTestSnapshot(smartValid: true, smartFreshness: .live, smartSourceType: 1), backup: nil, staleThresholdHours: 0)
+        assertTrue(disabledAdvice.first?.coverage == .unknown && disabledAdvice.first?.backupEvidence?.hostState == .disabled, "Disabled TM check must report .disabled host state with .unknown coverage")
+
+        // Verify Time Machine inspection remains disabled when configured off
+        final class CountingTMProvider: DiskTelemetryProvider, @unchecked Sendable {
+            let lock = NSLock()
+            var tmCalls = 0
+            let hw: DiskHardwareMetrics
+            let tmStatus: TimeMachineStatus
+            init(hw: DiskHardwareMetrics, tmStatus: TimeMachineStatus) {
+                self.hw = hw
+                self.tmStatus = tmStatus
+            }
+            func readHardwareMetrics(query: String) -> DiskHardwareMetrics { hw }
+            func listAllDevices(maxCount: Int) -> [DiskHardwareMetrics] { [hw] }
+            func findMountPoint(forBsdName bsdName: String) -> String? { "/Volumes/NoTM" }
+            func inspectFilesystem(mountPath: String) -> FilesystemMountMetrics {
+                FilesystemMountMetrics(isMounted: true, mountPoint: mountPath, filesystemType: "apfs", isReadOnly: false, totalBytes: 100_000_000_000, freeBytes: 80_000_000_000, purgeableBytes: 0, usedBytes: 20_000_000_000, usedPercent: 20.0)
+            }
+            func checkSubpaths(mountPoint: String, isMounted: Bool, requiredSubpaths: [String]) -> [String: Bool] { [:] }
+            func currentHostThermalState() -> ProcessInfo.ThermalState { .nominal }
+            func inspectTimeMachineStatus() -> TimeMachineStatus? {
+                lock.lock()
+                tmCalls += 1
+                lock.unlock()
+                return tmStatus
+            }
+        }
+        let tmHw = makeMockDiskHardwareMetrics(found: true, bsdName: "disk77", serialNumber: "ADV_NOTM_1", isInternal: false, smartValid: false)
+        let tmProvider = CountingTMProvider(hw: tmHw, tmStatus: recentHostTM)
+        ConfigManager.shared.updateConfig {
+            $0.monitorAllDisks = false
+            $0.targetVolumePath = "/Volumes/NoTM"
+            $0.targetDeviceQuery = "disk77"
+            $0.enableActiveCanary = false
+            $0.timeMachineStaleWarningHours = 0
+        }
+        let offMulti = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: false, telemetryProvider: tmProvider)
+        assertTrue(tmProvider.tmCalls == 0, "Time Machine inspection must stay disabled when timeMachineStaleWarningHours == 0")
+        assertTrue(offMulti.timeMachineStatus == nil, "timeMachineStatus must remain nil when configured off")
+        assertTrue(offMulti.disks.first?.advice?.first?.backupEvidence?.hostState == .disabled, "Monitor must attach disabled backup evidence when TM inspection is off")
+        assertTrue(offMulti.disks.first?.advice?.first?.showsMissingSMART == true, "No-SMART disk from monitor must keep showsMissingSMART == true")
+
+        // TM_BACKUP_STALE fleet rule remains unchanged
+        let fleetStale = FleetHealthRulePipeline.evaluateFleetIssues(
+            disks: [mediaSnap],
+            hostThermalState: .nominal,
+            timeMachineStatus: staleTM,
+            config: { var c = DiskHealthConfig(); c.timeMachineStaleWarningHours = 72; return c }()
+        )
+        assertTrue(fleetStale.contains(where: { $0.code == "TM_BACKUP_STALE" && $0.severity == .critical }), "TM_BACKUP_STALE fleet rule must remain unchanged and escalate on failing media")
+
+        // 5. Healthy no-SMART disk separates severity from telemetry availability
+        var noSmartHealthy = makeAdviceTestSnapshot(
+            severity: .healthy,
+            smartValid: false,
+            smartFreshness: .unavailable,
+            issues: []
+        )
+        noSmartHealthy.advice = DriveAdvice.make(snapshot: noSmartHealthy, backup: recentHostTM)
+        assertTrue(noSmartHealthy.overallSeverity == .healthy, "No-SMART disk with passing checks must stay HEALTHY")
+        assertTrue(noSmartHealthy.smartAvailabilityLabel == "SMART unavailable", "Expected 'SMART unavailable', got '\(noSmartHealthy.smartAvailabilityLabel)'")
+        assertTrue(noSmartHealthy.advice?.first?.showsMissingSMART == true && noSmartHealthy.advice?.first?.confidence == .unavailable, "No-SMART healthy advice must flag missing SMART and unavailable confidence")
+
+        // 6. Cross-surface parity: Statistics, CLI HealthOutput, redacted JSON and redacted HTML
+        let statsAdvice = StatisticsAndInsightsTab.formattedAdvice(for: surfaceSnap, backup: recentHostTM)
+        assertTrue(statsAdvice == surfaceAdvice, "Statistics helper must return exact ordered advice")
+        assertTrue(StatisticsAndInsightsTab.smartAvailabilityBadgeText(for: noSmartHealthy) == "SMART unavailable", "Statistics SMART badge must read 'SMART unavailable'")
+
+        let cliSingleNoSmart = HealthOutput.formatSingleStatusReport(snapshot: noSmartHealthy, backup: recentHostTM, config: ConfigManager.shared.currentConfig)
+        assertTrue(cliSingleNoSmart.contains("HEALTHY") && cliSingleNoSmart.contains("SMART unavailable"), "CLI status must show HEALTHY and 'SMART unavailable' separately")
+
+        let cliSingleSurface = HealthOutput.formatSingleStatusReport(snapshot: surfaceSnap, backup: recentHostTM, config: ConfigManager.shared.currentConfig)
+        let cliVerifyIdx = cliSingleSurface.range(of: "Verify backup coverage")?.lowerBound
+        let cliReplaceIdx = cliSingleSurface.range(of: "Review replacement plan")?.lowerBound
+        assertTrue(cliVerifyIdx != nil && cliReplaceIdx != nil && cliVerifyIdx! < cliReplaceIdx!, "CLI status must render advice in identical order")
+        assertTrue(cliSingleSurface.contains("SURFACE_READ_ERRORS") && cliSingleSurface.contains("SMART unavailable") && cliSingleSurface.contains(recentHostStamp), "CLI status must include original code, SMART unavailable, and backup timestamp")
+
+        let diagJSONStr = DiagnosticExporter.shared.exportDiagnosticReportJSON(snapshot: surfaceSnap, redact: true)
+        assertTrue(!diagJSONStr.contains("SECRET_ADV_SERIAL_99"), "Redacted JSON must not leak serial")
+        assertTrue(!diagJSONStr.contains("/Users/\(NSUserName())"), "Redacted JSON must not leak user path")
+        assertTrue(!diagJSONStr.contains("SecretBackupDisk"), "Redacted JSON must not leak backup destination")
+        if let jsonData = diagJSONStr.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+           let adviceArr = parsed["advice"] as? [[String: Any]],
+           let evalDict = parsed["evaluation"] as? [String: Any] {
+            assertTrue(evalDict["smartAvailability"] as? String == "SMART unavailable", "JSON evaluation must expose SMART unavailable separately from severity")
+            assertTrue(adviceArr.map { $0["action"] as? String ?? "" } == surfaceAdvice.map(\.action.rawValue), "Redacted JSON advice must match exact order")
+        } else {
+            assertTrue(false, "Redacted JSON must parse and contain ordered advice array")
+        }
+
+        let diagHTML = DiagnosticExporter.shared.exportDiagnosticReportHTML(snapshot: surfaceSnap, redact: true)
+        assertTrue(!diagHTML.contains("SECRET_ADV_SERIAL_99"), "Redacted HTML must not leak serial")
+        assertTrue(!diagHTML.contains("/Users/\(NSUserName())"), "Redacted HTML must not leak user path")
+        assertTrue(!diagHTML.contains("SecretBackupDisk"), "Redacted HTML must not leak backup destination")
+        assertTrue(!diagHTML.contains("<script>"), "Redacted HTML must escape script tags")
+        assertTrue(diagHTML.contains("&lt;script&gt;"), "Redacted HTML must emit escaped script entity")
+        assertTrue(diagHTML.contains("SMART unavailable"), "Redacted HTML must display SMART unavailable separately")
+        let htmlVerifyIdx = diagHTML.range(of: "Verify backup coverage")?.lowerBound
+        let htmlReplaceIdx = diagHTML.range(of: "Review replacement plan")?.lowerBound
+        assertTrue(htmlVerifyIdx != nil && htmlReplaceIdx != nil && htmlVerifyIdx! < htmlReplaceIdx!, "Redacted HTML must render advice in identical order")
+
+        // 7. Build 19/20 snapshot decode compatibility (missing advice & v3.8 fields)
+        let legacyJSON = """
+        {
+          "timestamp": 1700000000,
+          "formattedTime": "2023-11-14 22:13:20",
+          "formattedShortTime": "22:13:20",
+          "overallSeverity": "HEALTHY",
+          "healthScore": 100,
+          "issues": [],
+          "hardwareFound": true,
+          "vendorName": "Legacy",
+          "productName": "Drive",
+          "bsdName": "disk2",
+          "serialNumber": "LEGACY_SN",
+          "isInternal": false,
+          "isRemovable": true,
+          "isMounted": true,
+          "mountPoint": "/Volumes/Legacy",
+          "filesystemType": "apfs",
+          "smartValid": false
+        }
+        """.data(using: .utf8)!
+        if let legacySnap = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: legacyJSON) {
+            assertTrue(legacySnap.advice == nil && legacySnap.smartFreshness == nil, "Legacy snapshot decode must keep optional advice and freshness nil")
+            let fallbackAdvice = DriveAdvice.make(snapshot: legacySnap, backup: nil)
+            assertTrue(fallbackAdvice.first?.showsMissingSMART == true, "Legacy no-SMART snapshot must produce SMART-unavailable advice on demand")
+        } else {
+            assertTrue(false, "Legacy Build 19/20 snapshot JSON must decode cleanly")
+        }
+
+        // 8. Extracted CLIArguments parser equivalence & exit code 64
+        switch CLIFlagSpec.parse(args: ["disk-health", "--status", "--volume=/", "--thin-snapshots", "/Volumes/X", "10", "--format", "json", "-psn_0_12345"]) {
+        case .success(let parsed):
+            assertTrue(parsed.has("--status") && parsed.value(for: "--volume") == "/" && parsed.isJsonFormat, "Valid CLI flags must parse cleanly")
+            assertTrue(parsed.extraArgs["--thin-snapshots"] == ["/Volumes/X", "10"], "Multi-arg flag parsing must match")
+        case .failure(let err):
+            assertTrue(false, "Unexpected CLI parse error: \(err.message)")
+        }
+        let invalidCases: [[String]] = [
+            ["disk-health", "--volume", "--status"],
+            ["disk-health", "--not-a-flag"],
+            ["disk-health", "stray"],
+            ["disk-health", "--status=1"],
+            ["disk-health", "--format", "yaml"],
+            ["disk-health", "--snooze", "disk1", "CODE"]
+        ]
+        for badArgs in invalidCases {
+            switch CLIFlagSpec.parse(args: badArgs) {
+            case .success:
+                assertTrue(false, "Invalid args \(badArgs) must fail with exit 64")
+            case .failure(let err):
+                assertTrue(err.exitCode == 64, "Invalid args \(badArgs) must return exit 64, got \(err.exitCode)")
+            }
+        }
+        assertTrue(CLIFlagSpec.isHeadlessMode(args: ["disk-health", "--status"]), "--status must detect headless CLI mode")
+        assertTrue(!CLIFlagSpec.isHeadlessMode(args: ["disk-health", "--menubar"]), "--menubar must not detect headless CLI mode")
+
+        print("  [OK] DriveAdvice priorities, backup evidence, cross-surface parity, and CLI extraction verified")
+    }
+    testAdvicePriority()
+
 }

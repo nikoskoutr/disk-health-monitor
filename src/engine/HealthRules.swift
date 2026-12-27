@@ -1448,3 +1448,511 @@ enum IncidentTransitionEngine {
         return appended
     }
 }
+
+// MARK: - Actionable Backup & Replacement Advice Engine (v3.8)
+
+extension DriveAdvice {
+    private static let confirmedMediaOrSurfaceCodes: Set<String> = [
+        "SURFACE_READ_ERRORS",
+        "MEDIA_ERRORS",
+        "SMART_CRITICAL_WARNING",
+        "SPARE_CRITICAL",
+        "SPARE_WARNING",
+        "WEAR_CRITICAL",
+        "WEAR_WARNING",
+        "ATA_SMART_FAILED",
+        "ATA_PENDING_UNCORRECTABLE",
+        "ATA_REALLOCATED_SECTORS"
+    ]
+
+    private static let transportIssueCodes: Set<String> = [
+        "BUS_PHY_ERRORS",
+        "USB_LINK_DEGRADED",
+        "IO_DRIVER_RETRIES",
+        "IO_DRIVER_ERRORS",
+        "IO_CONTROLLER_UNRESPONSIVE",
+        "NEW_UNSAFE_SHUTDOWN",
+        "HW_DISCONNECTED"
+    ]
+
+    private static let filesystemIssueCodes: Set<String> = [
+        "VOLUME_VERIFY_FAILED",
+        "CANARY_IO_FAILED",
+        "CANARY_HIGH_LATENCY",
+        "VOLUME_UNMOUNTED",
+        "VOLUME_READONLY",
+        "REQUIRED_PATH_MISSING"
+    ]
+
+    private static let thermalIssueCodes: Set<String> = [
+        "TEMP_CRITICAL",
+        "TEMP_WARNING",
+        "TEMP_RAPID_RISE",
+        "HOST_THERMAL_CRITICAL"
+    ]
+
+    private static let capacityIssueCodes: Set<String> = [
+        "DISK_SPACE_CRITICAL",
+        "DISK_SPACE_WARNING",
+        "APFS_SWAP_PRESSURE"
+    ]
+
+    private static let latencyIssueCodes: Set<String> = [
+        "IO_LATENCY_CRITICAL",
+        "IO_LATENCY_WARNING"
+    ]
+
+    private static let telemetryNoteCodes: Set<String> = [
+        "ERROR_LOG_INCREASED",
+        "IDENTITY_UNRESOLVED"
+    ]
+
+    static func evaluateBackupEvidence(
+        snapshot: DiskHealthSnapshot,
+        backup: TimeMachineStatus?,
+        staleThresholdHours: Int = 72
+    ) -> BackupEvidence {
+        let isExternal = !snapshot.isInternal || snapshot.isRemovable
+
+        guard let tm = backup else {
+            if staleThresholdHours <= 0 {
+                return BackupEvidence(
+                    hostState: .disabled,
+                    coverage: .unknown,
+                    latestBackupTimestamp: nil,
+                    ageHours: nil,
+                    isExternalTarget: isExternal,
+                    summary: "Time Machine inspection is disabled (threshold 0h); backup coverage is unknown."
+                )
+            }
+            return BackupEvidence(
+                hostState: .unknown,
+                coverage: .unknown,
+                latestBackupTimestamp: nil,
+                ageHours: nil,
+                isExternalTarget: isExternal,
+                summary: "Backup status unknown (Time Machine inspection unavailable or deferred)."
+            )
+        }
+
+        if !tm.isConfigured {
+            if let err = tm.errorMessage, !err.isEmpty {
+                return BackupEvidence(
+                    hostState: .unknown,
+                    coverage: .unknown,
+                    latestBackupTimestamp: nil,
+                    ageHours: nil,
+                    isExternalTarget: isExternal,
+                    summary: "Backup status unknown (Time Machine check failed: \(err))."
+                )
+            }
+            return BackupEvidence(
+                hostState: .unconfigured,
+                coverage: .unconfigured,
+                latestBackupTimestamp: nil,
+                ageHours: nil,
+                isExternalTarget: isExternal,
+                summary: "Host Time Machine backup is not configured."
+            )
+        }
+
+        guard let latestTs = tm.latestBackupTimestamp,
+              latestTs.isFinite,
+              let ageHours = tm.ageHours,
+              ageHours.isFinite,
+              ageHours >= 0 else {
+            let suffix = (tm.errorMessage?.isEmpty == false) ? " (\(tm.errorMessage!))" : ""
+            return BackupEvidence(
+                hostState: .unknown,
+                coverage: .unknown,
+                latestBackupTimestamp: nil,
+                ageHours: nil,
+                isExternalTarget: isExternal,
+                summary: "Host Time Machine is configured, but no completed backup timestamp could be verified\(suffix)."
+            )
+        }
+
+        let stamp = isoTimestampFormatter.string(from: Date(timeIntervalSince1970: latestTs))
+        let ageText = ageHours >= 24.0
+            ? String(format: "%.1f days (%.0fh)", ageHours / 24.0, ageHours)
+            : String(format: "%.1f hours", ageHours)
+
+        if staleThresholdHours > 0 && ageHours >= Double(staleThresholdHours) {
+            let scopeNote = isExternal ? " External disk inclusion is not verified." : ""
+            return BackupEvidence(
+                hostState: .stale,
+                coverage: .stale,
+                latestBackupTimestamp: latestTs,
+                ageHours: ageHours,
+                isExternalTarget: isExternal,
+                summary: "Host Time Machine backup is stale (last completed \(stamp), \(ageText) ago, threshold \(staleThresholdHours)h).\(scopeNote)"
+            )
+        }
+
+        let summary = isExternal
+            ? "Recent host Time Machine backup at \(stamp) (\(ageText) ago) does not verify inclusion of external disk."
+            : "Recent host Time Machine backup at \(stamp) (\(ageText) ago); per-volume inclusion and exclusions are not verified."
+        return BackupEvidence(
+            hostState: .recent,
+            coverage: .unknown,
+            latestBackupTimestamp: latestTs,
+            ageHours: ageHours,
+            isExternalTarget: isExternal,
+            summary: summary
+        )
+    }
+
+    static func make(
+        snapshot: DiskHealthSnapshot,
+        backup: TimeMachineStatus?,
+        staleThresholdHours: Int = 72
+    ) -> [DriveAdvice] {
+        let backupEv = evaluateBackupEvidence(
+            snapshot: snapshot,
+            backup: backup,
+            staleThresholdHours: staleThresholdHours
+        )
+        let missingSMART = !snapshot.smartValid || snapshot.smartFreshness == .unavailable
+        let cachedSMART = snapshot.smartValid && snapshot.smartFreshness == .cached
+        let smartNote: String = {
+            if missingSMART {
+                return "SMART unavailable; controller-level media, wear, and spare counters could not be inspected."
+            }
+            if cachedSMART {
+                if let age = snapshot.smartAgeSeconds, age.isFinite, age >= 0 {
+                    return String(format: "SMART telemetry is cached (age %.1fs).", age)
+                }
+                return "SMART telemetry is cached; age could not be confirmed."
+            }
+            return "Backup coverage per volume is not verified automatically."
+        }()
+
+        let baseSmartConfidence: AdviceConfidence = {
+            if missingSMART || cachedSMART { return .limited }
+            return .high
+        }()
+
+        var items: [DriveAdvice] = []
+        let driveKey = snapshot.driveKey
+
+        let mediaIssues = snapshot.issues.filter { confirmedMediaOrSurfaceCodes.contains($0.code) }
+        let transportIssues = snapshot.issues.filter { transportIssueCodes.contains($0.code) }
+        let fsIssues = snapshot.issues.filter { filesystemIssueCodes.contains($0.code) }
+        let thermalIssues = snapshot.issues.filter { thermalIssueCodes.contains($0.code) }
+        let capacityIssues = snapshot.issues.filter { capacityIssueCodes.contains($0.code) }
+        let latencyIssues = snapshot.issues.filter { latencyIssueCodes.contains($0.code) }
+        let noteIssues = snapshot.issues.filter { telemetryNoteCodes.contains($0.code) }
+
+        let wf = snapshot.effectiveWearForecast
+        let isWearDepleted = (wf.status == .depleted)
+        let isWearNearLimit = (wf.status == .estimated && (wf.daysRemaining ?? .infinity) <= 180.0 && wf.confidence != .none)
+        let hasSustainedWearEvidence = isWearDepleted || isWearNearLimit
+
+        if !mediaIssues.isEmpty || hasSustainedWearEvidence {
+            var codes = Array(Set(mediaIssues.map(\.code))).sorted()
+            if isWearDepleted {
+                codes.append("WEAR_FORECAST_DEPLETED")
+            } else if isWearNearLimit {
+                codes.append("WEAR_FORECAST_NEAR_LIMIT")
+            }
+            let codeList = codes.joined(separator: ", ")
+
+            let hasSurfaceReadErrors = mediaIssues.contains { $0.code == "SURFACE_READ_ERRORS" }
+            let hasCriticalIssue = mediaIssues.contains { $0.severity == .critical } || isWearDepleted
+
+            let mediaConfidence: AdviceConfidence
+            if hasSustainedWearEvidence && mediaIssues.isEmpty {
+                switch wf.confidence {
+                case .high: mediaConfidence = .high
+                case .limited: mediaConfidence = .limited
+                case .none: mediaConfidence = (isWearDepleted && !missingSMART && !cachedSMART) ? .limited : .unavailable
+                }
+            } else if hasSurfaceReadErrors && missingSMART {
+                mediaConfidence = .limited
+            } else if !mediaIssues.isEmpty {
+                mediaConfidence = baseSmartConfidence
+            } else {
+                mediaConfidence = .limited
+            }
+
+            let wearEvidencePart: String = hasSustainedWearEvidence
+                ? " Qualified wear forecast: \(wf.qualifiedDisplaySummary)."
+                : ""
+            let mediaEvidence = "Observed codes: \(codeList).\(wearEvidencePart) \(backupEv.summary)"
+            let mediaUncertainty: String = {
+                var parts: [String] = []
+                if missingSMART {
+                    parts.append("SMART unavailable; controller-level media, wear, and spare counters could not be inspected.")
+                } else if cachedSMART {
+                    parts.append(smartNote)
+                }
+                if backupEv.coverage == .unknown {
+                    parts.append("Host backup evidence does not confirm this disk's files are included.")
+                }
+                if hasSustainedWearEvidence {
+                    parts.append("Wear forecasts are advisory estimates, not exact failure dates.")
+                }
+                return parts.isEmpty ? "Monitor counters after confirming backups." : parts.joined(separator: " ")
+            }()
+
+            items.append(DriveAdvice(
+                id: "\(driveKey):verifyBackup:\(codeList)",
+                priority: hasCriticalIssue ? .urgent : .high,
+                action: .verifyBackup,
+                title: hasCriticalIssue ? "Verify backup coverage immediately" : "Verify backup coverage",
+                reason: "Confirmed media, surface, spare, or sustained wear evidence increases data-loss risk.",
+                evidence: mediaEvidence,
+                uncertainty: mediaUncertainty,
+                sourceCodes: codes,
+                confidence: mediaConfidence,
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: missingSMART
+            ))
+
+            items.append(DriveAdvice(
+                id: "\(driveKey):reviewReplacement:\(codeList)",
+                priority: hasCriticalIssue ? .high : .advisory,
+                action: .reviewReplacement,
+                title: "Review drive replacement plan",
+                reason: "Confirmed media, spare, surface, or sustained wear evidence warrants planning replacement after confirming backups.",
+                evidence: "Observed codes: \(codeList).\(wearEvidencePart)",
+                uncertainty: mediaUncertainty,
+                sourceCodes: codes,
+                confidence: mediaConfidence,
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: missingSMART
+            ))
+        }
+
+        if !transportIssues.isEmpty {
+            let codes = Array(Set(transportIssues.map(\.code))).sorted()
+            let codeList = codes.joined(separator: ", ")
+            let hasSevereTransport = transportIssues.contains { $0.severity == .critical }
+            var evidenceParts = ["Observed transport codes: \(codeList)."]
+            if snapshot.usbCurrentAvailableMa > 0 && snapshot.usbCurrentRequiredMa > 0 && snapshot.usbCurrentRequiredMa > snapshot.usbCurrentAvailableMa {
+                evidenceParts.append("Observed USB power draw \(snapshot.usbCurrentRequiredMa) mA exceeds \(snapshot.usbCurrentAvailableMa) mA available.")
+            }
+            if snapshot.busErrorCount > 0 || snapshot.busResetCount > 0 {
+                evidenceParts.append("PHY errors: \(snapshot.busErrorCount), resets: \(snapshot.busResetCount).")
+            }
+            let transportUncertainty = missingSMART
+                ? "SMART unavailable; transport symptoms alone do not prove media failure. Check cable, port, and power first."
+                : "Transport symptoms alone do not prove media failure; rule out cable, port, hub, or power faults before replacing hardware."
+            items.append(DriveAdvice(
+                id: "\(driveKey):checkTransport:\(codeList)",
+                priority: hasSevereTransport ? .high : .advisory,
+                action: .checkTransport,
+                title: "Check cable, port, and enclosure power",
+                reason: "Isolated link or bus symptoms point to transport instability rather than confirmed media failure.",
+                evidence: evidenceParts.joined(separator: " "),
+                uncertainty: transportUncertainty,
+                sourceCodes: codes,
+                confidence: missingSMART ? .limited : .high,
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: missingSMART
+            ))
+        }
+
+        if !fsIssues.isEmpty {
+            let codes = Array(Set(fsIssues.map(\.code))).sorted()
+            let codeList = codes.joined(separator: ", ")
+            let hasCriticalFs = fsIssues.contains { $0.severity == .critical }
+            if hasCriticalFs && !items.contains(where: { $0.action == .verifyBackup }) {
+                items.append(DriveAdvice(
+                    id: "\(driveKey):verifyBackup:fs:\(codeList)",
+                    priority: .urgent,
+                    action: .verifyBackup,
+                    title: "Verify backup coverage before volume repair",
+                    reason: "Filesystem or mount faults put data accessibility at risk.",
+                    evidence: "Observed codes: \(codeList). \(backupEv.summary)",
+                    uncertainty: smartNote,
+                    sourceCodes: codes,
+                    confidence: .limited,
+                    coverage: backupEv.coverage,
+                    backupEvidence: backupEv,
+                    showsMissingSMART: missingSMART
+                ))
+            }
+            items.append(DriveAdvice(
+                id: "\(driveKey):verifyFilesystem:\(codeList)",
+                priority: hasCriticalFs ? .high : .advisory,
+                action: .verifyFilesystem,
+                title: "Inspect volume and filesystem state",
+                reason: "Mount, read-only, canary, or verification issues require manual inspection.",
+                evidence: "Observed codes: \(codeList).",
+                uncertainty: "Automated monitoring does not run repairs. \(smartNote)",
+                sourceCodes: codes,
+                confidence: hasCriticalFs ? .high : .limited,
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: missingSMART
+            ))
+        }
+
+        if !thermalIssues.isEmpty {
+            let codes = Array(Set(thermalIssues.map(\.code))).sorted()
+            let codeList = codes.joined(separator: ", ")
+            let hasCritical = thermalIssues.contains { $0.severity == .critical }
+            items.append(DriveAdvice(
+                id: "\(driveKey):checkThermal:\(codeList)",
+                priority: hasCritical ? .high : .advisory,
+                action: .checkThermal,
+                title: "Monitor temperature and airflow",
+                reason: "Elevated drive temperature can cause throttling or accelerate wear.",
+                evidence: "Observed codes: \(codeList).",
+                uncertainty: missingSMART ? "Reading comes from non-SMART thermal telemetry." : "Ambient load and sustained writes affect temperature.",
+                sourceCodes: codes,
+                confidence: cachedSMART ? .limited : (snapshot.hasTemperature ? .high : .limited),
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: missingSMART
+            ))
+        }
+
+        if !capacityIssues.isEmpty {
+            let codes = Array(Set(capacityIssues.map(\.code))).sorted()
+            let codeList = codes.joined(separator: ", ")
+            let hasCritical = capacityIssues.contains { $0.severity == .critical }
+            items.append(DriveAdvice(
+                id: "\(driveKey):checkCapacity:\(codeList)",
+                priority: hasCritical ? .high : .advisory,
+                action: .checkCapacity,
+                title: "Review capacity and purgeable space",
+                reason: "Low free space increases APFS snapshot, swap, and write pressure.",
+                evidence: "Observed codes: \(codeList).",
+                uncertainty: "Purgeable space and snapshots can affect reported free capacity.",
+                sourceCodes: codes,
+                confidence: .high,
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: missingSMART
+            ))
+        }
+
+        if !latencyIssues.isEmpty {
+            let codes = Array(Set(latencyIssues.map(\.code))).sorted()
+            let codeList = codes.joined(separator: ", ")
+            let hasCritical = latencyIssues.contains { $0.severity == .critical }
+            items.append(DriveAdvice(
+                id: "\(driveKey):checkLatency:\(codeList)",
+                priority: hasCritical ? .high : .advisory,
+                action: .checkLatency,
+                title: "Review active I/O workload and latency",
+                reason: "Elevated driver latency may reflect heavy workload, throttling, or early slowdown.",
+                evidence: "Observed codes: \(codeList).",
+                uncertainty: "Short latency spikes do not prove drive failure.",
+                sourceCodes: codes,
+                confidence: .limited,
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: missingSMART
+            ))
+        }
+
+        if !noteIssues.isEmpty {
+            let codes = Array(Set(noteIssues.map(\.code))).sorted()
+            let codeList = codes.joined(separator: ", ")
+            items.append(DriveAdvice(
+                id: "\(driveKey):checkTelemetry:\(codeList)",
+                priority: .advisory,
+                action: .checkTelemetry,
+                title: "Review telemetry and identity notes",
+                reason: "Additional diagnostic counters or unresolved identity need operator review.",
+                evidence: "Observed codes: \(codeList).",
+                uncertainty: "These signals alone do not justify drive replacement.",
+                sourceCodes: codes,
+                confidence: .limited,
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: missingSMART
+            ))
+        }
+
+        if let degrading = snapshot.trendAssessment?.degradingMetrics, !degrading.isEmpty {
+            let labels = degrading.map { "\($0.metric.displayLabel) (\($0.confidence.displayLabel))" }.joined(separator: ", ")
+            let worstConfidence: AdviceConfidence = degrading.contains(where: { $0.confidence == .limited }) ? .limited : .high
+            items.append(DriveAdvice(
+                id: "\(driveKey):trend:degrading",
+                priority: .advisory,
+                action: .monitor,
+                title: "Advisory sustained baseline shift",
+                reason: "Recent 3-hour observations deviated from the prior 30-day baseline.",
+                evidence: "Metrics: \(labels).",
+                uncertainty: "Advisory trend only; does not alter severity or justify replacement by itself.",
+                sourceCodes: degrading.map { "TREND_\($0.metric.rawValue.uppercased())" },
+                confidence: worstConfidence,
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: missingSMART
+            ))
+        }
+
+        if (backupEv.hostState == .stale || backupEv.hostState == .unconfigured) &&
+            !items.contains(where: { $0.action == .verifyBackup }) {
+            let codes = backupEv.hostState == .stale ? ["TM_BACKUP_STALE"] : []
+            items.append(DriveAdvice(
+                id: "\(driveKey):verifyBackup:host",
+                priority: .advisory,
+                action: .verifyBackup,
+                title: backupEv.hostState == .stale ? "Verify host backup freshness" : "Review backup configuration",
+                reason: backupEv.hostState == .stale
+                    ? "Host backup exceeds the configured freshness threshold."
+                    : "No host Time Machine destination is configured.",
+                evidence: backupEv.summary,
+                uncertainty: backupEv.isExternalTarget
+                    ? "External disk backup inclusion cannot be verified automatically."
+                    : "Per-volume backup inclusion and exclusions are not inspected.",
+                sourceCodes: codes,
+                confidence: .high,
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: missingSMART
+            ))
+        }
+
+        if missingSMART && items.isEmpty {
+            items.append(DriveAdvice(
+                id: "\(driveKey):smartUnavailable",
+                priority: .info,
+                action: .checkTelemetry,
+                title: "SMART unavailable",
+                reason: "SMART unavailable — remaining checks passed (\(snapshot.overallSeverity.rawValue)).",
+                evidence: "Telemetry source: \(snapshot.smartSourceTypeFormatted). \(backupEv.summary)",
+                uncertainty: "Controller-level media, wear, and spare counters could not be inspected; severity reflects only available checks.",
+                sourceCodes: [],
+                confidence: .unavailable,
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: true
+            ))
+        } else if items.isEmpty {
+            items.append(DriveAdvice(
+                id: "\(driveKey):monitor",
+                priority: .info,
+                action: .monitor,
+                title: "No immediate action required",
+                reason: "No active disk fault rules triggered.",
+                evidence: "SMART status: \(snapshot.smartAvailabilityLabel). \(backupEv.summary)",
+                uncertainty: smartNote,
+                sourceCodes: [],
+                confidence: cachedSMART ? .limited : .high,
+                coverage: backupEv.coverage,
+                backupEvidence: backupEv,
+                showsMissingSMART: missingSMART
+            ))
+        }
+
+        return items.sorted { lhs, rhs in
+            if lhs.priority != rhs.priority {
+                return lhs.priority > rhs.priority
+            }
+            if lhs.action.sortOrder != rhs.action.sortOrder {
+                return lhs.action.sortOrder < rhs.action.sortOrder
+            }
+            return lhs.id < rhs.id
+        }
+    }
+}

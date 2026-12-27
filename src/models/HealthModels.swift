@@ -197,6 +197,138 @@ struct DriveIncident: Codable, Sendable, Equatable, Identifiable {
     let suggestions: [String]
 }
 
+// MARK: - Actionable Drive Advice & Backup Coverage Models (v3.8)
+
+enum AdvicePriority: Int, Codable, Sendable, Equatable, Comparable {
+    case info = 0
+    case advisory = 1
+    case high = 2
+    case urgent = 3
+
+    static func < (lhs: AdvicePriority, rhs: AdvicePriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .info: return "Info"
+        case .advisory: return "Advisory"
+        case .high: return "High"
+        case .urgent: return "Urgent"
+        }
+    }
+}
+
+enum AdviceAction: String, Codable, Sendable, Equatable {
+    case verifyBackup
+    case reviewReplacement
+    case checkTransport
+    case verifyFilesystem
+    case checkThermal
+    case checkCapacity
+    case checkLatency
+    case checkTelemetry
+    case monitor
+
+    var displayLabel: String {
+        switch self {
+        case .verifyBackup: return "Verify backup coverage"
+        case .reviewReplacement: return "Review replacement plan"
+        case .checkTransport: return "Check cable, port, and power"
+        case .verifyFilesystem: return "Inspect volume / filesystem"
+        case .checkThermal: return "Monitor temperature and airflow"
+        case .checkCapacity: return "Review capacity and free space"
+        case .checkLatency: return "Review I/O workload and latency"
+        case .checkTelemetry: return "Review telemetry availability"
+        case .monitor: return "Continue routine monitoring"
+        }
+    }
+
+    var sortOrder: Int {
+        switch self {
+        case .verifyBackup: return 0
+        case .reviewReplacement: return 1
+        case .checkTransport: return 2
+        case .verifyFilesystem: return 3
+        case .checkThermal: return 4
+        case .checkCapacity: return 5
+        case .checkLatency: return 6
+        case .checkTelemetry: return 7
+        case .monitor: return 8
+        }
+    }
+}
+
+enum BackupCoverageStatus: String, Codable, Sendable, Equatable {
+    case unknown
+    case unconfigured
+    case stale
+
+    var displayLabel: String {
+        switch self {
+        case .unknown: return "Coverage unknown"
+        case .unconfigured: return "Backup unconfigured"
+        case .stale: return "Backup stale"
+        }
+    }
+}
+
+enum HostBackupState: String, Codable, Sendable, Equatable {
+    case disabled
+    case unknown
+    case unconfigured
+    case stale
+    case recent
+
+    var displayLabel: String {
+        switch self {
+        case .disabled: return "Inspection disabled"
+        case .unknown: return "Unknown"
+        case .unconfigured: return "Unconfigured"
+        case .stale: return "Stale"
+        case .recent: return "Recent host backup"
+        }
+    }
+}
+
+struct BackupEvidence: Codable, Sendable, Equatable {
+    let hostState: HostBackupState
+    let coverage: BackupCoverageStatus
+    let latestBackupTimestamp: TimeInterval?
+    let ageHours: Double?
+    let isExternalTarget: Bool
+    let summary: String
+}
+
+enum AdviceConfidence: String, Codable, Sendable, Equatable {
+    case unavailable
+    case limited
+    case high
+
+    var displayLabel: String {
+        switch self {
+        case .unavailable: return "Unavailable"
+        case .limited: return "Limited"
+        case .high: return "High"
+        }
+    }
+}
+
+struct DriveAdvice: Codable, Sendable, Equatable, Identifiable {
+    let id: String
+    let priority: AdvicePriority
+    let action: AdviceAction
+    let title: String
+    let reason: String
+    let evidence: String
+    let uncertainty: String
+    let sourceCodes: [String]
+    let confidence: AdviceConfidence
+    let coverage: BackupCoverageStatus
+    let backupEvidence: BackupEvidence?
+    let showsMissingSMART: Bool
+}
+
 enum IncidentTransitionKind: String, Codable, Sendable, Equatable {
     case opened
     case severityChanged
@@ -914,6 +1046,9 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
     // Grouped Per-Drive Health Incidents (v3.8)
     var incidents: [DriveIncident]? = nil
 
+    // Actionable, Uncertainty-Aware Drive Advice (v3.8)
+    var advice: [DriveAdvice]? = nil
+
     init(
         timestamp: TimeInterval,
         formattedTime: String,
@@ -1001,7 +1136,8 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         p95TemperatureCelsius: Int = 0,
         trendAssessment: TrendAssessment? = nil,
         wearForecast: WearForecast? = nil,
-        incidents: [DriveIncident]? = nil
+        incidents: [DriveIncident]? = nil,
+        advice: [DriveAdvice]? = nil
     ) {
         self.timestamp = timestamp
         self.formattedTime = formattedTime
@@ -1090,6 +1226,7 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         self.trendAssessment = trendAssessment
         self.wearForecast = wearForecast
         self.incidents = incidents
+        self.advice = advice
     }
 
     init(from decoder: Decoder) throws {
@@ -1202,6 +1339,23 @@ struct DiskHealthSnapshot: Codable, Sendable, Equatable {
         trendAssessment = try c.decodeIfPresent(TrendAssessment.self, forKey: .trendAssessment)
         wearForecast = try c.decodeIfPresent(WearForecast.self, forKey: .wearForecast)
         incidents = try c.decodeIfPresent([DriveIncident].self, forKey: .incidents)
+        advice = try c.decodeIfPresent([DriveAdvice].self, forKey: .advice)
+    }
+
+    var smartAvailabilityLabel: String {
+        if !smartValid || smartFreshness == .unavailable {
+            return "SMART unavailable"
+        }
+        switch smartFreshness {
+        case .live:
+            return "SMART live"
+        case .cached:
+            return "SMART cached"
+        case .unavailable:
+            return "SMART unavailable"
+        case .none:
+            return "SMART available (freshness unknown)"
+        }
     }
 
     var isWearForecastSupported: Bool {
