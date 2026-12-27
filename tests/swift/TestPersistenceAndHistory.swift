@@ -1796,6 +1796,28 @@ private func testWearCoverage() {
     let estHTML = DiagnosticExporter.shared.exportDiagnosticReportHTML(snapshot: estSnap, redact: false)
     assertTrue(estHTML.contains("~2 Years") && estHTML.contains("9 days") && estHTML.contains("Limited"), "HTML export must display rounded estimate, evidence count, and confidence")
 
+    // 10b. Non-finite rolling TBW and p95 latency values must sanitize cleanly in JSON and HTML exports
+    var nonFiniteExportSnap = estSnap
+    nonFiniteExportSnap.rolling7dTerabytesWrittenPerDay = .nan
+    nonFiniteExportSnap.rolling30dTerabytesWrittenPerDay = .infinity
+    nonFiniteExportSnap.p95WriteLatencyMs = -.infinity
+    let nfJSON = DiagnosticExporter.shared.exportDiagnosticReportJSON(snapshot: nonFiniteExportSnap, redact: false)
+    let nfJSONLower = nfJSON.lowercased()
+    assertTrue(!nfJSONLower.contains("nan") && !nfJSONLower.contains("infinity"), "JSON export must not serialize nan/infinity for non-finite rolling/p95 metrics")
+    if let nfData = nfJSON.data(using: .utf8),
+       let nfObj = try? JSONSerialization.jsonObject(with: nfData) as? [String: Any],
+       let rfObj = nfObj["rollingForecasts"] as? [String: Any] {
+        assertTrue((rfObj["rolling7dTBPerDay"] as? Double) == 0.0, "Non-finite rolling7dTBPerDay must sanitize to 0.0")
+        assertTrue((rfObj["rolling30dTBPerDay"] as? Double) == 0.0, "Non-finite rolling30dTBPerDay must sanitize to 0.0")
+        assertTrue((rfObj["p95WriteLatencyMs"] as? Double) == 0.0, "Non-finite p95WriteLatencyMs must sanitize to 0.0")
+    } else {
+        assertTrue(false, "Non-finite rolling/p95 JSON export must remain valid JSON")
+    }
+    let nfHTML = DiagnosticExporter.shared.exportDiagnosticReportHTML(snapshot: nonFiniteExportSnap, redact: false)
+    let nfHTMLLower = nfHTML.lowercased()
+    assertTrue(nfHTML.contains("7-Day: 0.000 TB/day") && nfHTML.contains("30-Day: 0.000 TB/day") && nfHTML.contains("Write Latency: 0.00 ms"), "HTML export must sanitize non-finite rolling TBW and p95 latency to 0.000 / 0.00")
+    assertTrue(!nfHTMLLower.contains("nan") && !nfHTMLLower.contains("infinity"), "HTML export must not contain NaN or Infinity strings")
+
     // 11. Live DiskHealthMonitor wiring populates snapshot.wearForecast cleanly
     do {
         let monitor = DiskHealthMonitor.shared
@@ -1874,6 +1896,243 @@ private func testWearCoverage() {
         mock.allDevices = [hwAta]; mock.hardwareMetricsByQuery[liveMount] = hwAta
         let snapAta = monitor.evaluateHealthAt(nowTs: baseDay + 3000, uptimeNs: 30_000_000_000, persistState: false, telemetryProvider: mock)
         assertTrue(snapAta.wearForecast?.status == .unavailable, "Live ATA drive must populate wearForecast=.unavailable, got \(String(describing: snapAta.wearForecast))")
+    }
+
+    // 12. wearHistoryPoints(for:upTo:) archive + in-memory merge, 90d cutoff, same-day overlap & live evaluateHealthAt wiring
+    do {
+        let nowUtcMidnight = floor(Date().timeIntervalSince1970 / 86_400.0) * 86_400.0
+        // Next UTC day at 12:00 ensures anchorNow >= wall-clock during preloadArchivesAsync and +/-600s stays within the same UTC day
+        let anchorNow = nowUtcMidnight + 86_400.0 + 43_200.0
+        let spanTs: (Int, TimeInterval) -> TimeInterval = { dayIdx, offsetSec in
+            anchorNow - (Double(20 - dayIdx) * 86_400.0) + offsetSec
+        }
+        let cutoff90 = anchorNow - (90.0 * 86_400.0)
+
+        let makeSnapAt: (String, TimeInterval, UInt8) -> DiskHealthSnapshot = { serial, ts, wear in
+            DiskHealthSnapshot(
+                timestamp: ts,
+                formattedTime: "2026-12-27 12:00:00",
+                formattedShortTime: "12:00:00",
+                overallSeverity: .healthy,
+                healthScore: 100,
+                issues: [],
+                hardwareFound: true,
+                vendorName: "Test",
+                productName: "WearMergeSSD",
+                productRevision: "1.0",
+                bsdName: "disk94",
+                serialNumber: serial,
+                usbSerialNumber: serial,
+                interconnectType: "PCI-Express",
+                protocolType: "NVMe",
+                isInternal: true,
+                isRemovable: false,
+                linkSpeedBps: 0,
+                linkSpeedFormatted: "Internal",
+                isMounted: true,
+                mountPoint: "/Volumes/WearLive94",
+                filesystemType: "apfs",
+                isReadOnly: false,
+                totalBytes: 1_000_000_000_000,
+                freeBytes: 500_000_000_000,
+                usedBytes: 500_000_000_000,
+                usedPercent: 50.0,
+                subpathsStatus: [:],
+                canaryOk: true,
+                canaryLatencyMs: 1.0,
+                canaryError: "",
+                smartValid: true,
+                criticalWarning: 0,
+                temperatureCelsius: 40,
+                peakTemperatureCelsius: 40,
+                availableSpare: 100,
+                availableSpareThreshold: 10,
+                percentageUsed: wear,
+                lifeRemainingPercent: max(0, 100 - Int(wear)),
+                totalTerabytesRead: 10.0,
+                totalTerabytesWritten: 20.0,
+                powerCycles: 5,
+                powerOnHours: 1000,
+                unsafeShutdowns: 0,
+                mediaErrors: 0,
+                errorInfoLogEntries: 0,
+                statsValid: true,
+                sessionBytesRead: 0,
+                sessionBytesWritten: 0,
+                operationsRead: 100,
+                operationsWritten: 100,
+                errorsRead: 0,
+                errorsWritten: 0,
+                retriesRead: 0,
+                retriesWritten: 0,
+                avgReadLatencyMs: 0.5,
+                avgWriteLatencyMs: 0.5,
+                readThroughputMBps: 10.0,
+                writeThroughputMBps: 10.0,
+                lastVerifyResult: "Verified OK",
+                lastVerifyOk: true,
+                smartSourceType: 1,
+                smartFreshness: .live
+            )
+        }
+
+        // 12a. Isolated TelemetryHistoryStore with preloaded archive + overlapping in-memory points + 90d/future boundaries
+        let tmpDir = NSTemporaryDirectory()
+        let isoHistPath = (tmpDir as NSString).appendingPathComponent("dhm_wear_merge_\(UUID().uuidString)_history.json")
+        let isoArchDir = "\(isoHistPath).archive"
+        let mergeKey = "SN_WEAR_MERGE_94"
+        defer {
+            try? FileManager.default.removeItem(atPath: isoHistPath)
+            try? FileManager.default.removeItem(atPath: isoArchDir)
+            try? FileManager.default.removeItem(atPath: "\(isoHistPath).lock")
+        }
+        try? FileManager.default.createDirectory(atPath: isoArchDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let archTooOld = makeWearPt(cutoff90 - 1.0, 5, .live, nil)      // excluded (< 90d cutoff)
+        let archExactBoundary = makeWearPt(cutoff90, 9, .live, nil)     // included (== 90d cutoff)
+        let archDay18Earlier = makeWearPt(spanTs(18, -600.0), 11, .live, nil) // earlier on day 18 (overridden by in-memory 12%)
+        let archRows: [TelemetryHistoryPoint] = [
+            archTooOld,
+            archExactBoundary,
+            makeWearPt(spanTs(0, 0), 10, .live, nil),
+            makeWearPt(spanTs(1, 0), 10, .live, nil),
+            makeWearPt(spanTs(2, 0), 10, .live, nil),
+            makeWearPt(spanTs(5, 0), 11, .live, nil),
+            makeWearPt(spanTs(10, 0), 11, .live, nil),
+            makeWearPt(spanTs(15, 0), 11, .live, nil),
+            archDay18Earlier
+        ]
+        let enc = JSONEncoder()
+        let archContent = archRows
+            .compactMap { try? enc.encode($0) }
+            .compactMap { String(data: $0, encoding: .utf8) }
+            .joined(separator: "\n") + "\n"
+        _ = AtomicFileWriter.writeRestricted(data: Data(archContent.utf8), toPath: "\(isoArchDir)/\(mergeKey).jsonl", permissions: 0o600)
+
+        let isoStore = TelemetryHistoryStore(customFilePath: isoHistPath)
+        let preloadSem = DispatchSemaphore(value: 0)
+        isoStore.preloadArchivesAsync(driveKeys: [mergeKey], completion: { preloadSem.signal() })
+        assertTrue(preloadSem.wait(timeout: .now() + 5.0) == .success, "wearHistoryPoints preloadArchivesAsync must finish within 5s")
+
+        // Seed in-memory points overlapping day 18 plus days 19 and 20
+        isoStore.recordSnapshot(makeSnapAt(mergeKey, spanTs(18, 0), 12), force: true, persistToDisk: false)
+        isoStore.recordSnapshot(makeSnapAt(mergeKey, spanTs(19, 0), 12), force: true, persistToDisk: false)
+        isoStore.recordSnapshot(makeSnapAt(mergeKey, spanTs(20, 0), 12), force: true, persistToDisk: false)
+
+        let mergedWearPts = isoStore.wearHistoryPoints(for: mergeKey, upTo: anchorNow)
+        assertTrue(!mergedWearPts.contains(where: { $0.timestamp < cutoff90 }), "wearHistoryPoints must exclude points older than 90d cutoff")
+        assertTrue(mergedWearPts.contains(where: { $0.timestamp == cutoff90 }), "wearHistoryPoints must include point exactly on 90d cutoff boundary")
+        // Verify archive point strictly before earliestInMem (spanTs(18, -600)) and in-memory spanTs(18, 0) are both intact without duplicating spanTs(18, 0)
+        let day18Pts = mergedWearPts.filter { TelemetryHistoryPoint.utcDayBucket(for: $0.timestamp) == TelemetryHistoryPoint.utcDayBucket(for: spanTs(18, 0)) }
+        assertTrue(day18Pts.count == 2 && day18Pts.last?.percentageUsed == 12, "Same-day archive+in-memory overlap must preserve chronological order ending with in-memory 12%, got \(day18Pts.map { $0.percentageUsed })")
+        // Verify future points newer than upTo are excluded (tested separately so recordSnapshot's 90d prune tracks anchorNow+3600)
+        isoStore.recordSnapshot(makeSnapAt(mergeKey, anchorNow + 3600.0, 99), force: true, persistToDisk: false)
+        let ptsExcludingFuture = isoStore.wearHistoryPoints(for: mergeKey, upTo: anchorNow)
+        assertTrue(!ptsExcludingFuture.contains(where: { $0.timestamp > anchorNow }), "wearHistoryPoints must exclude points newer than upTo")
+        // Filter out the synthetic 90d-boundary 9% point (which would create an artificial reset before day 0) when asserting the 20-day 10%->12% slope
+        let spanOnlyForecast = WearForecast.estimate(points: mergedWearPts.filter { $0.timestamp >= spanTs(0, 0) })
+        assertTrue(spanOnlyForecast.status == .estimated && spanOnlyForecast.evidenceDays == 9 && spanOnlyForecast.confidence == .limited, "Merged archive+in-memory wear series must produce 9-day limited estimate, got \(spanOnlyForecast)")
+        if let days = spanOnlyForecast.daysRemaining {
+            assertTrue(days.isFinite && abs(days - 880.0) < 1.0, "Merged archive+in-memory series must yield ~880 days, got \(days)")
+        } else {
+            assertTrue(false, "Merged archive+in-memory series must produce non-nil daysRemaining")
+        }
+
+        // 12b. Live evaluateHealthAt warms populated JSONL archive on disk and merges with in-memory same-day overlap
+        let monitor = DiskHealthMonitor.shared
+        let sharedStore = TelemetryHistoryStore.shared
+        let cfgMgr = ConfigManager.shared
+        let savedTargetMode = cfgMgr.currentConfig.targetMode
+        let savedMonitorAll = cfgMgr.currentConfig.monitorAllDisks
+        let savedTargets = cfgMgr.currentConfig.monitoredTargets
+        let savedSelected = cfgMgr.currentConfig.selectedTargets
+        let savedTargetVol = cfgMgr.currentConfig.targetVolumePath
+        let savedTargetDev = cfgMgr.currentConfig.targetDeviceQuery
+        let liveKey94 = "SN_WEAR_ARCHIVE_94"
+        let liveArchDir = "\(cfgMgr.configDir)/history"
+        let liveArchPath = "\(liveArchDir)/\(liveKey94).jsonl"
+        defer {
+            cfgMgr.updateConfig { cfg in
+                cfg.targetMode = savedTargetMode
+                cfg.monitorAllDisks = savedMonitorAll
+                cfg.monitoredTargets = savedTargets
+                cfg.selectedTargets = savedSelected
+                cfg.targetVolumePath = savedTargetVol
+                cfg.targetDeviceQuery = savedTargetDev
+            }
+            try? FileManager.default.removeItem(atPath: liveArchPath)
+            try? FileManager.default.removeItem(atPath: "\(liveArchPath).lock")
+            monitor.clearCurrentSnapshotForTesting()
+            sharedStore.clearAll(persistToDisk: false)
+        }
+
+        try? FileManager.default.createDirectory(atPath: liveArchDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let liveArchRows = [
+            makeWearPt(cutoff90 - 86_400.0, 99, .live, nil), // excluded (> 90d)
+            makeWearPt(spanTs(0, 0), 10, .live, nil),
+            makeWearPt(spanTs(1, 0), 10, .live, nil),
+            makeWearPt(spanTs(2, 0), 10, .live, nil),
+            makeWearPt(spanTs(5, 0), 11, .live, nil),
+            makeWearPt(spanTs(10, 0), 11, .live, nil),
+            makeWearPt(spanTs(15, 0), 11, .live, nil),
+            makeWearPt(spanTs(18, -600.0), 11, .live, nil)
+        ]
+        let liveArchContent = liveArchRows
+            .compactMap { try? enc.encode($0) }
+            .compactMap { String(data: $0, encoding: .utf8) }
+            .joined(separator: "\n") + "\n"
+        _ = AtomicFileWriter.writeRestricted(data: Data(liveArchContent.utf8), toPath: liveArchPath, permissions: 0o600)
+
+        let liveMount94 = "/Volumes/WearLive94"
+        cfgMgr.updateConfig { cfg in
+            cfg.targetMode = .selected
+            cfg.monitorAllDisks = false
+            cfg.monitoredTargets = [liveMount94]
+            cfg.selectedTargets = [liveMount94]
+            cfg.targetVolumePath = liveMount94
+            cfg.targetDeviceQuery = nil
+        }
+
+        monitor.clearCurrentSnapshotForTesting()
+        sharedStore.clearAll(persistToDisk: false)
+        // Record in-memory points overlapping day 18 (12%) and day 19 (12%); live evaluateHealthAt supplies day 20 (12%)
+        sharedStore.recordSnapshot(makeSnapAt(liveKey94, spanTs(18, 0), 12), force: true, persistToDisk: false)
+        sharedStore.recordSnapshot(makeSnapAt(liveKey94, spanTs(19, 0), 12), force: true, persistToDisk: false)
+
+        var hw94 = DiskHardwareMetrics()
+        hw94.found = true
+        hw94.smartValid = true
+        hw94.smartSourceType = 1
+        hw94.availableSpare = 100
+        hw94.availableSpareThreshold = 10
+        hw94.temperatureValid = true
+        hw94.temperatureCelsius = 40
+        hw94.percentageUsed = 12
+        hw94.statsValid = true
+        hw94.isInternal = true
+        withUnsafeMutableBytes(of: &hw94.bsdName) { buf in
+            let bytes = Array("disk94".utf8); for i in 0..<min(bytes.count, buf.count - 1) { buf[i] = bytes[i] }
+        }
+        withUnsafeMutableBytes(of: &hw94.serialNumber) { buf in
+            let bytes = Array(liveKey94.utf8); for i in 0..<min(bytes.count, buf.count - 1) { buf[i] = bytes[i] }
+        }
+        withUnsafeMutableBytes(of: &hw94.productName) { buf in
+            let bytes = Array("WearMergeSSD".utf8); for i in 0..<min(bytes.count, buf.count - 1) { buf[i] = bytes[i] }
+        }
+        let fs94 = FilesystemMountMetrics(isMounted: true, mountPoint: liveMount94, filesystemType: "apfs", isReadOnly: false, totalBytes: 1_000_000_000_000, freeBytes: 500_000_000_000, usedBytes: 500_000_000_000, usedPercent: 50.0)
+        let mock94 = MockTelemetryProvider()
+        mock94.filesystemMetricsByMount[liveMount94] = fs94
+        mock94.canaryResultOverride = CanaryProbeResult(ok: true, latencyMs: 1.0, error: "")
+        mock94.allDevices = [hw94]
+        mock94.hardwareMetricsByQuery[liveMount94] = hw94
+
+        let snap94 = monitor.evaluateHealthAt(nowTs: anchorNow, uptimeNs: 40_000_000_000, persistState: false, telemetryProvider: mock94)
+        assertTrue(snap94.wearForecast?.status == .estimated && snap94.wearForecast?.evidenceDays == 9 && snap94.wearForecast?.confidence == .limited, "evaluateHealthAt must merge disk archive with in-memory points into 9-day limited estimate, got \(String(describing: snap94.wearForecast))")
+        if let days = snap94.wearForecast?.daysRemaining {
+            assertTrue(days.isFinite && abs(days - 880.0) < 1.0, "evaluateHealthAt merged archive+in-memory wearForecast must yield ~880 days, got \(days)")
+        } else {
+            assertTrue(false, "evaluateHealthAt merged archive+in-memory wearForecast must return non-nil daysRemaining")
+        }
     }
 
     print("  [OK] testWearCoverage verified")
