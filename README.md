@@ -66,7 +66,7 @@ disk-health-monitor/
 └── src/                          # Modular C11 + Swift source tree
     ├── main.swift                # Uniform declarative CLI flag parser and NSApplication bootstrap
     ├── bridge/                   # Low-level C11 IOKit / NVMe & ATA SMART, HID/power, and libproc bridges
-    ├── models/                   # Domain models (v3.6.0), automation schemas, TimeMachineStatus, and POSIX formatters
+    ├── models/                   # Domain models (v3.7.0), automation schemas, TimeMachineStatus, and POSIX formatters
     ├── security/                 # PathSafety, SubprocessRunner, Keychain SecretStore, and SingleInstanceLock
     ├── config/                   # Schema v2 ConfigManager (per-drive profiles, hot-reload), .env parser, and logger
     ├── notifications/            # AlertCoordinator, AlertOutboxStore, Notification Center (interactive), Telegram, Webhook

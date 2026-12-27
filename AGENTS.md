@@ -2,7 +2,7 @@
 > # CRITICAL AGENT DIRECTIVE: ALWAYS KEEP THIS DOCUMENT UP TO DATE
 > Every AI agent or developer modifying this repository MUST synchronize and update this document (`AGENTS.md`) immediately upon completing any code, architecture, configuration, or documentation changes. Never leave this file stale.
 
-# AGENTS.md — Universal Disk Health Monitor (`v3.6.0` Build `19`)
+# AGENTS.md — Universal Disk Health Monitor (`v3.7.0` Build `20`)
 
 Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero fluff.
 
@@ -11,7 +11,7 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 ## 1. PROJECT IDENTITY & CORE CONSTRAINTS
 
 - **Name**: Universal Disk Health Monitor (`DiskHealthMonitor.app` / `./disk-health` CLI symlink)
-- **Version**: `v3.6.0` (Build `19`), Bundle ID: `io.github.disk-health-monitor`
+- **Version**: `v3.7.0` (Build `20`), Bundle ID: `io.github.disk-health-monitor`
 - **Platform**: macOS 13.0+ (Ventura through macOS 15+ Sequoia). Universal Mach-O Binary (`arm64` Apple Silicon + `x86_64` Intel).
 - **Zero External Dependencies**: Compiled directly via `build_and_install.sh` using `clang` (`-std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration -Wshadow -fstack-protector-strong`) and `swiftc` (`-O -whole-module-optimization -strict-concurrency=targeted -Xlinker -dead_strip`). Links only native Apple frameworks (`Cocoa`, `SwiftUI`, `IOKit`, `CoreFoundation`, `DiskArbitration`, `Network`, `UserNotifications`, `Security`, `LocalAuthentication`, `UniformTypeIdentifiers`) and Darwin/POSIX libc. No SwiftPM, no CocoaPods, no Swift 5.9+ macro plugins (`@Observable` and `@State` prohibited in standalone `swiftc` builds; use `ObservableObject` / `@Published`).
 - **Dual-Mode Single Binary**:
@@ -58,7 +58,7 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ### Layer 2: Domain Models, Config & Security (`src/models/`, `src/config/`, `src/security/`)
 - **`src/models/HealthModels.swift` & `src/models/AutomationModels.swift`**:
-  - Defines `kAppVersion = "3.6.0"`, `kAppBuildNumber = "19"`, `HealthSeverity` (`.healthy` rank 0, `.warning` rank 1, `.critical` rank 2), `HealthIssue` (`id` = `"\(code):\(detail)"`), `DriveBaselineState` (`firstSeenTimestamp`, `damagedExtents`, `activeIssueCodes`, `lastAlertedMediaErrors`, `baselineAtaReallocatedSectors`, `baselineBusErrors`, `baselineBusResets`), `KnownDriveRecord`, `TimeMachineStatus`, `CanaryStatus`, `DiskPersistentState` (schema v2 with `knownDrives`, `acknowledgedFaults`, `snoozedAlerts`), `DiskHealthSnapshot` (`hasTemperature`, `temperatureValid`, `isRotational`, `rotationRateRpm`, native ATA SMART fields), and `MultiDiskHealthSnapshot` (`fleetIssues`, `timeMachineStatus`).
+  - Defines `kAppVersion = "3.7.0"`, `kAppBuildNumber = "20"`, `HealthSeverity` (`.healthy` rank 0, `.warning` rank 1, `.critical` rank 2), `HealthIssue` (`id` = `"\(code):\(detail)"`), `DriveBaselineState` (`firstSeenTimestamp`, `damagedExtents`, `activeIssueCodes`, `lastAlertedMediaErrors`, `baselineAtaReallocatedSectors`, `baselineBusErrors`, `baselineBusResets`), `KnownDriveRecord`, `TimeMachineStatus`, `CanaryStatus`, `DiskPersistentState` (schema v2 with `knownDrives`, `acknowledgedFaults`, `snoozedAlerts`), `DiskHealthSnapshot` (`hasTemperature`, `temperatureValid`, `isRotational`, `rotationRateRpm`, native ATA SMART fields), and `MultiDiskHealthSnapshot` (`fleetIssues`, `timeMachineStatus`).
   - **SMART Source, Freshness, Signal & Bad Extent Models (`v3.0.0`, `v3.7`)**: Tracks `smartSourceType` (0 = Unavailable/None, 1 = Native NVMe, 2 = SAT ATA, 3 = USB Vendor Pass-Through), `SmartFreshness` (`live`, `cached`, `unavailable`), optional `smartFreshness` and `smartAgeSeconds: Double?` (decoded via `decodeIfPresent` so legacy Build 19 snapshots keep `nil` without assuming freshness), `busErrorCount`, `busResetCount`, `damagedExtents: [DamagedPhysicalExtent]`, and `apfsContainer: ApfsContainerFleetMetrics?`.
   - **Declarative Rule Engine Models (`AutomationModels.swift`)**: Defines `ActionTriggerMetric` (14 metrics including event-driven `.systemWillSleep` with `usesNumericThreshold == false`), `ActionConditionOperator` (`>=`, `<=`, `>`, `<`, `==`), `ActionDriveScope` (6 scopes), `ActionExecutionType` (14 actions including `.throttleTopIoProcess` and `.preSleepShield`), `ActionRule` (with resilient `decodeIfPresent` decoder and 5 starter presets `ActionRule.defaultStarterRules`), `ActionExecutionStatus`, and `ActionExecutionRecord`.
   - **Composite `driveKey` & Conservative Replug Identity (`STATE-03`, `RULE-05`, `v3.7`)**: `DiskHealthSnapshot.isPlaceholderSerial(_:)` rejects empty/dummy serials (`00000000`, `0123456789abcdef`, `none`, `n/a`, `unknown`, `generic`, `default`, repeating chars). `KnownDriveRecord` stores optional `mediaUUID` (`decodeIfPresent` for Build 19 compatibility). `DriveIdentity.resolve(serial:bsd:mediaUUID:known:serialCount:)` prefers an unambiguous `(serial, mediaUUID)` match reusing original `driveKey` across BSD renumbering, preserves unique valid serial keys when `mediaUUID == nil` and `serialCount == 1` (only when `existing.driveKey == cleanSerial`), and returns `nil` on ambiguous clones, legacy UUID-less composite keys (`existing.driveKey != cleanSerial`), placeholder serials without UUID, conflicting serial/UUID evidence, or multiple matches (never inferring continuity from path/product name). Unresolved devices carry `identityUnresolved = true`, session-only `session:` identifier, and `IDENTITY_UNRESOLVED` warning issue.
@@ -169,7 +169,7 @@ Main Thread (@MainActor: reads publishedSnapshot / publishedMultiSnapshot / publ
 
 ---
 
-## 4. EVOLUTION & AUDIT CHRONOLOGY (`v1.0.0` $\rightarrow$ `v3.6.0`)
+## 4. EVOLUTION & AUDIT CHRONOLOGY (`v1.0.0` $\rightarrow$ `v3.7.0`)
 
 - **v1.0.0 – v2.1.0 (Rounds 1–8)**: Initial C11 IOKit/NVMe SMART bridge, 12-point health engine, Menu Bar UI, LaunchAgent installer, `SingleInstanceLock` (`O_NOFOLLOW`), Universal Binary (`arm64` + `x86_64`) packager, and GitHub Actions CI.
 - **v2.2.0 – v2.3.0 (Rounds 9–12)**: Added multi-tier `F_NOCACHE` surface scanner (`quick`, `standard`, `full`), hardware S.M.A.R.T. inspector (`⌘I`), SSD endurance forecasting, APFS purgeable space accounting, universal webhooks, standalone HTML RMA reports (`⌘H`), `POSIX_SPAWN_SETSID` terminal detachment, 4-layer modular decomposition (25 files), opt-in Keychain state machine (`SecretStore`), `AtomicFileWriter`, and Round 12 pipe-drain/watchdog hardening (15 C tests + 37 Swift tests).
@@ -204,6 +204,13 @@ Main Thread (@MainActor: reads publishedSnapshot / publishedMultiSnapshot / publ
   3. **Milestone 3 (`v3.5.0` — Per-Drive Profiles, Offline Detection, Snooze, Time Machine & Redacted Exports)**: Schema v2 unified `MonitoringTargetMode` + `DriveProfile` overrides + `ConfigManager` `DispatchSourceFileSystemObject` hot-reload; `DiskArbitrationMonitor` orderly unmount tracking vs dirty disconnect `HW_DISCONNECTED` synthesis; alert snooze/unsnooze + interactive `UNNotificationCategory` actions (`Inspect`, `Snooze 4h`, `Snooze 24h`); `TimeMachineMonitorService` + `MultiDiskHealthSnapshot.fleetIssues` (deduplicated `HOST_THERMAL_CRITICAL` + `TM_BACKUP_STALE` with failing-drive `CRITICAL` escalation); async archive preload + 60m drop window + archive-backed 24h TBW + calendar-time endurance forecasting + consolidated single fleet Daily Digest across all channels + `--redact` PII/secret stripping & fixed HTML print CSS.
   4. **Milestone 4 (`v3.6.0` Build 19 — UI/CLI Ergonomics, OpenMetrics Hardening, Build/Signing & Modular Tests)**: Off-main `configCommitQueue` UI commits, live OpenMetrics bind error banner, dynamic popover resizing, `DriveSelectorPicker` across tabs, `1h/24h/7d/30d/90d` lock-free history charts, native `NSAlert` confirmations before destructive actions, Snooze/Ack buttons on issue rows, manual process throttle button, Permissions & System Status card, `⌘1–⌘7` shortcuts + clean `windowWillClose` VM reset; dual-stack loopback `OpenMetricsServer` with fail-closed non-loopback Bearer auth, 32-conn cap, `431`/`405 Allow`, saturating counters & full gauges; uniform declarative CLI flag parser (`exit 64` on unknown/stray args, `--history`, `--validate-config`, `--audit-log`, `--snooze`, `--acknowledge`, `--reset-baselines`, `--test-telegram`, `--test-webhook`, `--quiet`, `--format json`, `--redact`, `--dry-run`, `--no-alerts`, `--force-notify`, `--local-secrets`); hardened `build_and_install.sh` (version sync, `-strict-concurrency=targeted`, C11 hardening, atomic `.app` swap, optional `SIGN_IDENTITY`/`NOTARY_PROFILE`, `--sanitize` ASan/UBSan tests); modularized Swift tests into 7 files under `tests/swift/` (aggregating assertions + `--filter`).
   5. Certified with **29 C tests (ASan+UBSan clean) + 923 Swift assertions across 6 modular suites (`tests/swift/*.swift`) + 5 CLI/Exporters/Signing/0600 verification stages passing with 0 compiler warnings**.
+- **v3.7.0 (Build 20 — Reliability Release)**:
+  1. **Conservative Replug Identity**: Live whole-physical-media `kIOMediaUUIDKey` extraction in `DiskHealthBridge.c` (APFS excluded, never cached), `DriveIdentity.resolve(...)` across fleet/explicit-device/scan acquisition, `KnownDriveRecord.mediaUUID` (`decodeIfPresent`), and session-only `session:` isolation with `IDENTITY_UNRESOLVED` warning (skipping durable writes/alerts/actions on ambiguous clones or lone legacy composite keys).
+  2. **3-Way Concurrent State Merge**: `PersistentStateStore.mergeStates(onDisk:incoming:base:)` and `updateStateWithStatus` under `state.lock` preserving disjoint edits and intentional deletions (unsnooze, audit clear, damage/ack clear) while failing closed on lock/read/decode/write errors.
+  3. **Actual SMART Sample Age & Freshness**: End-to-end `CLOCK_UPTIME_RAW` origin tracking (`SmartFreshness`: `live`/`cached`/`unavailable`, `smartAgeSeconds`, `disk_smart_age_seconds`), invalidation on wake/identity-change/reversed-clock/ceilings (`2s`/`60s`/`<15s`) clearing stale payloads while keeping independent HID temperature visible, ATA/threshold preservation during `<15s` Swift recovery, and trend exclusion for recovered samples.
+  4. **Wake/Remount Alert Drain & Probe Isolation**: Process-shared nonblocking `0600` `O_NOFOLLOW | O_CLOEXEC` drain lease (`alert_outbox.jsonl.drain.lock`), 5s utility drain scheduled after awake refreshes, documented at-least-once crash semantics, and remount probe generation + `ProbeAttemptState` semaphore-timeout isolation in `ParallelDriveProber`.
+  5. **Evidence-Gated Damage Clearing**: `ScanCoverage` (`sampled`/`complete`/`partial`/`cancelled`/`failed`) replacing `completedFullScan`, permission/dataless/EOF/traversal/cap accounting, post-scan physical identity recheck, commit-gated `runSurfaceReadScan`, GUI/CLI coverage banners, and exit `2` on incomplete requested full verification or missing-device `--surface-scan`/`--verify`.
+  6. Certified with **30 C tests (ASan+UBSan clean) + 1195 Swift assertions across 6 modular suites + CLI/Exporters/Signing/0600 verification passing with 0 compiler warnings**.
 
 ---
 
@@ -214,13 +221,13 @@ Main Thread (@MainActor: reads publishedSnapshot / publishedMultiSnapshot / publ
 # 1. Compile DiskHealthMonitor.app and ./disk-health CLI symlink
 ./build_and_install.sh
 
-# 2. Run full 5-stage verification suite (29 C tests + 6 Swift suites + CLI + Exporters + Signing/0600)
+# 2. Run full 5-stage verification suite (30 C tests + 6 Swift suites + CLI + Exporters + Signing/0600)
 ./build_and_install.sh --test
 
 # 2b. Run full suite with AddressSanitizer + UndefinedBehaviorSanitizer on C bridge
 ./build_and_install.sh --test --sanitize
 
-# 3. Run C11 / IOKit Bridge unit tests standalone (29 tests)
+# 3. Run C11 / IOKit Bridge unit tests standalone (30 tests)
 mkdir -p .build-cache
 clang -O2 -Wall -Wextra -c src/bridge/DiskHealthBridge.c -o .build-cache/DiskHealthBridge_test.o
 clang -O2 -Wall -Wextra -c src/bridge/DiskProcessBridge.c -o .build-cache/DiskProcessBridge_test.o
@@ -280,7 +287,7 @@ clang -O2 -Wall -Wextra -Isrc/bridge -I. tests/test_disk_health_bridge.c .build-
 
 ## 6. KNOWN PITFALLS & FUTURE ROADMAP
 
-See the [v3.7–v4.0 release roadmap](docs/superpowers/roadmap.md) for proposed implementation plans, acceptance tests, migration and rollback. Build 19 remains the current baseline.
+See the [v3.7–v4.0 release roadmap](docs/superpowers/roadmap.md) for proposed implementation plans, acceptance tests, migration and rollback. `v3.7.0` (Build 20) is implemented; `v3.8`–`v4.0` remain planned.
 
 ### What Must NEVER Be Done (Anti-Patterns)
 - **DO NOT** call `monitor.currentSnapshot`, `monitor.currentMultiSnapshot`, or `evaluateAllMonitoredDisks` synchronously on the main thread (`@MainActor` / SwiftUI `body` / `NSMenuDelegate.menuWillOpen`). Always read `monitor.publishedMultiSnapshot` and `monitor.publishedSnapshot`.
