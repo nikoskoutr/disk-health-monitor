@@ -508,4 +508,376 @@ func runPersistenceAndHistoryTests() {
 
     }
 
+    testStaleWriter()
+}
+
+private func testStaleWriter() {
+    print("=== Swift Unit Test: testStaleWriter (3-Way Concurrent State Merge & Fail-Closed Commits) ===")
+    let statePath = ConfigManager.shared.stateFilePath
+    let lockPath = "\(ConfigManager.shared.stateDir)/state.lock"
+    let hadOriginalState = FileManager.default.fileExists(atPath: statePath)
+    let originalStateData = try? Data(contentsOf: URL(fileURLWithPath: statePath))
+    let hadOriginalLock = FileManager.default.fileExists(atPath: lockPath)
+    defer {
+        PersistentStateStore.forceWriteFailureForTesting = false
+        try? FileManager.default.removeItem(atPath: lockPath)
+        if hadOriginalState, let data = originalStateData {
+            _ = AtomicFileWriter.writeRestricted(data: data, toPath: statePath, permissions: 0o600)
+        } else {
+            try? FileManager.default.removeItem(atPath: statePath)
+        }
+        if hadOriginalLock && !FileManager.default.fileExists(atPath: lockPath) {
+            let fd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            if fd >= 0 { close(fd) }
+        }
+    }
+
+    let driveId = "STALE_WRITER_DRV"
+    let snoozeKey = "\(driveId):DISK_SPACE_WARNING"
+    let ackKey = "\(driveId):SURFACE_READ_ERRORS"
+    let mediaAckKey = "\(driveId):MEDIA_ERRORS"
+    let oldExtent = DamagedPhysicalExtent(
+        filePath: "/Volumes/Test/old.bin",
+        logicalOffset: 0,
+        physicalLbaOffset: 4096,
+        contiguousBytes: 4096,
+        errorCode: EIO
+    )
+    let newExtent = DamagedPhysicalExtent(
+        filePath: "/Volumes/Test/new.bin",
+        logicalOffset: 4096,
+        physicalLbaOffset: 8192,
+        contiguousBytes: 4096,
+        errorCode: EIO
+    )
+    let auditOld = ActionExecutionRecord(
+        id: "audit-old-1",
+        timestamp: 1000.0,
+        formattedTime: "2026-12-27 10:00:00",
+        ruleId: "rule-1",
+        ruleName: "Rule 1",
+        driveKey: driveId,
+        driveDisplayName: "Test NVMe",
+        actionType: .sendNotification,
+        status: .succeeded,
+        triggerReason: "temp",
+        outputDetail: "sent"
+    )
+    let auditNew = ActionExecutionRecord(
+        id: "audit-new-2",
+        timestamp: 2000.0,
+        formattedTime: "2026-12-27 10:05:00",
+        ruleId: "rule-2",
+        ruleName: "Rule 2",
+        driveKey: driveId,
+        driveDisplayName: "Test NVMe",
+        actionType: .captureTopIoProcesses,
+        status: .succeeded,
+        triggerReason: "latency",
+        outputDetail: "captured"
+    )
+
+    let makeBase: () -> DiskPersistentState = {
+        var s = DiskPersistentState()
+        s.updateDriveState(key: driveId) { d in
+            d.bsdName = "disk12"
+            d.serialNumber = "SN_STALE_12"
+            d.peakTemperatureCelsius = 50
+            d.damagedExtents = [oldExtent]
+            d.lastVerifyTimestamp = 100.0
+            d.lastVerifyResult = "Verified OK (old)"
+            d.lastVerifyOk = true
+            d.lastAlertedMediaErrors = 1
+        }
+        s.knownDrives[driveId] = KnownDriveRecord(
+            driveKey: driveId,
+            productName: "Test NVMe",
+            serialNumber: "SN_STALE_12",
+            lastMountPoint: "/Volumes/Test",
+            lastBsdName: "disk12",
+            lastSeenTimestamp: 1000.0,
+            cleanlyUnmountedAt: nil,
+            mediaUUID: "11111111-2222-3333-4444-555555555555"
+        )
+        s.snoozedAlerts[snoozeKey] = 9999.0
+        s.acknowledgedFaults[ackKey] = 1
+        s.acknowledgedFaults[mediaAckKey] = 1
+        s.recentActionExecutions = [auditOld]
+        s.lastAlertTimestampByCode["\(driveId):TEMP_WARNING"] = 500.0
+        return s
+    }
+
+    let seedState: (DiskPersistentState) -> Void = { s in
+        try? FileManager.default.removeItem(atPath: statePath)
+        var saved: DiskPersistentState? = nil
+        _ = PersistentStateStore.saveState(s, lastSavedState: &saved, force: true, replaceAll: true)
+    }
+
+    // 1. Unsnooze (A) vs new peak temperature (B)
+    do {
+        let base = makeBase()
+        seedState(base)
+        var stateA = base
+        var savedA: DiskPersistentState? = base
+        var stateB = base
+        var savedB: DiskPersistentState? = base
+
+        stateA.snoozedAlerts.removeValue(forKey: snoozeKey)
+        _ = PersistentStateStore.saveState(stateA, lastSavedState: &savedA, force: true)
+
+        stateB.updateDriveState(key: driveId) { $0.peakTemperatureCelsius = 73 }
+        _ = PersistentStateStore.saveState(stateB, lastSavedState: &savedB, force: true)
+
+        let reloaded = PersistentStateStore.loadState()
+        assertTrue(reloaded.snoozedAlerts[snoozeKey] == nil, "Unsnooze from A must not be resurrected by stale writer B")
+        assertTrue(reloaded.drives[driveId]?.peakTemperatureCelsius == 73, "Peak temperature 73 from B must survive unsnooze from A")
+    }
+
+    // 2. Cleared audit entries (A) vs new peak temperature and new audit record (B)
+    do {
+        let base = makeBase()
+        seedState(base)
+        var stateA = base
+        var savedA: DiskPersistentState? = base
+        var stateB = base
+        var savedB: DiskPersistentState? = base
+
+        stateA.recentActionExecutions.removeAll()
+        _ = PersistentStateStore.saveState(stateA, lastSavedState: &savedA, force: true)
+
+        stateB.updateDriveState(key: driveId) { $0.peakTemperatureCelsius = 73 }
+        stateB.recentActionExecutions.insert(auditNew, at: 0)
+        _ = PersistentStateStore.saveState(stateB, lastSavedState: &savedB, force: true)
+
+        let reloaded = PersistentStateStore.loadState()
+        assertTrue(!reloaded.recentActionExecutions.contains(where: { $0.id == auditOld.id }), "Cleared audit entry from A must not be resurrected by stale writer B")
+        assertTrue(reloaded.recentActionExecutions.contains(where: { $0.id == auditNew.id }), "New audit entry from B must be preserved")
+        assertTrue(reloaded.drives[driveId]?.peakTemperatureCelsius == 73, "Peak temperature 73 from B must survive audit clear from A")
+    }
+
+    // 3. Cleared damage (A) vs new peak temperature (B) — both orders
+    do {
+        let base = makeBase()
+        seedState(base)
+        var stateA = base
+        var savedA: DiskPersistentState? = base
+        var stateB = base
+        var savedB: DiskPersistentState? = base
+
+        stateA.updateDriveState(key: driveId) { $0.damagedExtents = [] }
+        stateA.acknowledgedFaults.removeValue(forKey: ackKey)
+        _ = PersistentStateStore.saveState(stateA, lastSavedState: &savedA, force: true)
+
+        stateB.updateDriveState(key: driveId) { $0.peakTemperatureCelsius = 73 }
+        _ = PersistentStateStore.saveState(stateB, lastSavedState: &savedB, force: true)
+
+        let reloaded = PersistentStateStore.loadState()
+        assertTrue((reloaded.drives[driveId]?.damagedExtents ?? [oldExtent]).isEmpty, "Cleared damagedExtents from A must not be resurrected by stale writer B")
+        assertTrue(reloaded.acknowledgedFaults[ackKey] == nil, "Cleared acknowledgement from A must not be resurrected by stale writer B")
+        assertTrue(reloaded.drives[driveId]?.peakTemperatureCelsius == 73, "Peak temperature 73 from B must survive damage clear from A")
+
+        // Reverse order: B writes peak first, A clears damage and ack second
+        seedState(base)
+        var stateB2 = base
+        var savedB2: DiskPersistentState? = base
+        var stateA2 = base
+        var savedA2: DiskPersistentState? = base
+
+        stateB2.updateDriveState(key: driveId) { $0.peakTemperatureCelsius = 73 }
+        _ = PersistentStateStore.saveState(stateB2, lastSavedState: &savedB2, force: true)
+
+        stateA2.updateDriveState(key: driveId) { $0.damagedExtents = [] }
+        stateA2.acknowledgedFaults.removeValue(forKey: ackKey)
+        _ = PersistentStateStore.saveState(stateA2, lastSavedState: &savedA2, force: true)
+
+        let reloadedRev = PersistentStateStore.loadState()
+        assertTrue((reloadedRev.drives[driveId]?.damagedExtents ?? [oldExtent]).isEmpty, "Cleared damagedExtents from A must persist when B wrote peak first")
+        assertTrue(reloadedRev.acknowledgedFaults[ackKey] == nil, "Cleared acknowledgement from A must persist when B wrote peak first")
+        assertTrue(reloadedRev.drives[driveId]?.peakTemperatureCelsius == 73, "Peak temperature 73 on disk must survive damage clear from A")
+    }
+
+    // 4. Direct mergeStates(onDisk:incoming:base:) invariants
+    do {
+        let base = makeBase()
+
+        // 4a. Cleared damage/ack is NOT allowed to drop newer damage or newer verify timestamp on disk
+        var diskNewDmg = base
+        diskNewDmg.updateDriveState(key: driveId) { $0.damagedExtents = [oldExtent, newExtent] }
+        var incClear = base
+        incClear.updateDriveState(key: driveId) { $0.damagedExtents = [] }
+        incClear.acknowledgedFaults.removeValue(forKey: ackKey)
+        let mergedNewDmg = PersistentStateStore.mergeStates(onDisk: diskNewDmg, incoming: incClear, base: base)
+        assertTrue(mergedNewDmg.drives[driveId]?.damagedExtents.count == 2, "Incoming clear must NOT drop newer damagedExtents recorded on disk")
+        assertTrue(mergedNewDmg.acknowledgedFaults[ackKey] == 1, "Incoming ack clear must NOT drop ack when onDisk recorded newer damage")
+
+        var diskNewVerify = base
+        diskNewVerify.updateDriveState(key: driveId) {
+            $0.lastVerifyTimestamp = 250.0
+            $0.lastVerifyResult = "Verified OK (newer)"
+            $0.lastVerifyOk = true
+        }
+        let mergedNewVerify = PersistentStateStore.mergeStates(onDisk: diskNewVerify, incoming: incClear, base: base)
+        assertTrue(mergedNewVerify.drives[driveId]?.damagedExtents == [oldExtent], "Incoming clear must preserve onDisk extents when onDisk has newer lastVerifyTimestamp")
+        assertTrue(mergedNewVerify.acknowledgedFaults[ackKey] == 1, "Incoming ack clear must preserve onDisk ack when onDisk has newer lastVerifyTimestamp")
+
+        // 4b. Simultaneous edits: newer verification timestamp, max fault count, cooldown recovery, knownDrives mediaUUID
+        var diskSim = base
+        diskSim.updateDriveState(key: driveId) {
+            $0.lastVerifyTimestamp = 300.0
+            $0.lastVerifyResult = "Verified OK (disk 300)"
+            $0.lastVerifyOk = true
+            $0.lastAlertedMediaErrors = 4
+            $0.lastRecoveryTimestamp = 800.0
+        }
+        diskSim.acknowledgedFaults[mediaAckKey] = 4
+        diskSim.lastAlertTimestampByCode.removeValue(forKey: "\(driveId):TEMP_WARNING")
+        diskSim.knownDrives[driveId] = KnownDriveRecord(
+            driveKey: driveId,
+            productName: "Test NVMe",
+            serialNumber: "SN_STALE_12",
+            lastMountPoint: "/Volumes/Test",
+            lastBsdName: "disk12",
+            lastSeenTimestamp: 1500.0,
+            cleanlyUnmountedAt: nil,
+            mediaUUID: nil
+        )
+
+        var incSim = base
+        incSim.updateDriveState(key: driveId) {
+            $0.lastVerifyTimestamp = 200.0
+            $0.lastVerifyResult = "Failed (inc 200)"
+            $0.lastVerifyOk = false
+            $0.lastAlertedMediaErrors = 2
+            $0.lastRecoveryTimestamp = 600.0
+        }
+        incSim.acknowledgedFaults[mediaAckKey] = 2
+        incSim.lastAlertTimestampByCode["\(driveId):TEMP_WARNING"] = 750.0
+        incSim.knownDrives[driveId]?.lastSeenTimestamp = 1200.0
+
+        let mergedSim = PersistentStateStore.mergeStates(onDisk: diskSim, incoming: incSim, base: base)
+        assertTrue(mergedSim.drives[driveId]?.lastVerifyTimestamp == 300.0 && mergedSim.drives[driveId]?.lastVerifyResult == "Verified OK (disk 300)" && mergedSim.drives[driveId]?.lastVerifyOk == true, "Newer verification timestamp must win simultaneous edit")
+        assertTrue(mergedSim.drives[driveId]?.lastAlertedMediaErrors == 4, "Maximum lastAlertedMediaErrors must win")
+        assertTrue(mergedSim.acknowledgedFaults[mediaAckKey] == 4, "Maximum acknowledgement fault count must win")
+        assertTrue(mergedSim.lastAlertTimestampByCode["\(driveId):TEMP_WARNING"] == nil, "Cooldown older than onDisk recovery timestamp must not be resurrected")
+        assertTrue(mergedSim.knownDrives[driveId]?.lastSeenTimestamp == 1500.0, "Newer knownDrives lastSeenTimestamp must win")
+        assertTrue(mergedSim.knownDrives[driveId]?.mediaUUID == "11111111-2222-3333-4444-555555555555", "Non-nil mediaUUID must be preserved when merging knownDrives")
+
+        // 4c. base == nil preserves existing disjoint merge and preserves non-nil mediaUUID
+        var noBaseDisk = DiskPersistentState()
+        noBaseDisk.updateDriveState(key: "ONLY_DISK") { $0.peakTemperatureCelsius = 44 }
+        noBaseDisk.knownDrives[driveId] = KnownDriveRecord(
+            driveKey: driveId,
+            productName: "Test NVMe",
+            serialNumber: "SN_STALE_12",
+            lastMountPoint: "/Volumes/Test",
+            lastBsdName: "disk12",
+            lastSeenTimestamp: 1600.0,
+            cleanlyUnmountedAt: nil,
+            mediaUUID: nil
+        )
+        var noBaseInc = DiskPersistentState()
+        noBaseInc.updateDriveState(key: "ONLY_INC") { $0.peakTemperatureCelsius = 66 }
+        noBaseInc.knownDrives[driveId] = base.knownDrives[driveId]
+        let mergedNoBase = PersistentStateStore.mergeStates(onDisk: noBaseDisk, incoming: noBaseInc, base: nil)
+        assertTrue(mergedNoBase.drives["ONLY_DISK"]?.peakTemperatureCelsius == 44 && mergedNoBase.drives["ONLY_INC"]?.peakTemperatureCelsius == 66, "Initial merge without base must preserve existing disjoint merge")
+        assertTrue(mergedNoBase.knownDrives[driveId]?.mediaUUID == "11111111-2222-3333-4444-555555555555", "Initial merge without base must preserve non-nil mediaUUID")
+    }
+
+    // 5. Fail closed on write failure; retry preserves both writers; fail closed on corrupt decode and lock symlink
+    do {
+        let base = makeBase()
+        seedState(base)
+        var stateA = base
+        var savedA: DiskPersistentState? = base
+        var stateB = base
+        var savedB: DiskPersistentState? = base
+
+        // A unsnoozes and commits successfully
+        stateA.snoozedAlerts.removeValue(forKey: snoozeKey)
+        let committedA = PersistentStateStore.saveState(stateA, lastSavedState: &savedA, force: true)
+        assertTrue(committedA != nil && savedA?.snoozedAlerts[snoozeKey] == nil, "Writer A commit must succeed and update base")
+
+        // Inject write failure for B
+        stateB.updateDriveState(key: driveId) { $0.peakTemperatureCelsius = 73 }
+        PersistentStateStore.forceWriteFailureForTesting = true
+        let failedB = PersistentStateStore.saveState(stateB, lastSavedState: &savedB, force: true)
+        assertTrue(failedB == nil, "Failed write must return nil")
+        assertTrue(savedB == base, "Failed write must NOT advance lastSavedState base")
+        assertTrue(stateB.drives[driveId]?.peakTemperatureCelsius == 73, "Pending edits must remain in writer B state")
+        let onDiskAfterFail = PersistentStateStore.loadState()
+        assertTrue(onDiskAfterFail.snoozedAlerts[snoozeKey] == nil && onDiskAfterFail.drives[driveId]?.peakTemperatureCelsius == 50, "Failed write must leave on-disk state intact")
+
+        // Retry after write recovery preserves both A's unsnooze and B's peak 73
+        PersistentStateStore.forceWriteFailureForTesting = false
+        let committedB = PersistentStateStore.saveState(stateB, lastSavedState: &savedB, force: true)
+        assertTrue(committedB != nil && committedB == savedB, "Retry must return committed state and refresh base together")
+        let onDiskAfterRetry = PersistentStateStore.loadState()
+        assertTrue(onDiskAfterRetry.snoozedAlerts[snoozeKey] == nil, "Retry must preserve Writer A's unsnooze")
+        assertTrue(onDiskAfterRetry.drives[driveId]?.peakTemperatureCelsius == 73, "Retry must preserve Writer B's pending peak 73")
+
+        // updateState write failure keeps pending edit separate from uncommitted on-disk state and base
+        var stateC = base
+        var savedC: DiskPersistentState? = base
+        PersistentStateStore.forceWriteFailureForTesting = true
+        stateC = PersistentStateStore.updateState(currentState: stateC, lastSavedState: &savedC) { st in
+            st.acknowledgedFaults.removeValue(forKey: mediaAckKey)
+        }
+        assertTrue(savedC == base, "updateState write failure must NOT advance lastSavedState")
+        assertTrue(stateC.acknowledgedFaults[mediaAckKey] == nil, "updateState write failure must retain pending mutation")
+        assertTrue(stateC.drives[driveId]?.peakTemperatureCelsius == 50, "updateState write failure must not mix uncommitted on-disk edits into pending state")
+        PersistentStateStore.forceWriteFailureForTesting = false
+        let committedC = PersistentStateStore.saveState(stateC, lastSavedState: &savedC, force: true)
+        assertTrue(committedC?.acknowledgedFaults[mediaAckKey] == nil && committedC?.drives[driveId]?.peakTemperatureCelsius == 73 && committedC?.snoozedAlerts[snoozeKey] == nil, "Retrying after updateState write failure must preserve A, B, and C")
+
+        // Corrupt state.json fails closed on saveState and updateState (does not overwrite corrupt bytes)
+        let corruptBytes = Data("{not-valid-json".utf8)
+        _ = AtomicFileWriter.writeRestricted(data: corruptBytes, toPath: statePath, permissions: 0o600)
+        var savedCorrupt: DiskPersistentState? = base
+        let corruptSave = PersistentStateStore.saveState(stateB, lastSavedState: &savedCorrupt, force: true)
+        assertTrue(corruptSave == nil && savedCorrupt == base, "Corrupt state.json must fail closed on saveState")
+        let corruptAfterSave = try? Data(contentsOf: URL(fileURLWithPath: statePath))
+        assertTrue(corruptAfterSave == corruptBytes, "Corrupt state.json must not be overwritten by saveState")
+        let corruptUpdate = PersistentStateStore.updateState(currentState: base, lastSavedState: &savedCorrupt) {
+            $0.snoozedAlerts.removeValue(forKey: snoozeKey)
+        }
+        assertTrue(corruptUpdate == base && savedCorrupt == base, "Corrupt state.json must fail closed on updateState")
+
+        // Symlink state.lock fails closed (O_NOFOLLOW)
+        seedState(base)
+        let symlinkTarget = "\(NSTemporaryDirectory())state_lock_target_\(UUID().uuidString)"
+        _ = AtomicFileWriter.writeRestricted(data: Data("KEEP".utf8), toPath: symlinkTarget, permissions: 0o600)
+        try? FileManager.default.removeItem(atPath: lockPath)
+        _ = symlink(symlinkTarget, lockPath)
+        defer {
+            try? FileManager.default.removeItem(atPath: lockPath)
+            try? FileManager.default.removeItem(atPath: symlinkTarget)
+        }
+        var savedLockFail: DiskPersistentState? = base
+        var lockState = base
+        lockState.updateDriveState(key: driveId) { $0.peakTemperatureCelsius = 99 }
+        let lockSave = PersistentStateStore.saveState(lockState, lastSavedState: &savedLockFail, force: true)
+        assertTrue(lockSave == nil && savedLockFail == base, "Symlink state.lock must fail closed on saveState")
+        let targetAfter = try? String(contentsOfFile: symlinkTarget, encoding: .utf8)
+        assertTrue(targetAfter == "KEEP", "Symlink target must remain untouched")
+    }
+
+    // 6. Explicit shorter snooze stays transactional via updateState
+    do {
+        let base = makeBase()
+        seedState(base)
+        var stateA = base
+        var savedA: DiskPersistentState? = base
+        stateA.updateDriveState(key: driveId) { $0.peakTemperatureCelsius = 74 }
+        _ = PersistentStateStore.saveState(stateA, lastSavedState: &savedA, force: true)
+
+        var savedB: DiskPersistentState? = base
+        let updatedB = PersistentStateStore.updateState(currentState: base, lastSavedState: &savedB) { st in
+            st.snoozedAlerts[snoozeKey] = 1234.0
+        }
+        assertTrue(updatedB.snoozedAlerts[snoozeKey] == 1234.0, "Explicit shorter snooze via updateState must win")
+        assertTrue(updatedB.drives[driveId]?.peakTemperatureCelsius == 74, "Transactional shorter snooze must preserve Writer A's peak temp")
+        assertTrue(savedB == updatedB, "updateState must refresh base to committed state")
+    }
+
+    print("  [OK] testStaleWriter verified")
 }

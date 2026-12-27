@@ -102,11 +102,11 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     }
 
     private init() {
-        let loaded = PersistentStateStore.loadState()
-        self.state = loaded
+        let loaded = PersistentStateStore.loadStateIfAvailable()
+        self.state = loaded ?? DiskPersistentState()
         self.lastSavedState = loaded
-        self.publishedActionLog = loaded.recentActionExecutions
-        self.publishedDailySummaryEnabled = loaded.dailySummaryEnabled
+        self.publishedActionLog = self.state.recentActionExecutions
+        self.publishedDailySummaryEnabled = self.state.dailySummaryEnabled
         TelemetryHistoryStore.shared.preloadArchivesAsync()
     }
 
@@ -162,7 +162,14 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     }
 
     private func saveStateLocked(force: Bool = false, replaceAll: Bool = false) {
-        PersistentStateStore.saveState(self.state, lastSavedState: &self.lastSavedState, force: force, replaceAll: replaceAll)
+        if let committed = PersistentStateStore.saveState(
+            self.state,
+            lastSavedState: &self.lastSavedState,
+            force: force,
+            replaceAll: replaceAll
+        ) {
+            self.state = committed
+        }
     }
 
     func recordActionExecutions(_ records: [ActionExecutionRecord], persistState: Bool = true) {
@@ -171,10 +178,10 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         for rec in records {
             ActionRuleEngine.shared.appendAuditRecord(rec, to: &self.state)
         }
-        let updatedLog = self.state.recentActionExecutions
         if persistState {
             saveStateLocked()
         }
+        let updatedLog = self.state.recentActionExecutions
         engineLock.unlock()
 
         if Thread.isMainThread {
@@ -480,13 +487,14 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             }
             return []
         }()
-        PersistentStateStore.resetBaselines(
-            in: &self.state,
-            activeSnapshots: activeSnapshots.filter { !$0.identityUnresolved }
-        )
-        self.recentTemperatureSamples.removeAll()
-        saveStateLocked(force: true, replaceAll: true)
-        ConfigManager.shared.log("Persistent baselines and health state reset for active fleet.")
+        let eligibleSnapshots = activeSnapshots.filter { !$0.identityUnresolved }
+        self.state = PersistentStateStore.updateState(currentState: self.state, lastSavedState: &self.lastSavedState) { st in
+            PersistentStateStore.resetBaselines(in: &st, activeSnapshots: eligibleSnapshots)
+        }
+        if self.lastSavedState == self.state {
+            self.recentTemperatureSamples.removeAll()
+            ConfigManager.shared.log("Persistent baselines and health state reset for active fleet.")
+        }
     }
 
     // MARK: - Phase A Unlocked Telemetry Collection
@@ -1607,14 +1615,16 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             self.engineLock.lock()
             if !resolvedSnap.identityUnresolved {
                 let wasSkipped = summary.starts(with: "Skipped")
-                self.state.updateDriveState(key: capturedDriveKey) {
-                    if !wasSkipped {
-                        $0.lastVerifyTimestamp = Date().timeIntervalSince1970
+                let verifyTs = Date().timeIntervalSince1970
+                self.state = PersistentStateStore.updateState(currentState: self.state, lastSavedState: &self.lastSavedState) { st in
+                    st.updateDriveState(key: capturedDriveKey) {
+                        if !wasSkipped {
+                            $0.lastVerifyTimestamp = verifyTs
+                        }
+                        $0.lastVerifyOk = ok
+                        $0.lastVerifyResult = summary
                     }
-                    $0.lastVerifyOk = ok
-                    $0.lastVerifyResult = summary
                 }
-                self.saveStateLocked()
             }
             self.engineLock.unlock()
 
@@ -1720,8 +1730,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         if persistAuditRecord {
             engineLock.lock()
             ActionRuleEngine.shared.appendAuditRecord(record, to: &self.state)
-            let updatedLog = self.state.recentActionExecutions
             saveStateLocked()
+            let updatedLog = self.state.recentActionExecutions
             engineLock.unlock()
 
             if Thread.isMainThread {
@@ -1741,12 +1751,13 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         self.state = PersistentStateStore.updateState(currentState: self.state, lastSavedState: &self.lastSavedState) { st in
             st.recentActionExecutions.removeAll()
         }
+        let updatedLog = self.state.recentActionExecutions
         engineLock.unlock()
         if Thread.isMainThread {
-            self.publishedActionLog = []
+            self.publishedActionLog = updatedLog
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.publishedActionLog = []
+                self?.publishedActionLog = updatedLog
             }
         }
     }
