@@ -38,6 +38,7 @@ typedef struct {
     char usbSerialNumber[128];          ///< Backward-compatibility mirror of serialNumber.
     char interconnectType[64];          ///< Bus type (e.g. "Apple Fabric", "PCI-Express", "USB", "Thunderbolt", "SATA").
     char protocolType[64];              ///< Transport protocol (e.g. "NVMe", "SCSI", "ATA").
+    bool reportedPowerOff;              ///< Live external storage power state zero. Missing evidence leaves this false.
     bool isInternal;                    ///< True for built-in Apple Silicon / Intel internal storage.
     bool isRemovable;                   ///< True for hot-pluggable external storage media.
     bool isRotational;                  ///< True if Device Characteristics reports Medium Type == "Rotational" (HDD).

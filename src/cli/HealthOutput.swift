@@ -165,7 +165,11 @@ enum HealthOutput {
             lines.append(String(format: "  Driver Stats   : Errors: %llu R / %llu W | Retries: %llu R / %llu W | Avg Latency: %.2f ms R / %.2f ms W",
                                 snap.errorsRead, snap.errorsWritten, snap.retriesRead, snap.retriesWritten, snap.avgReadLatencyMs, snap.avgWriteLatencyMs))
         }
-        lines.append("  I/O Canary     : \(snap.canaryStatus.displayLabel)\(snap.canaryOk ? String(format: " (%.2f ms)", snap.canaryLatencyMs) : (snap.canaryError.isEmpty ? "" : " (\(snap.canaryError))"))")
+        if snap.canaryStatus == .skippedSleep {
+            lines.append("  I/O Canary     : \(snap.canaryStatus.displayLabel)")
+        } else {
+            lines.append("  I/O Canary     : \(snap.canaryStatus.displayLabel)\(snap.canaryOk ? String(format: " (%.2f ms)", snap.canaryLatencyMs) : (snap.canaryError.isEmpty ? "" : " (\(snap.canaryError))"))")
+        }
         lines.append("  File System    : \(snap.lastVerifyResult)")
         if !snap.issues.isEmpty {
             lines.append("------------------------------------------------------------")

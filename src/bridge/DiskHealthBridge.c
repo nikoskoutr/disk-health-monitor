@@ -1148,6 +1148,19 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
         return;
     }
 
+    // Passive hint only. Never cache power state or treat an absent property as zero.
+    if (!outMetrics->isInternal && !isVirtualDiskDevice(outMetrics)) {
+        CFTypeRef pm = IORegistryEntryCreateCFProperty(service, CFSTR("IOPowerManagement"), kCFAllocatorDefault, 0);
+        if (pm && CFGetTypeID(pm) == CFDictionaryGetTypeID()) {
+            CFTypeRef state = CFDictionaryGetValue((CFDictionaryRef)pm, CFSTR("CurrentPowerState"));
+            int32_t value = -1;
+            outMetrics->reportedPowerOff = state && CFGetTypeID(state) == CFNumberGetTypeID() &&
+                CFNumberGetValue((CFNumberRef)state, kCFNumberSInt32Type, &value) && value == 0 &&
+                getCFNumberU64((CFDictionaryRef)pm, CFSTR("MaxPowerState")) > 0;
+        }
+        if (pm) CFRelease(pm);
+    }
+
     // 5. Read Native NVMe SMART or Native SATA/ATA SMART (serialized via sSmartClientMutex, BRIDGE-09)
     // Always runs AFTER step 4 so live bsdName and mediaUUID are checked before trusting cached SMART.
     if (!isVirtualDiskDevice(outMetrics)) {

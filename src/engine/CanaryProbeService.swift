@@ -31,6 +31,7 @@ final class CanaryProbeService: @unchecked Sendable {
     static let shared = CanaryProbeService()
 
     private let lock = NSLock()
+    private let lifetime: TimeInterval = 300
     private var cacheByMount: [String: (timestamp: TimeInterval, result: CanaryProbeResult)] = [:]
     private var mountExecutionLocks: [String: NSLock] = [:]
 
@@ -45,6 +46,18 @@ final class CanaryProbeService: @unchecked Sendable {
         let newLock = NSLock()
         mountExecutionLocks[mount] = newLock
         return newLock
+    }
+
+    /// Only active probes have a deadline. Deferred or disabled mounts must not trigger a retry loop.
+    func nextDeadline(for disks: [DiskHealthSnapshot], now: TimeInterval) -> TimeInterval {
+        lock.withLock {
+            var due = TimeInterval.infinity
+            for disk in disks where disk.canaryStatus == .ok || disk.canaryStatus == .fallbackReadDir {
+                guard let entry = cacheByMount[disk.mountPoint] else { continue }
+                due = min(due, entry.timestamp + lifetime - now)
+            }
+            return due
+        }
     }
 
     /// Clears the 300-second per-mount canary result cache and prunes idle lock entries.
@@ -67,7 +80,7 @@ final class CanaryProbeService: @unchecked Sendable {
         lock.lock()
         if !force, let entry = cacheByMount[key], entry.timestamp > 0 {
             let age = nowTs - entry.timestamp
-            if age >= 0 && age < 300 {
+            if age >= 0 && age < lifetime {
                 let res = entry.result
                 lock.unlock()
                 return res
@@ -84,7 +97,7 @@ final class CanaryProbeService: @unchecked Sendable {
             lock.lock()
             if let entry = cacheByMount[key], entry.timestamp > 0 {
                 let age = nowTs - entry.timestamp
-                if age >= 0 && age < 300 {
+                if age >= 0 && age < lifetime {
                     let res = entry.result
                     lock.unlock()
                     return res

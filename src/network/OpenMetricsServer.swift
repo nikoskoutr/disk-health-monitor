@@ -861,6 +861,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
         lines.append("# HELP disk_canary_ok Active filesystem canary probe health status (1 = OK, 0 = failed)")
         lines.append("# TYPE disk_canary_ok gauge")
         for (i, drive) in drives.enumerated() where drive.isMounted {
+            guard drive.canaryStatus != .skippedSleep else { continue }
             lines.append("disk_canary_ok{\(driveLabels[i])} \(drive.canaryOk ? 1 : 0)")
         }
 

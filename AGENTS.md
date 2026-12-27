@@ -8,6 +8,13 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ---
 
+### v3.9 work in progress — Phase 3
+
+- `AppDelegate` owns the repeating menu timer. `ProbeSchedule` doubles the interval every three unchanged healthy observations after a baseline, capped at max(base, 120s). It subtracts elapsed uptime and respects earlier canary expiry, quarantine recovery and future outbox attempts. Already-due retries use the existing coalesced drain. Manual requests remain immediate.
+- Fixed cadence applies to uncertain or unhealthy samples, changed I/O, active poll rules (including default presets), expected-drive monitoring, scheduled verification, daily summaries, metrics and pending retries. Standalone `--metrics-server` retains its independent timer.
+- The bridge samples `reportedPowerOff` from live external-device IOPowerManagement (numeric CurrentPowerState zero and positive MaxPowerState). Missing evidence does not imply sleep. During system sleep, Dark Wake or reported external power-off, the prober keeps mount checks but skips purgeable capacity lookup, APFS container enumeration, subpaths and canary. Raw free space then excludes purgeable estimates. SMART and statfs can still touch hardware.
+- `CanaryStatus.skippedSleep` indicates deferred evidence. UI and CLI omit latency and OpenMetrics omits `disk_canary_ok` for these samples. Legacy `canaryOk` alone cannot establish a successful measurement. See `testAdaptiveDeadline` in HealthRules. Physical HDD wake prevention remains unverified.
+
 ### v3.9 work in progress — Phase 2
 
 - The menu agent passes one fresh physical inventory per poll to Phase A via `liveInventory`. CLI and injected providers retain their own enumeration. Target-specific reads remain live.
@@ -320,7 +327,7 @@ clang -O2 -Wall -Wextra -Isrc/bridge -I. tests/test_disk_health_bridge.c .build-
 
 ## 6. KNOWN PITFALLS & FUTURE ROADMAP
 
-See the [v3.7–v4.0 release roadmap](docs/superpowers/roadmap.md) for proposed implementation plans, acceptance tests, migration and rollback. `v3.8.0` (Build 21) is implemented; `v3.9` Phases 1 and 2 are implemented and later phases remain planned.
+See the [v3.7–v4.0 release roadmap](docs/superpowers/roadmap.md) for proposed implementation plans, acceptance tests, migration and rollback. `v3.8.0` (Build 21) is implemented; `v3.9` Phases 1–3 are implemented and later phases remain planned.
 
 ### What Must NEVER Be Done (Anti-Patterns)
 - **DO NOT** call `monitor.currentSnapshot`, `monitor.currentMultiSnapshot`, or `evaluateAllMonitoredDisks` synchronously on the main thread (`@MainActor` / SwiftUI `body` / `NSMenuDelegate.menuWillOpen`). Always read `monitor.publishedMultiSnapshot` and `monitor.publishedSnapshot`.

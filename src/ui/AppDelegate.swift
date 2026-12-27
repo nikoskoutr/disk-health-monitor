@@ -17,6 +17,7 @@ import Combine
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var pollTimer: Timer?
+    private var probeSchedule = ProbeSchedule()
     private var currentPollInterval: TimeInterval = 30.0
     private var configCancellable: AnyCancellable?
     private var dailyDigestItem: NSMenuItem!
@@ -157,12 +158,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func schedulePollingTimer(interval: TimeInterval) {
         let safeInterval = max(5.0, interval)
         pollTimer?.invalidate()
+        probeSchedule = ProbeSchedule()
         currentPollInterval = safeInterval
         let timer = Timer.scheduledTimer(withTimeInterval: safeInterval, repeats: true) { [weak self] _ in
-            self?.refreshHealth(forceCanary: false)
+            self?.refreshHealth(forceCanary: false, scheduled: true)
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
+    }
+
+    private func adjustPolling(after multi: MultiDiskHealthSnapshot, scheduled: Bool,
+                               started: TimeInterval, deadline: TimeInterval, retryPending: Bool) {
+        guard let timer = pollTimer, timer.isValid else { return }
+        let config = ConfigManager.shared.currentConfig
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        let urgent = !scheduled || retryPending || multi.overallSeverity != .healthy ||
+            !multi.fleetIssues.isEmpty || DiskHealthMonitor.shared.publishedDailySummaryEnabled
+        let delay = probeSchedule.observe(disks: multi.disks, config: config, urgent: urgent, dueIn: deadline)
+        // The repeating timer already queues a base poll if a slow evaluation overruns it.
+        guard elapsed < currentPollInterval else { return }
+        let next = Date(timeIntervalSinceNow: max(0, delay - elapsed))
+        if scheduled || next < timer.fireDate { timer.fireDate = next }
     }
 
     private func setupMainMenuForShortcuts() {
@@ -557,7 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: work)
     }
 
-    private func refreshHealth(forceCanary: Bool, menuInterval: TimeInterval? = nil) {
+    private func refreshHealth(forceCanary: Bool, menuInterval: TimeInterval? = nil, scheduled: Bool = false) {
         cacheLock.lock()
         // Decide under the same lock as poll completion so opens never queue a second pass.
         if let menuInterval,
@@ -579,7 +595,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cacheLock.unlock()
 
         DispatchQueue.global(qos: .utility).async {
+            var scheduledPoll = scheduled
             while true {
+                let started = ProcessInfo.processInfo.systemUptime
                 let provider = IOKitTelemetryProvider.shared
                 let live = DiskArbitrationMonitor.shared.discover(
                     devices: { provider.physicalDeviceInventory() },
@@ -588,10 +606,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let live {
                     let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(
                         forceCanary: runForceCanary, allowNotifications: true, liveInventory: live)
+                    let now = Date().timeIntervalSince1970
+                    let outbox = AlertOutboxStore.shared
+                    let pending = FileManager.default.fileExists(atPath: outbox.filePath)
+                    let retry = pending ? outbox.pendingItems(nowTs: now).map(\.nextAttemptAt).filter { $0 > now }.min() : nil
+                    // Already-due items are dispatched here once, even when delivery must be deferred.
                     if !DiskHealthMonitor.shared.isSystemSleeping {
-                        AlertCoordinator.shared.scheduleOutboxDrain(now: Date().timeIntervalSince1970)
+                        AlertCoordinator.shared.scheduleOutboxDrain(now: now)
                     }
-                    DispatchQueue.main.async { self.updateStatusBarButton(with: multi) }
+                    let canary = CanaryProbeService.shared.nextDeadline(for: multi.disks, now: now)
+                    let recovery = ParallelDriveProber.shared.nextRecoveryDelay(now: now)
+                    let deadline = min(canary, recovery, retry.map { $0 - now } ?? .infinity)
+                        + (ProcessInfo.processInfo.systemUptime - started)
+                    DispatchQueue.main.async { [scheduledPoll] in
+                        self.updateStatusBarButton(with: multi)
+                        self.adjustPolling(after: multi, scheduled: scheduledPoll, started: started,
+                                           deadline: deadline, retryPending: pending || recovery.isFinite)
+                    }
                     self.cacheLock.lock()
                     self.lastPollTimestamp = multi.timestamp
                 } else {
@@ -602,6 +633,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.cacheLock.lock()
                 }
                 if self.pendingRefresh || self.pendingForceCanary {
+                    scheduledPoll = false
                     runForceCanary = self.pendingForceCanary
                     self.pendingRefresh = false
                     self.pendingForceCanary = false

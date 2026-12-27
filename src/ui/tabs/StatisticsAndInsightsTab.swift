@@ -383,7 +383,10 @@ struct StatisticsAndInsightsTab: View {
                             Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
                                 .font(.system(size: 12, weight: .semibold))
                             Spacer()
-                            if disk.canaryOk {
+                            if disk.canaryStatus == .skippedSleep {
+                                Text(disk.canaryStatus.displayLabel)
+                                    .foregroundColor(.secondary)
+                            } else if disk.canaryOk {
                                 Text(String(format: "Canary: %.2f ms", disk.canaryLatencyMs))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundColor(.green)

@@ -9,12 +9,54 @@
 
 import Foundation
 
+/// Main-thread scheduling state. Retain counters only, never reuse health telemetry.
+struct ProbeSchedule {
+    private struct Observation: Equatable {
+        let key: String
+        let reads, writes, bytesRead, bytesWritten: UInt64
+        let temperature: Int
+    }
+
+    private var previous: [Observation] = []
+    private var idlePolls = 0
+
+    static func nextDelay(base: TimeInterval, idlePolls: Int, urgent: Bool, dueIn: TimeInterval) -> TimeInterval {
+        let exponent = urgent ? 0 : min(5, max(0, idlePolls) / 3)
+        let delay = min(max(base, 120), base * Double(1 << exponent))
+        return min(delay, max(0, dueIn))
+    }
+
+    mutating func observe(disks: [DiskHealthSnapshot], config: DiskHealthConfig,
+                          urgent: Bool, dueIn: TimeInterval) -> TimeInterval {
+        let fixed = config.metricsServerEnabled || config.scheduledVerifyIntervalHours > 0 ||
+            config.driveProfiles.values.contains { $0.expectedConnected && !$0.excluded } ||
+            (config.enableActionRulesEngine && config.actionRules.contains {
+                $0.isEnabled && $0.triggerMetric != .systemWillSleep
+            })
+        let eligible = !urgent && !fixed && !disks.isEmpty && disks.allSatisfy {
+            $0.overallSeverity == .healthy && $0.issues.isEmpty && $0.hardwareFound && $0.isMounted &&
+            !$0.identityUnresolved && !$0.isControllerUnresponsive && $0.statsValid && $0.smartValid &&
+            $0.smartFreshness == .live && $0.canaryStatus != .skippedSleep && $0.canaryStatus != .failed
+        }
+        let samples = eligible ? disks.map {
+            Observation(key: $0.driveKey, reads: $0.operationsRead, writes: $0.operationsWritten,
+                        bytesRead: $0.sessionBytesRead, bytesWritten: $0.sessionBytesWritten,
+                        temperature: $0.temperatureCelsius)
+        } : []
+        idlePolls = eligible && samples == previous ? min(15, idlePolls + 1) : 0
+        previous = samples
+        return Self.nextDelay(base: config.pollIntervalSeconds, idlePolls: idlePolls,
+                              urgent: !eligible, dueIn: dueIn)
+    }
+}
+
 /// Input descriptor for a single physical storage device probe.
 struct DriveProbeTarget: Sendable {
     let driveKey: String
     let mountPath: String
     let isInternal: Bool
     var isRotational: Bool = false
+    var isSleeping: Bool = false
     let runCanary: Bool
     var requiredSubpaths: [String] = []
     var inspectApfs: Bool = false
@@ -75,6 +117,12 @@ final class ParallelDriveProber: @unchecked Sendable {
     private func isProtectedFromQuarantine(mountPath: String, isInternal: Bool) -> Bool {
         let key = PathSafety.canonicalMountKey(mountPath)
         return isInternal || key == "/" || key == "/System/Volumes/Data" || PathSafety.isBootOrSystemVolumePath(mountPath)
+    }
+
+    func nextRecoveryDelay(now: TimeInterval) -> TimeInterval {
+        lock.withLock {
+            quarantinedUntilByMount.values.filter { $0 > now }.min().map { $0 - now } ?? .infinity
+        }
     }
 
     /// Queries whether a mount path is currently quarantined by an active circuit breaker.
@@ -222,8 +270,9 @@ final class ParallelDriveProber: @unchecked Sendable {
                     group.leave()
                 }
 
-                let fsMetrics = telemetry.inspectFilesystem(mountPath: target.mountPath)
-                let subpathsStatus = target.requiredSubpaths.isEmpty
+                let deferOptional = isSystemSleeping || isDarkWake || (!target.isInternal && target.isSleeping)
+                let fsMetrics = telemetry.inspectFilesystem(mountPath: target.mountPath, includePurgeable: !deferOptional)
+                let subpathsStatus = deferOptional || target.requiredSubpaths.isEmpty
                     ? [:]
                     : telemetry.checkSubpaths(
                         mountPoint: fsMetrics.mountPoint.isEmpty ? target.mountPath : fsMetrics.mountPoint,
@@ -232,7 +281,7 @@ final class ParallelDriveProber: @unchecked Sendable {
                     )
 
                 let apfsContainer: ApfsContainerFleetMetrics?
-                if target.inspectApfs && fsMetrics.isMounted && fsMetrics.filesystemType.lowercased() == "apfs" {
+                if !deferOptional && target.inspectApfs && fsMetrics.isMounted && fsMetrics.filesystemType.lowercased() == "apfs" {
                     let mnt = fsMetrics.mountPoint.isEmpty ? target.mountPath : fsMetrics.mountPoint
                     apfsContainer = telemetry.inspectApfsContainer(mountPath: mnt)
                 } else {
@@ -242,14 +291,13 @@ final class ParallelDriveProber: @unchecked Sendable {
                 var canaryRes: CanaryProbeResult? = nil
                 var resolvedCanaryStatus: CanaryStatus = .disabled
                 let mnt = fsMetrics.mountPoint.isEmpty ? target.mountPath : fsMetrics.mountPoint
-                let deferredForDarkWake = isDarkWake && !target.isInternal
                 if !target.runCanary {
                     resolvedCanaryStatus = .disabled
+                } else if deferOptional {
+                    resolvedCanaryStatus = .skippedSleep
                 } else if target.isRotational {
                     // Avoid waking sleeping mechanical HDDs every 5 minutes with active F_FULLFSYNC writes
                     resolvedCanaryStatus = .skippedRotational
-                } else if isSystemSleeping || deferredForDarkWake {
-                    resolvedCanaryStatus = .skippedSleep
                 } else if fsMetrics.isMounted {
                     let res = telemetry.runCanaryProbe(targetMount: mnt, force: forceCanary, nowTs: nowTs)
                     canaryRes = res

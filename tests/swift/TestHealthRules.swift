@@ -3,6 +3,7 @@ import Darwin
 import AppKit
 
 func runHealthRulesTests() {
+    testAdaptiveDeadline()
     testReplugDuringDiscovery()
     let cfgMgr = ConfigManager.shared
     let monitor = DiskHealthMonitor.shared
@@ -3744,4 +3745,55 @@ private func testReplugDuringDiscovery() {
     assertTrue(aborted == nil && monitor.menuInventory == nil, "Drop mounts invalidated during lookup")
     monitor.start()
     monitor.stop()
+}
+
+private func testAdaptiveDeadline() {
+    func delay(_ idle: Int, urgent: Bool = false, due: Double = .infinity) -> Double {
+        ProbeSchedule.nextDelay(base: 30, idlePolls: idle, urgent: urgent, dueIn: due)
+    }
+    assertTrue(delay(0) == 30 && delay(2) == 30 && delay(3) == 60, "Require three idle polls")
+    assertTrue(delay(6) == 120 && delay(90) == 120, "Cap idle delay")
+    assertTrue(delay(3, urgent: true) == 30, "Urgent work resets cadence")
+    assertTrue(delay(3, due: 12) == 12 && delay(3, due: -1) == 0, "Respect deadlines")
+    assertTrue(ProbeSchedule.nextDelay(base: 86400, idlePolls: 9, urgent: false, dueIn: .infinity) == 86400,
+               "Never shorten long base intervals solely for idle backoff")
+    var schedule = ProbeSchedule()
+    var config = DiskHealthConfig()
+    var disk = makeSharedNormalSnap()
+    disk.smartFreshness = .live
+    func observe() -> TimeInterval {
+        schedule.observe(disks: [disk], config: config, urgent: false, dueIn: .infinity)
+    }
+    for _ in 0..<5 {
+        assertTrue(observe() == 30, "Poll-count rules keep the configured interval")
+    }
+    config.enableActionRulesEngine = false
+    assertTrue([observe(), observe(), observe(), observe()] == [30, 30, 30, 60],
+               "Three unchanged observations after a baseline permit idle backoff")
+    disk.smartFreshness = .cached
+    assertTrue(observe() == 30, "Cached health resets backoff")
+    disk.smartFreshness = .live
+    for _ in 0..<4 { _ = observe() }
+    disk.isControllerUnresponsive = true
+    assertTrue(observe() == 30, "Quarantine resets backoff")
+
+    let mock = MockTelemetryProvider()
+    mock.filesystemMetrics = FilesystemMountMetrics(isMounted: true, mountPoint: "/Volumes/Idle", filesystemType: "apfs")
+    var target = DriveProbeTarget(driveKey: "idle", mountPath: "/Volumes/Idle", isInternal: false,
+                                  runCanary: true, requiredSubpaths: ["data"], inspectApfs: true)
+    func probe(force: Bool) -> DriveProbeResult? {
+        ParallelDriveProber.shared.probeAll(targets: [target], forceCanary: force, telemetry: mock)["idle"]
+    }
+    mock.darkWakeActive = true
+    let dark = probe(force: true)
+    assertTrue(dark?.canaryStatus == .skippedSleep && dark?.fsMetrics.isMounted == true &&
+               dark?.subpathsStatus.isEmpty == true && dark?.apfsContainer == nil && mock.optionalProbeCalls == 0,
+               "Dark Wake defers optional probes without losing mount evidence")
+    mock.darkWakeActive = false
+    target.isSleeping = true
+    assertTrue(probe(force: false)?.canaryStatus == .skippedSleep && mock.optionalProbeCalls == 0,
+               "Sleeping external device defers optional work")
+    target.isSleeping = false
+    assertTrue(probe(force: true)?.canaryStatus == .ok && mock.canaryCalls == 1 && mock.optionalProbeCalls == 3,
+               "An awake manual check runs each probe once")
 }

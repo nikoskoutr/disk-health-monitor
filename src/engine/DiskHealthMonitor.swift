@@ -1117,6 +1117,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 mountPath: inp.mountToInspect,
                 isInternal: inp.hardware.isInternal,
                 isRotational: inp.hardware.isRotational,
+                isSleeping: inp.hardware.reportedPowerOff,
                 runCanary: effDriveCfg.enableActiveCanary,
                 requiredSubpaths: inp.shouldCheckSubpaths ? effDriveCfg.requiredSubpaths : [],
                 inspectApfs: true

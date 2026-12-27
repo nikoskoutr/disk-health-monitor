@@ -48,6 +48,7 @@ protocol DiskTelemetryProvider: Sendable {
 
     /// Gathers filesystem capacity, free space, and purgeable bytes via `statfs`.
     func inspectFilesystem(mountPath: String) -> FilesystemMountMetrics
+    func inspectFilesystem(mountPath: String, includePurgeable: Bool) -> FilesystemMountMetrics
 
     /// Verifies existence and access of required subdirectories on a volume.
     func checkSubpaths(mountPoint: String, isMounted: Bool, requiredSubpaths: [String]) -> [String: Bool]
@@ -69,6 +70,10 @@ protocol DiskTelemetryProvider: Sendable {
 }
 
 extension DiskTelemetryProvider {
+    func inspectFilesystem(mountPath: String, includePurgeable: Bool) -> FilesystemMountMetrics {
+        inspectFilesystem(mountPath: mountPath)
+    }
+
     func physicalDeviceInventory(maxCount: Int = 32) -> [DiskHardwareMetrics] {
         return listAllDevices(maxCount: maxCount).filter { $0.found && !DiskHealthMonitor.isVirtualDiskMetrics($0) }
     }
@@ -146,6 +151,10 @@ struct IOKitTelemetryProvider: DiskTelemetryProvider {
     }
 
     func inspectFilesystem(mountPath: String) -> FilesystemMountMetrics {
+        inspectFilesystem(mountPath: mountPath, includePurgeable: true)
+    }
+
+    func inspectFilesystem(mountPath: String, includePurgeable: Bool) -> FilesystemMountMetrics {
         var metrics = FilesystemMountMetrics()
         guard !mountPath.isEmpty else { return metrics }
         var sfs = Darwin.statfs()
@@ -177,7 +186,7 @@ struct IOKitTelemetryProvider: DiskTelemetryProvider {
         let rawFreeBytes = UInt64(sfs.f_bavail) * bsize
         var effectiveFreeBytes = rawFreeBytes
 
-        if fsType.lowercased() == "apfs" {
+        if includePurgeable && fsType.lowercased() == "apfs" {
             let mountURL = URL(fileURLWithPath: metrics.mountPoint)
             if let vals = try? mountURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
                let importantFree = vals.volumeAvailableCapacityForImportantUsage,
@@ -282,6 +291,8 @@ final class MockTelemetryProvider: DiskTelemetryProvider, @unchecked Sendable {
     var mountedVolumes: [MountedVolumeInfo] = []
     var canaryResultOverride: CanaryProbeResult? = nil
     var darkWakeActive: Bool = false
+    private(set) var canaryCalls = 0
+    private(set) var optionalProbeCalls = 0
     var apfsContainerByMount: [String: ApfsContainerFleetMetrics] = [:]
 
     init() {}
@@ -337,6 +348,8 @@ final class MockTelemetryProvider: DiskTelemetryProvider, @unchecked Sendable {
 
     func runCanaryProbe(targetMount: String, force: Bool, nowTs: TimeInterval) -> CanaryProbeResult {
         lock.lock()
+        canaryCalls += 1
+        optionalProbeCalls += 1
         let override = canaryResultOverride
         lock.unlock()
         if let override = override {
@@ -348,6 +361,7 @@ final class MockTelemetryProvider: DiskTelemetryProvider, @unchecked Sendable {
     func checkSubpaths(mountPoint: String, isMounted: Bool, requiredSubpaths: [String]) -> [String: Bool] {
         lock.lock()
         defer { lock.unlock() }
+        optionalProbeCalls += 1
         if let override = subpathsOverride { return override }
         var result: [String: Bool] = [:]
         for sub in requiredSubpaths {
@@ -376,6 +390,7 @@ final class MockTelemetryProvider: DiskTelemetryProvider, @unchecked Sendable {
     func inspectApfsContainer(mountPath: String) -> ApfsContainerFleetMetrics? {
         lock.lock()
         defer { lock.unlock() }
+        optionalProbeCalls += 1
         return apfsContainerByMount[mountPath]
     }
 
