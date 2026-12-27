@@ -654,18 +654,18 @@ enum PersistentStateStore {
 
     /// Atomically reloads `state.json` under `state.lock`, merges with `currentState` using `lastSavedState`
     /// as the 3-way base, applies targeted mutations/deletions directly to the merged state (so explicit
-    /// operations apply last within their intended scope), writes `0600` atomically, and returns the
-    /// committed state (or pending/unchanged state on failure without advancing `lastSavedState`).
-    @discardableResult
-    static func updateState(
+    /// operations apply last within their intended scope), writes `0600` atomically, and returns both the
+    /// resulting state and whether the write committed.
+    static func updateStateWithStatus(
         currentState: DiskPersistentState,
         lastSavedState: inout DiskPersistentState?,
         _ mutator: (inout DiskPersistentState) -> Void
-    ) -> DiskPersistentState {
+    ) -> (state: DiskPersistentState, committed: Bool) {
         let path = ConfigManager.shared.stateFilePath
         let priorBase = lastSavedState
         var nextBase = priorBase
         var finalState = currentState
+        var committed = false
         let lockResult = withStateFileLock {
             var working: DiskPersistentState
             switch readStateFile(atPath: path) {
@@ -698,15 +698,29 @@ enum PersistentStateStore {
             }
             nextBase = working
             finalState = working
+            committed = true
         }
         switch lockResult {
         case .success:
             lastSavedState = nextBase
-            return finalState
+            return (finalState, committed)
         case .failure(let err):
             ConfigManager.shared.log("Warning: Failed to lock state.json during updateState (\(err)).")
-            return currentState
+            return (currentState, false)
         }
+    }
+
+    /// Atomically reloads `state.json` under `state.lock`, merges with `currentState` using `lastSavedState`
+    /// as the 3-way base, applies targeted mutations/deletions directly to the merged state (so explicit
+    /// operations apply last within their intended scope), writes `0600` atomically, and returns the
+    /// committed state (or pending/unchanged state on failure without advancing `lastSavedState`).
+    @discardableResult
+    static func updateState(
+        currentState: DiskPersistentState,
+        lastSavedState: inout DiskPersistentState?,
+        _ mutator: (inout DiskPersistentState) -> Void
+    ) -> DiskPersistentState {
+        updateStateWithStatus(currentState: currentState, lastSavedState: &lastSavedState, mutator).state
     }
 
     /// Saves `state` to `state.json` under `flock` on `state.lock` using 3-way reload-and-merge

@@ -488,14 +488,29 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             return []
         }()
         let eligibleSnapshots = activeSnapshots.filter { !$0.identityUnresolved }
-        self.state = PersistentStateStore.updateState(currentState: self.state, lastSavedState: &self.lastSavedState) { st in
+        let result = PersistentStateStore.updateStateWithStatus(currentState: self.state, lastSavedState: &self.lastSavedState) { st in
             PersistentStateStore.resetBaselines(in: &st, activeSnapshots: eligibleSnapshots)
         }
-        if self.lastSavedState == self.state {
+        self.state = result.state
+        if result.committed {
             self.recentTemperatureSamples.removeAll()
             ConfigManager.shared.log("Persistent baselines and health state reset for active fleet.")
         }
     }
+
+    #if TESTING
+    func seedTemperatureSamplesForTesting(driveKey: String, samples: [(timestamp: TimeInterval, tempC: Int)]) {
+        engineLock.lock()
+        recentTemperatureSamples[driveKey] = samples
+        engineLock.unlock()
+    }
+
+    func temperatureSampleCountForTesting(driveKey: String) -> Int {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        return recentTemperatureSamples[driveKey]?.count ?? 0
+    }
+    #endif
 
     // MARK: - Phase A Unlocked Telemetry Collection
 

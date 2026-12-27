@@ -879,5 +879,81 @@ private func testStaleWriter() {
         assertTrue(savedB == updatedB, "updateState must refresh base to committed state")
     }
 
+    // 7. updateStateWithStatus committed == false on corrupt/unreadable/locked state.json and failed no-op reset
+    do {
+        let monitor = DiskHealthMonitor.shared
+        let resetMarker = "Persistent baselines and health state reset for active fleet."
+        let countResetLogs: () -> Int = {
+            guard let text = try? String(contentsOfFile: ConfigManager.shared.logFilePath, encoding: .utf8) else { return 0 }
+            return text.components(separatedBy: resetMarker).count - 1
+        }
+        let base = makeBase()
+        let resetLogBefore = countResetLogs()
+        monitor.seedTemperatureSamplesForTesting(driveKey: driveId, samples: [(100.0, 55)])
+        defer {
+            PersistentStateStore.forceWriteFailureForTesting = false
+            monitor.seedTemperatureSamplesForTesting(driveKey: driveId, samples: [])
+        }
+
+        // 7a. Corrupt state.json
+        _ = AtomicFileWriter.writeRestricted(data: Data("{bad".utf8), toPath: statePath, permissions: 0o600)
+        var savedCorrupt: DiskPersistentState? = base
+        let corruptRes = PersistentStateStore.updateStateWithStatus(currentState: base, lastSavedState: &savedCorrupt) { _ in }
+        assertTrue(!corruptRes.committed && corruptRes.state == base && savedCorrupt == base, "updateStateWithStatus must return committed == false on corrupt state.json")
+        monitor.resetBaselines()
+        assertTrue(monitor.temperatureSampleCountForTesting(driveKey: driveId) == 1, "resetBaselines must not clear recentTemperatureSamples on corrupt state.json")
+        assertTrue(countResetLogs() == resetLogBefore, "resetBaselines must not log success on corrupt state.json")
+
+        // 7b. Unreadable state.json (symlink rejected by O_NOFOLLOW)
+        let stateSymlinkTarget = "\(NSTemporaryDirectory())state_json_target_\(UUID().uuidString)"
+        _ = AtomicFileWriter.writeRestricted(data: Data("{}".utf8), toPath: stateSymlinkTarget, permissions: 0o600)
+        try? FileManager.default.removeItem(atPath: statePath)
+        _ = symlink(stateSymlinkTarget, statePath)
+        defer {
+            try? FileManager.default.removeItem(atPath: stateSymlinkTarget)
+        }
+        var savedUnreadable: DiskPersistentState? = base
+        let unreadableRes = PersistentStateStore.updateStateWithStatus(currentState: base, lastSavedState: &savedUnreadable) { _ in }
+        assertTrue(!unreadableRes.committed && unreadableRes.state == base && savedUnreadable == base, "updateStateWithStatus must return committed == false on unreadable state.json")
+        monitor.resetBaselines()
+        assertTrue(monitor.temperatureSampleCountForTesting(driveKey: driveId) == 1, "resetBaselines must not clear recentTemperatureSamples on unreadable state.json")
+        assertTrue(countResetLogs() == resetLogBefore, "resetBaselines must not log success on unreadable state.json")
+        try? FileManager.default.removeItem(atPath: statePath)
+
+        // 7c. Symlink state.lock (lock open fails closed via O_NOFOLLOW)
+        seedState(base)
+        let lockSymlinkTarget = "\(NSTemporaryDirectory())state_lock_reset_target_\(UUID().uuidString)"
+        _ = AtomicFileWriter.writeRestricted(data: Data("LOCK".utf8), toPath: lockSymlinkTarget, permissions: 0o600)
+        try? FileManager.default.removeItem(atPath: lockPath)
+        _ = symlink(lockSymlinkTarget, lockPath)
+        defer {
+            try? FileManager.default.removeItem(atPath: lockPath)
+            try? FileManager.default.removeItem(atPath: lockSymlinkTarget)
+        }
+        var savedLocked: DiskPersistentState? = base
+        let lockedRes = PersistentStateStore.updateStateWithStatus(currentState: base, lastSavedState: &savedLocked) { _ in }
+        assertTrue(!lockedRes.committed && lockedRes.state == base && savedLocked == base, "updateStateWithStatus must return committed == false on locked state.lock")
+        monitor.resetBaselines()
+        assertTrue(monitor.temperatureSampleCountForTesting(driveKey: driveId) == 1, "resetBaselines must not clear recentTemperatureSamples when state.lock fails")
+        assertTrue(countResetLogs() == resetLogBefore, "resetBaselines must not log success when state.lock fails")
+        try? FileManager.default.removeItem(atPath: lockPath)
+
+        // 7d. Write failure on no-op reset
+        seedState(base)
+        PersistentStateStore.forceWriteFailureForTesting = true
+        var savedWriteFail: DiskPersistentState? = base
+        let writeFailRes = PersistentStateStore.updateStateWithStatus(currentState: base, lastSavedState: &savedWriteFail) { _ in }
+        assertTrue(!writeFailRes.committed && writeFailRes.state == base && savedWriteFail == base, "updateStateWithStatus must return committed == false on failed no-op write")
+        monitor.resetBaselines()
+        assertTrue(monitor.temperatureSampleCountForTesting(driveKey: driveId) == 1, "resetBaselines must not clear recentTemperatureSamples on failed write")
+        assertTrue(countResetLogs() == resetLogBefore, "resetBaselines must not log success on failed write")
+
+        // Recovery commit clears samples and logs reset
+        PersistentStateStore.forceWriteFailureForTesting = false
+        monitor.resetBaselines()
+        assertTrue(monitor.temperatureSampleCountForTesting(driveKey: driveId) == 0, "resetBaselines must clear recentTemperatureSamples once write commits")
+        assertTrue(countResetLogs() == resetLogBefore + 1, "resetBaselines must log success once write commits")
+    }
+
     print("  [OK] testStaleWriter verified")
 }
