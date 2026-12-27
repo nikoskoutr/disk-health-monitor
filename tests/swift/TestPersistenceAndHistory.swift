@@ -509,6 +509,7 @@ func runPersistenceAndHistoryTests() {
     }
 
     testStaleWriter()
+    testComparableHours()
 }
 
 private func testStaleWriter() {
@@ -956,4 +957,441 @@ private func testStaleWriter() {
     }
 
     print("  [OK] testStaleWriter verified")
+}
+
+private func testComparableHours() {
+    print("=== Swift Unit Test: testComparableHours (v3.8 Comparable Hourly Baseline Samples) ===")
+    let tmpDir = NSTemporaryDirectory()
+    let histPath = (tmpDir as NSString).appendingPathComponent("dhm_comparable_\(UUID().uuidString)_history.json")
+    let archDir = "\(histPath).archive"
+    defer {
+        try? FileManager.default.removeItem(atPath: histPath)
+        try? FileManager.default.removeItem(atPath: archDir)
+        try? FileManager.default.removeItem(atPath: "\(histPath).lock")
+    }
+
+    let driveKey = "SN_COMP_01"
+    let nowTs = Date().timeIntervalSince1970
+    let baseHourStart = floor((nowTs - (10.0 * 3600.0)) / 3600.0) * 3600.0
+    let h: (Int) -> TimeInterval = { hourOffset in baseHourStart + (Double(hourOffset) * 3600.0) }
+    let beforeTs = h(5) + 1234.0 // Inside UTC hour 5
+    let hourIndex: (TimeInterval) -> Int = { ts in Int(floor((ts - baseHourStart) / 3600.0)) }
+
+    let makeSnap: (TimeInterval, Bool, UInt8, SmartFreshness?, Bool, Int, Double, Double, Double, Double, Bool) -> DiskHealthSnapshot = {
+        ts, smartValid, smartSrc, freshness, tempValid, tempC, rLat, wLat, rMBps, wMBps, unresponsive in
+        var s = DiskHealthSnapshot(
+            timestamp: ts,
+            formattedTime: "2026-12-27 12:00:00",
+            formattedShortTime: "12:00:00",
+            overallSeverity: unresponsive ? .critical : .healthy,
+            healthScore: unresponsive ? 45 : 100,
+            issues: [],
+            hardwareFound: true,
+            vendorName: "Test",
+            productName: "ComparableSSD",
+            productRevision: "1.0",
+            bsdName: "disk90",
+            serialNumber: driveKey,
+            usbSerialNumber: driveKey,
+            interconnectType: "PCI-Express",
+            protocolType: "NVMe",
+            isInternal: true,
+            isRemovable: false,
+            linkSpeedBps: 0,
+            linkSpeedFormatted: "Internal",
+            isMounted: true,
+            mountPoint: "/Volumes/CompTest",
+            filesystemType: "apfs",
+            isReadOnly: false,
+            totalBytes: 1_000_000_000_000,
+            freeBytes: 500_000_000_000,
+            usedBytes: 500_000_000_000,
+            usedPercent: 50.0,
+            subpathsStatus: [:],
+            canaryOk: true,
+            canaryLatencyMs: 1.0,
+            canaryError: "",
+            smartValid: smartValid,
+            criticalWarning: 0,
+            temperatureCelsius: tempC,
+            peakTemperatureCelsius: tempC,
+            availableSpare: 100,
+            availableSpareThreshold: 10,
+            percentageUsed: 12,
+            lifeRemainingPercent: 88,
+            totalTerabytesRead: 10.0,
+            totalTerabytesWritten: 20.0,
+            powerCycles: 10,
+            powerOnHours: 500,
+            unsafeShutdowns: 0,
+            mediaErrors: 0,
+            errorInfoLogEntries: 0,
+            statsValid: true,
+            sessionBytesRead: 100_000,
+            sessionBytesWritten: 100_000,
+            operationsRead: 1000,
+            operationsWritten: 1000,
+            errorsRead: 0,
+            errorsWritten: 0,
+            retriesRead: 0,
+            retriesWritten: 0,
+            avgReadLatencyMs: rLat,
+            avgWriteLatencyMs: wLat,
+            readThroughputMBps: rMBps,
+            writeThroughputMBps: wMBps,
+            lastVerifyResult: "Verified OK",
+            lastVerifyOk: true,
+            smartSourceType: smartSrc,
+            smartFreshness: freshness,
+            smartAgeSeconds: freshness == .live ? 0.0 : (freshness == .cached ? 5.0 : nil),
+            isControllerUnresponsive: unresponsive
+        )
+        s.temperatureValid = tempValid
+        return s
+    }
+
+    // 1. Decode a Build 19 legacy archive row (no v3.8 fields)
+    let legacyTs = h(0) + 60.0
+    let legacyJSON = """
+    {"timestamp":\(legacyTs),"overallSeverity":"HEALTHY","healthScore":100,"temperatureCelsius":0,"freeBytes":500000000000,"usedPercent":50.0,"totalTerabytesWritten":15.0,"avgReadLatencyMs":0.0,"avgWriteLatencyMs":0.0}
+    """
+    guard let legacyPt = try? JSONDecoder().decode(TelemetryHistoryPoint.self, from: Data(legacyJSON.utf8)) else {
+        assertTrue(false, "Build 19 TelemetryHistoryPoint JSON must decode cleanly")
+        return
+    }
+    assertTrue(legacyPt.smartFreshness == nil, "Build 19 point smartFreshness must default to nil")
+    assertTrue(legacyPt.temperatureValid == nil, "Build 19 point temperatureValid must default to nil")
+    assertTrue(legacyPt.readThroughputMBps == nil && legacyPt.writeThroughputMBps == nil, "Build 19 throughput must default to nil")
+    assertTrue(legacyPt.intervalDurationSeconds == nil, "Build 19 intervalDurationSeconds must default to nil")
+    assertTrue(legacyPt.intervalReadOps == nil && legacyPt.intervalWriteOps == nil, "Build 19 interval ops must default to nil")
+    assertTrue(legacyPt.percentageUsed == nil, "Build 19 percentageUsed must default to nil")
+    assertTrue(legacyPt.sessionId == nil, "Build 19 sessionId must default to nil")
+    assertTrue(!legacyPt.isComparable, "Build 19 zero-valued row must never become comparable baseline evidence")
+
+    // 2. Seed JSONL archive with mixed points across UTC hours 0..6 (plus 31d-old out-of-window point)
+    let metaActive = TelemetrySampleMetadata(
+        intervalDurationSeconds: 300.0,
+        intervalReadOps: 150,
+        intervalWriteOps: 120,
+        readThroughputValid: true,
+        writeThroughputValid: true,
+        sessionId: "sess-1"
+    )
+    let pOld31d = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(5) - (31.0 * 86_400.0), true, 1, .live, true, 36, 0.5, 0.6, 50, 40, false),
+        metadata: metaActive
+    )
+    let pHour1 = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(1) + 120.0, true, 1, .live, true, 38, 0.8, 0.9, 100.0, 50.0, false),
+        metadata: metaActive
+    )
+    // Hour 2 sample A: eligible temp 44 + eligible read latency 1.8 (150 ops), idle write latency (10 ops)
+    let pHour2a = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(2) + 300.0, true, 1, .live, true, 44, 1.8, 9.9, 110.0, 2.0, false),
+        metadata: TelemetrySampleMetadata(
+            intervalDurationSeconds: 300.0,
+            intervalReadOps: 150,
+            intervalWriteOps: 10,
+            readThroughputValid: true,
+            writeThroughputValid: true,
+            sessionId: "sess-1"
+        )
+    )
+    // Hour 2 sample B: ineligible temp (false), idle read latency (5 ops), eligible write latency 2.5 (200 ops) & write throughput 65.0
+    let pHour2b = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(2) + 1800.0, true, 1, .live, false, 0, 7.7, 2.5, 1.0, 65.0, false),
+        metadata: TelemetrySampleMetadata(
+            intervalDurationSeconds: 300.0,
+            intervalReadOps: 5,
+            intervalWriteOps: 200,
+            readThroughputValid: true,
+            writeThroughputValid: true,
+            sessionId: "sess-1"
+        )
+    )
+    // Hour 2 sample C: failed probe (must NOT overwrite valid Hour 2 metrics)
+    let pHour2Failed = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(2) + 2400.0, false, 0, .unavailable, false, 0, 99.0, 99.0, 0.0, 0.0, true),
+        metadata: TelemetrySampleMetadata(probeFailed: true)
+    )
+    // Hour 3: cached SMART point (no HID temp, no valid I/O metadata) -> excluded
+    let pHour3Cached = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(3) + 120.0, true, 1, .cached, true, 55, 5.0, 5.0, 0.0, 0.0, false),
+        metadata: nil
+    )
+    // Hour 4: live point -> eligible
+    let pHour4 = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(4) + 120.0, true, 1, .live, true, 41, 0.7, 0.8, 90.0, 45.0, false),
+        metadata: metaActive
+    )
+    // Hour 5 (current hour) & Hour 6 (future) -> excluded
+    let pHour5Current = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(5) + 60.0, true, 1, .live, true, 42, 0.7, 0.8, 90.0, 45.0, false),
+        metadata: metaActive
+    )
+    let pHour6Future = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(6) + 60.0, true, 1, .live, true, 43, 0.7, 0.8, 90.0, 45.0, false),
+        metadata: metaActive
+    )
+
+    try? FileManager.default.createDirectory(atPath: archDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let enc = JSONEncoder()
+    let archiveLines = [pOld31d, legacyPt, pHour1, pHour2a, pHour2b, pHour2Failed, pHour3Cached, pHour4, pHour5Current, pHour6Future]
+        .compactMap { try? enc.encode($0) }
+        .compactMap { String(data: $0, encoding: .utf8) }
+        .joined(separator: "\n") + "\n"
+    _ = AtomicFileWriter.writeRestricted(data: Data(archiveLines.utf8), toPath: "\(archDir)/\(driveKey).jsonl", permissions: 0o600)
+
+    // 3. Cold-cache returns [] (calibrating) until preloadArchivesAsync finishes
+    let store = TelemetryHistoryStore(customFilePath: histPath)
+    assertTrue(store.baselinePoints(for: driveKey, before: beforeTs).isEmpty, "Cold archive cache must return [] (calibrating) before preloadArchivesAsync completes")
+
+    let preloadDone = DispatchSemaphore(value: 0)
+    store.preloadArchivesAsync(driveKeys: [driveKey], completion: {
+        preloadDone.signal()
+    })
+    assertTrue(preloadDone.wait(timeout: .now() + 5.0) == .success, "preloadArchivesAsync must complete within 5s")
+
+    let baseline = store.baselinePoints(for: driveKey, before: beforeTs)
+    let hours = baseline.map { hourIndex($0.timestamp) }
+    assertTrue(hours == [1, 2, 4], "Expected comparable UTC hours [1, 2, 4] before hour 5, got \(hours)")
+
+    if baseline.count == 3 {
+        let mergedH2 = baseline[1]
+        assertTrue(mergedH2.temperatureValid == true && mergedH2.temperatureCelsius == 44, "Hour 2 merge must retain latest eligible temp 44, got \(mergedH2.temperatureCelsius) (valid=\(String(describing: mergedH2.temperatureValid)))")
+        assertTrue(mergedH2.intervalReadOps == 150 && abs(mergedH2.avgReadLatencyMs - 1.8) < 0.001, "Hour 2 merge must retain eligible read latency 1.8ms / 150 ops, got \(mergedH2.avgReadLatencyMs) / \(String(describing: mergedH2.intervalReadOps))")
+        assertTrue(mergedH2.intervalWriteOps == 200 && abs(mergedH2.avgWriteLatencyMs - 2.5) < 0.001, "Hour 2 merge must take newer eligible write latency 2.5ms / 200 ops, got \(mergedH2.avgWriteLatencyMs) / \(String(describing: mergedH2.intervalWriteOps))")
+        assertTrue(mergedH2.writeThroughputMBps != nil && abs(mergedH2.writeThroughputMBps! - 65.0) < 0.001, "Hour 2 merge must take newer eligible write throughput 65.0, got \(String(describing: mergedH2.writeThroughputMBps))")
+        assertTrue(mergedH2.percentageUsed == 12, "Hour 2 live NVMe sample must retain percentageUsed=12")
+    }
+
+    // Legacy Build 19 row in hour 0 must remain readable for charts
+    let chartSeries = store.series(forDriveKey: driveKey, range: .twentyFourHours, nowTs: h(6) + 120.0)
+    assertTrue(chartSeries.contains(where: { hourIndex($0.timestamp) == 0 }), "Build 19 legacy rows must remain readable in chart series()")
+
+    // 4. Wear percentage gating & HID temperature independence
+    let hidOnlyPt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(4) + 200.0, false, 0, .unavailable, true, 36, 0.0, 0.0, 0.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(hidTemperatureValid: true)
+    )
+    assertTrue(hidOnlyPt.temperatureValid == true && hidOnlyPt.temperatureFromHid == true, "HID temp must be marked valid independently of SMART")
+    assertTrue(hidOnlyPt.percentageUsed == nil, "Unavailable SMART must leave percentageUsed nil")
+    assertTrue(hidOnlyPt.isComparable, "Valid HID temp point must be comparable")
+
+    let cachedWithHidPt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(4) + 220.0, true, 1, .cached, false, 37, 0.0, 0.0, 0.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(hidTemperatureValid: true)
+    )
+    assertTrue(cachedWithHidPt.temperatureValid == true && cachedWithHidPt.temperatureFromHid == true, "Explicit hidTemperatureValid must remain valid even when SMART is cached")
+    assertTrue(cachedWithHidPt.percentageUsed == nil && !cachedWithHidPt.isSmartEligible, "Cached SMART must leave percentageUsed nil and not be SMART-eligible")
+
+    let cachedNoHidPt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(4) + 240.0, true, 1, .cached, true, 55, 0.0, 0.0, 0.0, 0.0, false),
+        metadata: nil
+    )
+    assertTrue(cachedNoHidPt.temperatureValid == false && cachedNoHidPt.percentageUsed == nil && !cachedNoHidPt.isComparable, "Cached SMART without HID must not be eligible")
+
+    let ataLivePt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(4) + 260.0, true, 2, .live, true, 39, 0.0, 0.0, 0.0, 0.0, false),
+        metadata: nil
+    )
+    assertTrue(ataLivePt.percentageUsed == nil, "ATA SMART (smartSourceType == 2) must leave percentageUsed nil")
+
+    let explicitUnsupportedWearPt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(4) + 280.0, true, 1, .live, true, 39, 0.0, 0.0, 0.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(wearSupported: false)
+    )
+    assertTrue(explicitUnsupportedWearPt.percentageUsed == nil, "Explicit wearSupported=false must leave percentageUsed nil")
+
+    // 5. Idle latency and failed probe exclusions
+    let idleOnlyPt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(3) + 600.0, false, 0, .unavailable, false, 0, 5.0, 5.0, 0.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(intervalDurationSeconds: 60.0, intervalReadOps: 49, intervalWriteOps: 0, readThroughputValid: false, writeThroughputValid: false, sessionId: "sess-idle")
+    )
+    assertTrue(!idleOnlyPt.isReadLatencyEligible && !idleOnlyPt.isWriteLatencyEligible && !idleOnlyPt.isComparable, "Idle/low-op (<50 ops) latency without other valid metrics must not be comparable")
+
+    // 6. Session split within mergeHourlyBucket (do not mix session s1 latency into session s2)
+    let s1Pt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(2) + 100.0, true, 1, .live, true, 40, 2.0, 2.0, 100.0, 80.0, false),
+        metadata: TelemetrySampleMetadata(intervalDurationSeconds: 300.0, intervalReadOps: 200, intervalWriteOps: 200, readThroughputValid: true, writeThroughputValid: true, sessionId: "s1")
+    )
+    let s2ResetPt = TelemetryHistoryPoint.from(
+        snapshot: makeSnap(h(2) + 400.0, true, 1, .live, true, 41, 0.1, 0.1, 0.0, 0.0, false),
+        metadata: TelemetrySampleMetadata(intervalDurationSeconds: nil, intervalReadOps: nil, intervalWriteOps: nil, readThroughputValid: false, writeThroughputValid: false, sessionId: "s2")
+    )
+    let mergedSplit = TelemetryHistoryPoint.mergeHourlyBucket(existing: s1Pt, incoming: s2ResetPt)
+    assertTrue(mergedSplit.sessionId == "s2", "Merged session split must advance to newer sessionId s2")
+    assertTrue(mergedSplit.intervalDurationSeconds == nil && mergedSplit.intervalReadOps == nil && mergedSplit.readThroughputMBps == nil, "Merged session split must NOT carry s1 latency/throughput into s2")
+    assertTrue(mergedSplit.temperatureValid == true && mergedSplit.temperatureCelsius == 41, "Non-session-relative temperature must stay valid across session split")
+
+    // 6b. Persisting two samples into the same hour via recordSnapshot compacts to one comparable point on reload
+    do {
+        let pKey = "SN_PERSIST_MERGE"
+        let pHistPath = (tmpDir as NSString).appendingPathComponent("dhm_persist_merge_\(UUID().uuidString)_history.json")
+        defer {
+            try? FileManager.default.removeItem(atPath: pHistPath)
+            try? FileManager.default.removeItem(atPath: "\(pHistPath).archive")
+            try? FileManager.default.removeItem(atPath: "\(pHistPath).lock")
+        }
+        let makePersistSnap: (TimeInterval, Bool, Int, Double, Double, Double, Double) -> DiskHealthSnapshot = {
+            ts, tempValid, tempC, rLat, wLat, rMBps, wMBps in
+            var s = makeSnap(ts, true, 1, .live, tempValid, tempC, rLat, wLat, rMBps, wMBps, false)
+            s.customDriveKey = pKey
+            return s
+        }
+        let writer = TelemetryHistoryStore(customFilePath: pHistPath)
+        let pDone1 = DispatchSemaphore(value: 0)
+        writer.preloadArchivesAsync(driveKeys: [pKey], completion: { pDone1.signal() })
+        assertTrue(pDone1.wait(timeout: .now() + 5.0) == .success, "writer preload must finish")
+        assertTrue(writer.recordSnapshot(
+            makePersistSnap(h(2) + 60.0, true, 46, 1.2, 8.8, 120.0, 3.0),
+            metadata: TelemetrySampleMetadata(intervalDurationSeconds: 300.0, intervalReadOps: 180, intervalWriteOps: 5, readThroughputValid: true, writeThroughputValid: true, sessionId: "ps1"),
+            force: true,
+            persistToDisk: true
+        ), "First same-hour snapshot must record")
+        assertTrue(writer.recordSnapshot(
+            makePersistSnap(h(2) + 600.0, false, 0, 9.9, 2.4, 2.0, 75.0),
+            metadata: TelemetrySampleMetadata(intervalDurationSeconds: 300.0, intervalReadOps: 4, intervalWriteOps: 250, readThroughputValid: true, writeThroughputValid: true, sessionId: "ps1"),
+            force: true,
+            persistToDisk: true
+        ), "Second same-hour snapshot must record")
+
+        let reader = TelemetryHistoryStore(customFilePath: pHistPath)
+        let pDone2 = DispatchSemaphore(value: 0)
+        reader.preloadArchivesAsync(driveKeys: [pKey], completion: { pDone2.signal() })
+        assertTrue(pDone2.wait(timeout: .now() + 5.0) == .success, "reader preload must finish")
+        let reloadedPts = reader.baselinePoints(for: pKey, before: beforeTs)
+        assertTrue(reloadedPts.count == 1, "Reloaded same-hour archive must contain 1 comparable point, got \(reloadedPts.count)")
+        if let pt = reloadedPts.first {
+            assertTrue(pt.temperatureValid == true && pt.temperatureCelsius == 46, "Reloaded merge must keep eligible temp 46")
+            assertTrue(pt.intervalReadOps == 180 && abs(pt.avgReadLatencyMs - 1.2) < 0.001, "Reloaded merge must keep eligible read latency 1.2ms / 180 ops")
+            assertTrue(pt.intervalWriteOps == 250 && abs(pt.avgWriteLatencyMs - 2.4) < 0.001, "Reloaded merge must take newer eligible write latency 2.4ms / 250 ops")
+            assertTrue(pt.writeThroughputMBps != nil && abs(pt.writeThroughputMBps! - 75.0) < 0.001, "Reloaded merge must take newer eligible write throughput 75.0")
+        }
+    }
+
+    // 7. Live DiskHealthMonitor interval ops, zero elapsed time, counter reset, and reconnect session split
+    do {
+        let monitor = DiskHealthMonitor.shared
+        let sharedStore = TelemetryHistoryStore.shared
+        let cfgMgr = ConfigManager.shared
+        let savedTargetMode = cfgMgr.currentConfig.targetMode
+        let savedMonitorAll = cfgMgr.currentConfig.monitorAllDisks
+        let savedTargets = cfgMgr.currentConfig.monitoredTargets
+        let savedSelected = cfgMgr.currentConfig.selectedTargets
+        let savedTargetVol = cfgMgr.currentConfig.targetVolumePath
+        let savedTargetDev = cfgMgr.currentConfig.targetDeviceQuery
+        defer {
+            cfgMgr.updateConfig { cfg in
+                cfg.targetMode = savedTargetMode
+                cfg.monitorAllDisks = savedMonitorAll
+                cfg.monitoredTargets = savedTargets
+                cfg.selectedTargets = savedSelected
+                cfg.targetVolumePath = savedTargetVol
+                cfg.targetDeviceQuery = savedTargetDev
+            }
+            monitor.clearCurrentSnapshotForTesting()
+            sharedStore.clearAll(persistToDisk: false)
+        }
+
+        let liveKey = "SN_LIVE_COMP_91"
+        let liveMount = "/Volumes/LiveComp91"
+        cfgMgr.updateConfig { cfg in
+            cfg.targetMode = .selected
+            cfg.monitorAllDisks = false
+            cfg.monitoredTargets = [liveMount]
+            cfg.selectedTargets = [liveMount]
+            cfg.targetVolumePath = liveMount
+            cfg.targetDeviceQuery = nil
+        }
+
+        let makeHw: (String, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> DiskHardwareMetrics = {
+            bsd, bR, bW, opsR, opsW, tR, tW in
+            var hw = DiskHardwareMetrics()
+            hw.found = true
+            hw.smartValid = true
+            hw.smartSourceType = 1
+            hw.availableSpare = 100
+            hw.availableSpareThreshold = 10
+            hw.temperatureValid = true
+            hw.temperatureCelsius = 40
+            hw.percentageUsed = 7
+            hw.statsValid = true
+            hw.bytesRead = bR
+            hw.bytesWritten = bW
+            hw.operationsRead = opsR
+            hw.operationsWritten = opsW
+            hw.totalTimeReadNs = tR
+            hw.totalTimeWriteNs = tW
+            hw.isInternal = true
+            withUnsafeMutableBytes(of: &hw.bsdName) { buf in
+                let bytes = Array(bsd.utf8); for i in 0..<min(bytes.count, buf.count - 1) { buf[i] = bytes[i] }
+            }
+            withUnsafeMutableBytes(of: &hw.serialNumber) { buf in
+                let bytes = Array(liveKey.utf8); for i in 0..<min(bytes.count, buf.count - 1) { buf[i] = bytes[i] }
+            }
+            withUnsafeMutableBytes(of: &hw.productName) { buf in
+                let bytes = Array("LiveCompSSD".utf8); for i in 0..<min(bytes.count, buf.count - 1) { buf[i] = bytes[i] }
+            }
+            return hw
+        }
+        let fs = FilesystemMountMetrics(isMounted: true, mountPoint: liveMount, filesystemType: "apfs", isReadOnly: false, totalBytes: 1_000_000_000_000, freeBytes: 500_000_000_000, usedBytes: 500_000_000_000, usedPercent: 50.0)
+        let mock = MockTelemetryProvider()
+        mock.filesystemMetricsByMount[liveMount] = fs
+        mock.canaryResultOverride = CanaryProbeResult(ok: true, latencyMs: 1.0, error: "")
+
+        monitor.clearCurrentSnapshotForTesting()
+        sharedStore.clearAll(persistToDisk: false)
+        let tBase = h(1)
+        let uBase: UInt64 = 10_000_000_000
+
+        // Poll 1: initial sample -> sessionId assigned, intervals unknown
+        let hw1 = makeHw("disk91", 1_000_000, 1_000_000, 1000, 1000, 100_000_000, 100_000_000)
+        mock.allDevices = [hw1]
+        mock.hardwareMetricsByQuery[liveMount] = hw1
+        let r1 = monitor.evaluateHealthAt(nowTs: tBase, uptimeNs: uBase, persistState: true, telemetryProvider: mock)
+
+        // Poll 2: +300s, +200 read ops, +10 write ops -> same session, interval recorded
+        let hw2 = makeHw("disk91", 31_000_000, 16_000_000, 1200, 1010, 300_000_000, 120_000_000)
+        mock.allDevices = [hw2]
+        mock.hardwareMetricsByQuery[liveMount] = hw2
+        let r2 = monitor.evaluateHealthAt(nowTs: tBase + 300.0, uptimeNs: uBase + 300_000_000_000, persistState: true, telemetryProvider: mock)
+
+        // Poll 3: counter reset via decreasing bytesRead at +600s
+        let hw3Reset = makeHw("disk91", 500_000, 500_000, 100, 100, 10_000_000, 10_000_000)
+        mock.allDevices = [hw3Reset]
+        mock.hardwareMetricsByQuery[liveMount] = hw3Reset
+        let r3 = monitor.evaluateHealthAt(nowTs: tBase + 600.0, uptimeNs: uBase + 600_000_000_000, persistState: true, telemetryProvider: mock)
+
+        // Poll 4: reconnect with BSD renumbering (disk91 -> disk92) at +900s, increasing counters
+        let hw4Reconnect = makeHw("disk92", 10_000_000, 10_000_000, 500, 500, 50_000_000, 50_000_000)
+        mock.allDevices = [hw4Reconnect]
+        mock.hardwareMetricsByQuery[liveMount] = hw4Reconnect
+        let r4 = monitor.evaluateHealthAt(nowTs: tBase + 900.0, uptimeNs: uBase + 900_000_000_000, persistState: true, telemetryProvider: mock)
+
+        // Poll 5: zero elapsed time at tBase + 900.0 with severity transition (.healthy -> .critical)
+        let hw5ZeroDt = makeHw("disk92", 20_000_000, 20_000_000, 700, 700, 70_000_000, 70_000_000)
+        mock.allDevices = [hw5ZeroDt]
+        mock.hardwareMetricsByQuery[liveMount] = hw5ZeroDt
+        mock.filesystemMetricsByMount[liveMount] = FilesystemMountMetrics(isMounted: true, mountPoint: liveMount, filesystemType: "apfs", isReadOnly: false, totalBytes: 1_000_000_000_000, freeBytes: 10_000_000_000, usedBytes: 990_000_000_000, usedPercent: 99.0)
+        let r5 = monitor.evaluateHealthAt(nowTs: tBase + 900.0, uptimeNs: uBase + 900_000_000_000, persistState: true, telemetryProvider: mock)
+
+        let livePts = sharedStore.points(forDriveKey: liveKey)
+        let diag = [r1, r2, r3, r4, r5].map { "\($0.driveKey):\($0.overallSeverity.rawValue):\($0.issues.map(\.code))" }.joined(separator: " | ")
+        assertTrue(livePts.count == 5, "Expected 5 live recorded history points, got \(livePts.count) [\(diag)]")
+        if livePts.count == 5 {
+            assertTrue(livePts[0].sessionId != nil && livePts[0].intervalDurationSeconds == nil && livePts[0].intervalReadOps == nil && livePts[0].readThroughputMBps == nil, "Poll 1 must assign sessionId with unknown interval deltas")
+            assertTrue(livePts[1].sessionId == livePts[0].sessionId, "Poll 2 must preserve sessionId")
+            assertTrue(livePts[1].intervalDurationSeconds == 300.0 && livePts[1].intervalReadOps == 200 && livePts[1].intervalWriteOps == 10, "Poll 2 must capture dt=300, readOps=200, writeOps=10")
+            assertTrue(livePts[1].isReadLatencyEligible && !livePts[1].isWriteLatencyEligible, "Poll 2 read ops 200 must be eligible; write ops 10 must be ineligible (idle)")
+            assertTrue(livePts[1].readThroughputMBps != nil && abs(livePts[1].readThroughputMBps! - 0.1) < 0.001, "Poll 2 readThroughputMBps must be ~0.1 MB/s")
+            assertTrue(livePts[2].sessionId != nil && livePts[2].sessionId != livePts[1].sessionId, "Counter reset must rotate sessionId")
+            assertTrue(livePts[2].intervalDurationSeconds == nil && livePts[2].intervalReadOps == nil && livePts[2].readThroughputMBps == nil, "Counter reset must treat interval deltas as unknown")
+            assertTrue(livePts[3].sessionId != nil && livePts[3].sessionId != livePts[2].sessionId, "BSD reconnect must rotate sessionId")
+            assertTrue(livePts[3].intervalDurationSeconds == nil && livePts[3].intervalReadOps == nil, "BSD reconnect must treat interval deltas as unknown")
+            assertTrue(livePts[4].sessionId == livePts[3].sessionId && livePts[4].intervalDurationSeconds == nil && livePts[4].intervalReadOps == nil && livePts[4].readThroughputMBps == nil, "Zero elapsed time must keep sessionId and treat interval deltas as unknown")
+        }
+    }
+
+    print("  [OK] testComparableHours verified")
 }

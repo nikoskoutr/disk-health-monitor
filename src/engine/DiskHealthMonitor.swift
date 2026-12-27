@@ -144,6 +144,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     private var lastLiveSmartOrigins: [String: CachedSmartSampleOrigin] = [:]
 
     private struct DriveThroughputSample {
+        var sessionId: String = ""
+        var bsdName: String = ""
         var bytesRead: UInt64 = 0
         var bytesWritten: UInt64 = 0
         var operationsRead: UInt64 = 0
@@ -1256,7 +1258,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         cfg: DiskHealthConfig,
         hostThermalState: ProcessInfo.ThermalState,
         pendingActions: inout [PlannedActionExecution],
-        pendingScheduledVerify: inout (mount: String, key: String)?
+        pendingScheduledVerify: inout (mount: String, key: String)?,
+        sampleMetadataByDriveKey: inout [String: TelemetrySampleMetadata]
     ) -> DiskHealthSnapshot {
         let hw = prepared.hardware
         let vendorName = hw.found ? cStringToSwift(hw.vendorName) : "Generic"
@@ -1299,47 +1302,116 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         // Throughput & Latency Calculations (tracked independently per read/write channel)
         var readMBps = 0.0
         var writeMBps = 0.0
+        var readThroughputValid = false
+        var writeThroughputValid = false
         var intervalReadLatMs = 0.0
         var intervalWriteLatMs = 0.0
         var hasIntervalReadLatency = false
         var hasIntervalWriteLatency = false
+        var intervalDurationSeconds: TimeInterval? = nil
+        var intervalReadOps: UInt64? = nil
+        var intervalWriteOps: UInt64? = nil
+        var currentSessionId: String? = nil
 
-        if hw.statsValid {
-            if let prev = throughputSamplesByDrive[driveKey], prev.timestamp > 0 && nowTs > prev.timestamp {
-                let dt = nowTs - prev.timestamp
-                if hw.bytesRead >= prev.bytesRead {
+        if prepared.isQuarantined || !hw.found || !hw.statsValid {
+            throughputSamplesByDrive.removeValue(forKey: driveKey)
+        } else {
+            if let prev = throughputSamplesByDrive[driveKey], prev.timestamp > 0 {
+                let bsdChanged = !prev.bsdName.isEmpty && !bsdName.isEmpty && prev.bsdName != bsdName
+                let anyCounterReset =
+                    hw.bytesRead < prev.bytesRead ||
+                    hw.bytesWritten < prev.bytesWritten ||
+                    hw.operationsRead < prev.operationsRead ||
+                    hw.operationsWritten < prev.operationsWritten ||
+                    hw.totalTimeReadNs < prev.totalTimeReadNs ||
+                    hw.totalTimeWriteNs < prev.totalTimeWriteNs
+
+                if bsdChanged || anyCounterReset || nowTs < prev.timestamp {
+                    // Reconnect, counter reset, or backward clock step: start a new session with unknown interval deltas.
+                    let newSession = UUID().uuidString
+                    currentSessionId = newSession
+                    throughputSamplesByDrive[driveKey] = DriveThroughputSample(
+                        sessionId: newSession,
+                        bsdName: bsdName,
+                        bytesRead: hw.bytesRead,
+                        bytesWritten: hw.bytesWritten,
+                        operationsRead: hw.operationsRead,
+                        operationsWritten: hw.operationsWritten,
+                        totalTimeReadNs: hw.totalTimeReadNs,
+                        totalTimeWriteNs: hw.totalTimeWriteNs,
+                        timestamp: nowTs
+                    )
+                } else if nowTs == prev.timestamp {
+                    // Zero elapsed time: preserve session baseline and treat interval deltas as unknown.
+                    currentSessionId = prev.sessionId.isEmpty ? UUID().uuidString : prev.sessionId
+                } else {
+                    let dt = nowTs - prev.timestamp
+                    let activeSession = prev.sessionId.isEmpty ? UUID().uuidString : prev.sessionId
+                    currentSessionId = activeSession
+                    intervalDurationSeconds = dt
+
                     readMBps = Double(hw.bytesRead - prev.bytesRead) / (1_000_000.0 * dt)
-                }
-                if hw.bytesWritten >= prev.bytesWritten {
+                    readThroughputValid = readMBps.isFinite && readMBps >= 0
                     writeMBps = Double(hw.bytesWritten - prev.bytesWritten) / (1_000_000.0 * dt)
-                }
-                if hw.operationsRead >= prev.operationsRead && hw.totalTimeReadNs >= prev.totalTimeReadNs {
+                    writeThroughputValid = writeMBps.isFinite && writeMBps >= 0
+
                     let deltaOpsR = hw.operationsRead - prev.operationsRead
                     let deltaTimeNsR = hw.totalTimeReadNs - prev.totalTimeReadNs
-                    if deltaOpsR >= 50 {
+                    intervalReadOps = deltaOpsR
+                    if deltaOpsR >= TelemetryHistoryPoint.minLatencyOps {
                         intervalReadLatMs = Double(deltaTimeNsR) / Double(deltaOpsR) / 1_000_000.0
                         hasIntervalReadLatency = true
                     }
-                }
-                if hw.operationsWritten >= prev.operationsWritten && hw.totalTimeWriteNs >= prev.totalTimeWriteNs {
+
                     let deltaOpsW = hw.operationsWritten - prev.operationsWritten
                     let deltaTimeNsW = hw.totalTimeWriteNs - prev.totalTimeWriteNs
-                    if deltaOpsW >= 50 {
+                    intervalWriteOps = deltaOpsW
+                    if deltaOpsW >= TelemetryHistoryPoint.minLatencyOps {
                         intervalWriteLatMs = Double(deltaTimeNsW) / Double(deltaOpsW) / 1_000_000.0
                         hasIntervalWriteLatency = true
                     }
+
+                    throughputSamplesByDrive[driveKey] = DriveThroughputSample(
+                        sessionId: activeSession,
+                        bsdName: bsdName,
+                        bytesRead: hw.bytesRead,
+                        bytesWritten: hw.bytesWritten,
+                        operationsRead: hw.operationsRead,
+                        operationsWritten: hw.operationsWritten,
+                        totalTimeReadNs: hw.totalTimeReadNs,
+                        totalTimeWriteNs: hw.totalTimeWriteNs,
+                        timestamp: nowTs
+                    )
                 }
+            } else {
+                // First sample for this drive (or post-disconnect reconnect): start a new session with unknown interval deltas.
+                let newSession = UUID().uuidString
+                currentSessionId = newSession
+                throughputSamplesByDrive[driveKey] = DriveThroughputSample(
+                    sessionId: newSession,
+                    bsdName: bsdName,
+                    bytesRead: hw.bytesRead,
+                    bytesWritten: hw.bytesWritten,
+                    operationsRead: hw.operationsRead,
+                    operationsWritten: hw.operationsWritten,
+                    totalTimeReadNs: hw.totalTimeReadNs,
+                    totalTimeWriteNs: hw.totalTimeWriteNs,
+                    timestamp: nowTs
+                )
             }
-            throughputSamplesByDrive[driveKey] = DriveThroughputSample(
-                bytesRead: hw.bytesRead,
-                bytesWritten: hw.bytesWritten,
-                operationsRead: hw.operationsRead,
-                operationsWritten: hw.operationsWritten,
-                totalTimeReadNs: hw.totalTimeReadNs,
-                totalTimeWriteNs: hw.totalTimeWriteNs,
-                timestamp: nowTs
-            )
         }
+
+        sampleMetadataByDriveKey[driveKey] = TelemetrySampleMetadata(
+            intervalDurationSeconds: intervalDurationSeconds,
+            intervalReadOps: intervalReadOps,
+            intervalWriteOps: intervalWriteOps,
+            readThroughputValid: readThroughputValid,
+            writeThroughputValid: writeThroughputValid,
+            sessionId: currentSessionId,
+            wearSupported: hw.smartValid && prepared.smartFreshness == .live && hw.smartSourceType != 2,
+            probeFailed: prepared.isQuarantined,
+            hidTemperatureValid: !prepared.isQuarantined && prepared.smartFreshness == .unavailable && hw.temperatureValid
+        )
 
         let avgReadLatMs = hasIntervalReadLatency ? intervalReadLatMs : ((hw.statsValid && hw.operationsRead > 0)
             ? (Double(hw.totalTimeReadNs) / Double(hw.operationsRead) / 1_000_000.0)
@@ -1673,6 +1745,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         // Phase B: Synchronized Delta, Rule, State & Alert Planning (Zero Blocking Subprocesses Under Lock)
         var pendingActions: [PlannedActionExecution] = []
         var pendingScheduledVerify: (mount: String, key: String)? = nil
+        var sampleMetadataByDriveKey: [String: TelemetrySampleMetadata] = [:]
 
         engineLock.lock()
         var snapshots = preparedTargets.map { prepared in
@@ -1685,8 +1758,14 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 cfg: cfg,
                 hostThermalState: hostThermalState,
                 pendingActions: &pendingActions,
-                pendingScheduledVerify: &pendingScheduledVerify
+                pendingScheduledVerify: &pendingScheduledVerify,
+                sampleMetadataByDriveKey: &sampleMetadataByDriveKey
             )
+        }
+        let isAllMode = cfg.monitorAllDisks || cfg.targetMode == .all
+        if isAllMode && !ConfigManager.shared.hasExplicitSingleTargetOverride {
+            let activeFoundKeys = Set(snapshots.filter(\.hardwareFound).map(\.driveKey))
+            throughputSamplesByDrive = throughputSamplesByDrive.filter { activeFoundKeys.contains($0.key) }
         }
 
         // Synthesize offline alerts for missing expected/pinned drives in fleet mode (skip during explicit single-target CLI overrides)
@@ -1795,12 +1874,13 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         if persistState, let primary {
             var newlyRecorded: [DiskHealthSnapshot] = []
             for snap in snapshots where !snap.identityUnresolved && snap.smartFreshness != .cached {
-                if TelemetryHistoryStore.shared.recordSnapshot(snap, persistToDisk: false) {
+                let meta = sampleMetadataByDriveKey[snap.driveKey]
+                if TelemetryHistoryStore.shared.recordSnapshot(snap, metadata: meta, persistToDisk: false) {
                     newlyRecorded.append(snap)
                 }
             }
             if !newlyRecorded.isEmpty {
-                TelemetryHistoryStore.shared.flushBatch(snapshots: newlyRecorded)
+                TelemetryHistoryStore.shared.flushBatch(snapshots: newlyRecorded, metadataByDriveKey: sampleMetadataByDriveKey)
             }
             PersistentStateStore.saveLatestStatus(multi: multi, primary: primary)
             saveStateLocked()

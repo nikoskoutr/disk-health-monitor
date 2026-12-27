@@ -8,8 +8,46 @@
 
 import Foundation
 
+/// Optional acquisition metadata captured alongside a `DiskHealthSnapshot`
+/// so archive rows distinguish live, valid, and session-scoped telemetry from legacy or idle samples.
+struct TelemetrySampleMetadata: Sendable, Equatable {
+    var intervalDurationSeconds: TimeInterval? = nil
+    var intervalReadOps: UInt64? = nil
+    var intervalWriteOps: UInt64? = nil
+    var readThroughputValid: Bool? = nil
+    var writeThroughputValid: Bool? = nil
+    var sessionId: String? = nil
+    var wearSupported: Bool? = nil
+    var probeFailed: Bool? = nil
+    var hidTemperatureValid: Bool? = nil
+
+    init(
+        intervalDurationSeconds: TimeInterval? = nil,
+        intervalReadOps: UInt64? = nil,
+        intervalWriteOps: UInt64? = nil,
+        readThroughputValid: Bool? = nil,
+        writeThroughputValid: Bool? = nil,
+        sessionId: String? = nil,
+        wearSupported: Bool? = nil,
+        probeFailed: Bool? = nil,
+        hidTemperatureValid: Bool? = nil
+    ) {
+        self.intervalDurationSeconds = intervalDurationSeconds
+        self.intervalReadOps = intervalReadOps
+        self.intervalWriteOps = intervalWriteOps
+        self.readThroughputValid = readThroughputValid
+        self.writeThroughputValid = writeThroughputValid
+        self.sessionId = sessionId
+        self.wearSupported = wearSupported
+        self.probeFailed = probeFailed
+        self.hidTemperatureValid = hidTemperatureValid
+    }
+}
+
 /// Single time-series telemetry rollup point for a monitored physical drive.
 struct TelemetryHistoryPoint: Codable, Sendable, Equatable, Identifiable {
+    static let minLatencyOps: UInt64 = 50
+
     var id: TimeInterval { timestamp }
     let timestamp: TimeInterval
     let overallSeverity: HealthSeverity
@@ -20,6 +58,300 @@ struct TelemetryHistoryPoint: Codable, Sendable, Equatable, Identifiable {
     let totalTerabytesWritten: Double
     let avgReadLatencyMs: Double
     let avgWriteLatencyMs: Double
+
+    // v3.8 optional comparable telemetry fields (decoded via decodeIfPresent; nil on legacy Build 19/20 rows)
+    var smartFreshness: SmartFreshness? = nil
+    var temperatureValid: Bool? = nil
+    var temperatureFromHid: Bool? = nil
+    var readThroughputMBps: Double? = nil
+    var writeThroughputMBps: Double? = nil
+    var intervalDurationSeconds: TimeInterval? = nil
+    var intervalReadOps: UInt64? = nil
+    var intervalWriteOps: UInt64? = nil
+    var percentageUsed: UInt8? = nil
+    var sessionId: String? = nil
+    var probeFailed: Bool? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case timestamp, overallSeverity, healthScore, temperatureCelsius
+        case freeBytes, usedPercent, totalTerabytesWritten
+        case avgReadLatencyMs, avgWriteLatencyMs
+        case smartFreshness, temperatureValid, temperatureFromHid
+        case readThroughputMBps, writeThroughputMBps
+        case intervalDurationSeconds, intervalReadOps, intervalWriteOps
+        case percentageUsed, sessionId, probeFailed
+    }
+}
+
+extension TelemetryHistoryPoint {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        timestamp = try c.decode(TimeInterval.self, forKey: .timestamp)
+        overallSeverity = try c.decode(HealthSeverity.self, forKey: .overallSeverity)
+        healthScore = try c.decode(Int.self, forKey: .healthScore)
+        temperatureCelsius = try c.decode(Int.self, forKey: .temperatureCelsius)
+        freeBytes = try c.decode(UInt64.self, forKey: .freeBytes)
+        usedPercent = try c.decode(Double.self, forKey: .usedPercent)
+        totalTerabytesWritten = try c.decode(Double.self, forKey: .totalTerabytesWritten)
+        avgReadLatencyMs = try c.decode(Double.self, forKey: .avgReadLatencyMs)
+        avgWriteLatencyMs = try c.decode(Double.self, forKey: .avgWriteLatencyMs)
+        smartFreshness = try c.decodeIfPresent(SmartFreshness.self, forKey: .smartFreshness)
+        temperatureValid = try c.decodeIfPresent(Bool.self, forKey: .temperatureValid)
+        temperatureFromHid = try c.decodeIfPresent(Bool.self, forKey: .temperatureFromHid)
+        readThroughputMBps = try c.decodeIfPresent(Double.self, forKey: .readThroughputMBps)
+        writeThroughputMBps = try c.decodeIfPresent(Double.self, forKey: .writeThroughputMBps)
+        intervalDurationSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .intervalDurationSeconds)
+        intervalReadOps = try c.decodeIfPresent(UInt64.self, forKey: .intervalReadOps)
+        intervalWriteOps = try c.decodeIfPresent(UInt64.self, forKey: .intervalWriteOps)
+        percentageUsed = try c.decodeIfPresent(UInt8.self, forKey: .percentageUsed)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        probeFailed = try c.decodeIfPresent(Bool.self, forKey: .probeFailed)
+    }
+
+    static func utcHourBucket(for timestamp: TimeInterval) -> Int64 {
+        Int64(floor(timestamp / 3600.0))
+    }
+
+    var isProbeFailed: Bool {
+        probeFailed == true
+    }
+
+    var hasValidIntervalDuration: Bool {
+        guard let dt = intervalDurationSeconds else { return false }
+        return dt.isFinite && dt > 0
+    }
+
+    var isTemperatureEligible: Bool {
+        !isProbeFailed && temperatureValid == true && (smartFreshness != .cached || temperatureFromHid == true)
+    }
+
+    var isSmartEligible: Bool {
+        !isProbeFailed && smartFreshness == .live
+    }
+
+    var isReadThroughputEligible: Bool {
+        guard !isProbeFailed, hasValidIntervalDuration, let mbps = readThroughputMBps else { return false }
+        return mbps.isFinite && mbps >= 0
+    }
+
+    var isWriteThroughputEligible: Bool {
+        guard !isProbeFailed, hasValidIntervalDuration, let mbps = writeThroughputMBps else { return false }
+        return mbps.isFinite && mbps >= 0
+    }
+
+    var isReadLatencyEligible: Bool {
+        !isProbeFailed && hasValidIntervalDuration && (intervalReadOps ?? 0) >= Self.minLatencyOps && avgReadLatencyMs.isFinite && avgReadLatencyMs >= 0
+    }
+
+    var isWriteLatencyEligible: Bool {
+        !isProbeFailed && hasValidIntervalDuration && (intervalWriteOps ?? 0) >= Self.minLatencyOps && avgWriteLatencyMs.isFinite && avgWriteLatencyMs >= 0
+    }
+
+    var isComparable: Bool {
+        isTemperatureEligible ||
+        isSmartEligible ||
+        isReadThroughputEligible ||
+        isWriteThroughputEligible ||
+        isReadLatencyEligible ||
+        isWriteLatencyEligible
+    }
+
+    /// Constructs a history point from a snapshot and optional interval/acquisition metadata.
+    static func from(snapshot: DiskHealthSnapshot, metadata: TelemetrySampleMetadata? = nil) -> TelemetryHistoryPoint {
+        let failed = snapshot.isControllerUnresponsive || (metadata?.probeFailed == true)
+        let hidTempValid = !failed && (metadata?.hidTemperatureValid == true)
+        let tempValid: Bool = {
+            if failed { return false }
+            if hidTempValid { return true }
+            if snapshot.smartFreshness == .cached { return false }
+            return snapshot.temperatureValid
+        }()
+        let validDt: TimeInterval? = {
+            if failed { return nil }
+            guard let dt = metadata?.intervalDurationSeconds, dt.isFinite, dt > 0 else { return nil }
+            return dt
+        }()
+        let readOps: UInt64? = (!failed && validDt != nil) ? metadata?.intervalReadOps : nil
+        let writeOps: UInt64? = (!failed && validDt != nil) ? metadata?.intervalWriteOps : nil
+        let readMBps: Double? = {
+            guard !failed, validDt != nil, metadata?.readThroughputValid == true,
+                  snapshot.readThroughputMBps.isFinite, snapshot.readThroughputMBps >= 0 else { return nil }
+            return snapshot.readThroughputMBps
+        }()
+        let writeMBps: Double? = {
+            guard !failed, validDt != nil, metadata?.writeThroughputValid == true,
+                  snapshot.writeThroughputMBps.isFinite, snapshot.writeThroughputMBps >= 0 else { return nil }
+            return snapshot.writeThroughputMBps
+        }()
+        let wearSupported = !failed && snapshot.smartValid && snapshot.smartFreshness == .live && (metadata?.wearSupported ?? (snapshot.smartSourceType != 2))
+        let pctUsed: UInt8? = wearSupported ? snapshot.percentageUsed : nil
+        let smartFresh: SmartFreshness? = failed ? .unavailable : snapshot.smartFreshness
+
+        return TelemetryHistoryPoint(
+            timestamp: snapshot.timestamp,
+            overallSeverity: snapshot.overallSeverity,
+            healthScore: snapshot.healthScore,
+            temperatureCelsius: snapshot.temperatureCelsius,
+            freeBytes: snapshot.freeBytes,
+            usedPercent: snapshot.usedPercent,
+            totalTerabytesWritten: snapshot.totalTerabytesWritten,
+            avgReadLatencyMs: snapshot.avgReadLatencyMs.isFinite ? snapshot.avgReadLatencyMs : 0.0,
+            avgWriteLatencyMs: snapshot.avgWriteLatencyMs.isFinite ? snapshot.avgWriteLatencyMs : 0.0,
+            smartFreshness: smartFresh,
+            temperatureValid: tempValid,
+            temperatureFromHid: hidTempValid ? true : nil,
+            readThroughputMBps: readMBps,
+            writeThroughputMBps: writeMBps,
+            intervalDurationSeconds: validDt,
+            intervalReadOps: readOps,
+            intervalWriteOps: writeOps,
+            percentageUsed: pctUsed,
+            sessionId: metadata?.sessionId,
+            probeFailed: failed ? true : nil
+        )
+    }
+
+    /// Merges two samples within the same UTC hour bucket using the latest eligible sample per metric.
+    /// Session-relative I/O metrics are never carried across distinct non-nil `sessionId` values.
+    static func mergeHourlyBucket(existing: TelemetryHistoryPoint, incoming: TelemetryHistoryPoint) -> TelemetryHistoryPoint {
+        let (older, newer) = incoming.timestamp >= existing.timestamp ? (existing, incoming) : (incoming, existing)
+        if older.isProbeFailed && !newer.isProbeFailed { return newer }
+        if !older.isProbeFailed && newer.isProbeFailed { return older }
+        if older.isProbeFailed && newer.isProbeFailed { return newer }
+
+        let sessionChanged = (older.sessionId != nil && newer.sessionId != nil && older.sessionId != newer.sessionId)
+
+        let smartFresh: SmartFreshness?
+        let totalTBW: Double
+        let pctUsed: UInt8?
+        if newer.isSmartEligible {
+            smartFresh = newer.smartFreshness
+            totalTBW = newer.totalTerabytesWritten
+            pctUsed = newer.percentageUsed
+        } else if older.isSmartEligible {
+            smartFresh = older.smartFreshness
+            totalTBW = older.totalTerabytesWritten
+            pctUsed = older.percentageUsed
+        } else {
+            smartFresh = newer.smartFreshness
+            totalTBW = newer.totalTerabytesWritten
+            pctUsed = newer.percentageUsed
+        }
+
+        let tempValid: Bool?
+        let tempC: Int
+        let tempFromHid: Bool?
+        if newer.isTemperatureEligible {
+            tempValid = true
+            tempC = newer.temperatureCelsius
+            tempFromHid = newer.temperatureFromHid
+        } else if older.isTemperatureEligible {
+            tempValid = true
+            tempC = older.temperatureCelsius
+            tempFromHid = older.temperatureFromHid
+        } else {
+            tempValid = newer.temperatureValid
+            tempC = newer.temperatureCelsius
+            tempFromHid = newer.temperatureFromHid
+        }
+
+        let mergedSessionId: String?
+        let readLat: Double
+        let readOps: UInt64?
+        let writeLat: Double
+        let writeOps: UInt64?
+        let readMBps: Double?
+        let writeMBps: Double?
+        let intervalDt: TimeInterval?
+
+        if sessionChanged {
+            mergedSessionId = newer.sessionId
+            readLat = newer.avgReadLatencyMs
+            readOps = newer.intervalReadOps
+            writeLat = newer.avgWriteLatencyMs
+            writeOps = newer.intervalWriteOps
+            readMBps = newer.readThroughputMBps
+            writeMBps = newer.writeThroughputMBps
+            intervalDt = newer.intervalDurationSeconds
+        } else {
+            var keptOlderIo = false
+
+            if newer.isReadLatencyEligible {
+                readLat = newer.avgReadLatencyMs
+                readOps = newer.intervalReadOps
+            } else if older.isReadLatencyEligible {
+                readLat = older.avgReadLatencyMs
+                readOps = older.intervalReadOps
+                keptOlderIo = true
+            } else {
+                readLat = newer.avgReadLatencyMs
+                readOps = newer.intervalReadOps
+            }
+
+            if newer.isWriteLatencyEligible {
+                writeLat = newer.avgWriteLatencyMs
+                writeOps = newer.intervalWriteOps
+            } else if older.isWriteLatencyEligible {
+                writeLat = older.avgWriteLatencyMs
+                writeOps = older.intervalWriteOps
+                keptOlderIo = true
+            } else {
+                writeLat = newer.avgWriteLatencyMs
+                writeOps = newer.intervalWriteOps
+            }
+
+            if newer.isReadThroughputEligible {
+                readMBps = newer.readThroughputMBps
+            } else if older.isReadThroughputEligible {
+                readMBps = older.readThroughputMBps
+                keptOlderIo = true
+            } else {
+                readMBps = newer.readThroughputMBps
+            }
+
+            if newer.isWriteThroughputEligible {
+                writeMBps = newer.writeThroughputMBps
+            } else if older.isWriteThroughputEligible {
+                writeMBps = older.writeThroughputMBps
+                keptOlderIo = true
+            } else {
+                writeMBps = newer.writeThroughputMBps
+            }
+
+            if newer.hasValidIntervalDuration {
+                intervalDt = newer.intervalDurationSeconds
+            } else if keptOlderIo && older.hasValidIntervalDuration {
+                intervalDt = older.intervalDurationSeconds
+            } else {
+                intervalDt = newer.intervalDurationSeconds
+            }
+
+            mergedSessionId = newer.sessionId ?? (keptOlderIo ? older.sessionId : nil)
+        }
+
+        return TelemetryHistoryPoint(
+            timestamp: newer.timestamp,
+            overallSeverity: newer.overallSeverity,
+            healthScore: newer.healthScore,
+            temperatureCelsius: tempC,
+            freeBytes: newer.freeBytes,
+            usedPercent: newer.usedPercent,
+            totalTerabytesWritten: totalTBW,
+            avgReadLatencyMs: readLat,
+            avgWriteLatencyMs: writeLat,
+            smartFreshness: smartFresh,
+            temperatureValid: tempValid,
+            temperatureFromHid: tempFromHid,
+            readThroughputMBps: readMBps,
+            writeThroughputMBps: writeMBps,
+            intervalDurationSeconds: intervalDt,
+            intervalReadOps: readOps,
+            intervalWriteOps: writeOps,
+            percentageUsed: pctUsed,
+            sessionId: mergedSessionId,
+            probeFailed: nil
+        )
+    }
 }
 
 /// Computed rate-of-change metrics derived from a drive's historical ring buffer.
@@ -131,6 +463,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
     @discardableResult
     func recordSnapshot(
         _ snapshot: DiskHealthSnapshot,
+        metadata: TelemetrySampleMetadata? = nil,
         minIntervalSeconds: TimeInterval = TelemetryHistoryStore.defaultMinSampleIntervalSeconds,
         force: Bool = false,
         persistToDisk: Bool = true
@@ -153,17 +486,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             }
         }
 
-        let point = TelemetryHistoryPoint(
-            timestamp: snapshot.timestamp,
-            overallSeverity: snapshot.overallSeverity,
-            healthScore: snapshot.healthScore,
-            temperatureCelsius: snapshot.temperatureCelsius,
-            freeBytes: snapshot.freeBytes,
-            usedPercent: snapshot.usedPercent,
-            totalTerabytesWritten: snapshot.totalTerabytesWritten,
-            avgReadLatencyMs: snapshot.avgReadLatencyMs,
-            avgWriteLatencyMs: snapshot.avgWriteLatencyMs
-        )
+        let point = TelemetryHistoryPoint.from(snapshot: snapshot, metadata: metadata)
         if let last = series.last, point.timestamp < last.timestamp {
             series.append(point)
             series.sort { $0.timestamp < $1.timestamp }
@@ -174,42 +497,41 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             series.removeFirst(series.count - Self.maxPointsPerDrive)
         }
         container.pointsByDriveKey[key] = series
-        updateArchiveBucketLocked(forKey: key, point: point, nowTs: snapshot.timestamp)
+        let bucketPoint = updateArchiveBucketLocked(forKey: key, point: point, nowTs: snapshot.timestamp) ?? point
         forecastCacheByDriveKey.removeValue(forKey: key)
 
         if persistToDisk {
             saveLocked(replaceAll: false)
-            appendArchiveRecordLocked(snapshot: snapshot, point: point)
+            appendArchiveRecordLocked(snapshot: snapshot, point: bucketPoint)
         }
         return true
     }
 
     /// Persists in-memory history.json and appends archive records for a batch of recorded snapshots.
-    func flushBatch(snapshots: [DiskHealthSnapshot]) {
+    func flushBatch(snapshots: [DiskHealthSnapshot], metadataByDriveKey: [String: TelemetrySampleMetadata] = [:]) {
         lock.lock()
         defer { lock.unlock() }
         saveLocked()
         for snap in snapshots {
-            let point = TelemetryHistoryPoint(
-                timestamp: snap.timestamp,
-                overallSeverity: snap.overallSeverity,
-                healthScore: snap.healthScore,
-                temperatureCelsius: snap.temperatureCelsius,
-                freeBytes: snap.freeBytes,
-                usedPercent: snap.usedPercent,
-                totalTerabytesWritten: snap.totalTerabytesWritten,
-                avgReadLatencyMs: snap.avgReadLatencyMs,
-                avgWriteLatencyMs: snap.avgWriteLatencyMs
-            )
+            let bucketHour = TelemetryHistoryPoint.utcHourBucket(for: snap.timestamp)
+            let point: TelemetryHistoryPoint
+            if let cachedBucket = archiveHourlyByDriveKey[snap.driveKey]?.last(where: { TelemetryHistoryPoint.utcHourBucket(for: $0.timestamp) == bucketHour }) {
+                point = cachedBucket
+            } else {
+                point = TelemetryHistoryPoint.from(snapshot: snap, metadata: metadataByDriveKey[snap.driveKey])
+            }
             appendArchiveRecordLocked(snapshot: snap, point: point)
         }
     }
 
     /// Preloads 90-day hourly archive buckets on a background queue at startup so hot polling loops never do cold disk I/O under locks.
-    func preloadArchivesAsync(driveKeys: [String]? = nil) {
+    func preloadArchivesAsync(driveKeys: [String]? = nil, completion: (() -> Void)? = nil) {
         let nowTs = Date().timeIntervalSince1970
         archivePruneQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self else {
+                completion?()
+                return
+            }
             let keys: [String]
             if let explicit = driveKeys {
                 keys = explicit
@@ -233,7 +555,35 @@ final class TelemetryHistoryStore: @unchecked Sendable {
                     self.lock.unlock()
                 }
             }
+            completion?()
         }
+    }
+
+    /// Returns comparable hourly baseline points in the prior 30 days strictly before the UTC hour containing `before`.
+    /// Returns `[]` (calibrating) when the archive cache for `key` is still cold; never performs synchronous disk I/O.
+    func baselinePoints(for key: String, before: TimeInterval) -> [TelemetryHistoryPoint] {
+        let currentHourStart = TimeInterval(TelemetryHistoryPoint.utcHourBucket(for: before)) * 3600.0
+        let windowStart = currentHourStart - (30.0 * 86_400.0)
+
+        lock.lock()
+        guard let cached = archiveHourlyByDriveKey[key] else {
+            lock.unlock()
+            return []
+        }
+        let copied = cached.filter { $0.timestamp >= windowStart && $0.timestamp < currentHourStart }
+        lock.unlock()
+
+        var byHour: [Int64: TelemetryHistoryPoint] = [:]
+        for point in copied.sorted(by: { $0.timestamp < $1.timestamp }) {
+            guard point.isComparable else { continue }
+            let hour = TelemetryHistoryPoint.utcHourBucket(for: point.timestamp)
+            if let existing = byHour[hour] {
+                byHour[hour] = TelemetryHistoryPoint.mergeHourlyBucket(existing: existing, incoming: point)
+            } else {
+                byHour[hour] = point
+            }
+        }
+        return byHour.keys.sorted().compactMap { byHour[$0] }.filter(\.isComparable)
     }
 
     /// Returns a chronological array of historical telemetry points for a specific drive within `range`,
@@ -402,19 +752,27 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         return metrics
     }
 
-    private func updateArchiveBucketLocked(forKey key: String, point: TelemetryHistoryPoint, nowTs: TimeInterval) {
-        guard var buckets = archiveHourlyByDriveKey[key] else { return }
+    @discardableResult
+    private func updateArchiveBucketLocked(forKey key: String, point: TelemetryHistoryPoint, nowTs: TimeInterval) -> TelemetryHistoryPoint? {
+        guard var buckets = archiveHourlyByDriveKey[key] else { return nil }
         let cutoffTs = nowTs - (90.0 * 86400.0)
         if let first = buckets.first, first.timestamp < cutoffTs {
             buckets.removeAll { $0.timestamp < cutoffTs }
         }
-        let bucketHour = Int64(point.timestamp / 3600.0)
-        if let last = buckets.last, Int64(last.timestamp / 3600.0) == bucketHour {
-            buckets[buckets.count - 1] = point
+        let bucketHour = TelemetryHistoryPoint.utcHourBucket(for: point.timestamp)
+        let storedPoint: TelemetryHistoryPoint
+        if let idx = buckets.lastIndex(where: { TelemetryHistoryPoint.utcHourBucket(for: $0.timestamp) == bucketHour }) {
+            storedPoint = TelemetryHistoryPoint.mergeHourlyBucket(existing: buckets[idx], incoming: point)
+            buckets[idx] = storedPoint
+        } else if let insertIdx = buckets.firstIndex(where: { $0.timestamp > point.timestamp }) {
+            buckets.insert(point, at: insertIdx)
+            storedPoint = point
         } else {
             buckets.append(point)
+            storedPoint = point
         }
         archiveHourlyByDriveKey[key] = buckets
+        return storedPoint
     }
 
     /// Reads a JSONL file as raw bytes and decodes line-by-line so one corrupt/non-UTF-8 byte never breaks the archive.
@@ -452,8 +810,12 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         for lineData in rawLines {
             guard let point = try? decoder.decode(TelemetryHistoryPoint.self, from: lineData),
                   point.timestamp >= cutoffTs else { continue }
-            let bucket = Int64(point.timestamp / 3600.0)
-            byHour[bucket] = point
+            let bucket = TelemetryHistoryPoint.utcHourBucket(for: point.timestamp)
+            if let existing = byHour[bucket] {
+                byHour[bucket] = TelemetryHistoryPoint.mergeHourlyBucket(existing: existing, incoming: point)
+            } else {
+                byHour[bucket] = point
+            }
         }
         return byHour.values.sorted { $0.timestamp < $1.timestamp }
     }
@@ -475,23 +837,13 @@ final class TelemetryHistoryStore: @unchecked Sendable {
     }
 
     /// Appends a compact JSON record to the 90-day archive file `<historyDir>/<driveKey>.jsonl`.
-    func appendArchiveRecord(snapshot: DiskHealthSnapshot) {
-        let point = TelemetryHistoryPoint(
-            timestamp: snapshot.timestamp,
-            overallSeverity: snapshot.overallSeverity,
-            healthScore: snapshot.healthScore,
-            temperatureCelsius: snapshot.temperatureCelsius,
-            freeBytes: snapshot.freeBytes,
-            usedPercent: snapshot.usedPercent,
-            totalTerabytesWritten: snapshot.totalTerabytesWritten,
-            avgReadLatencyMs: snapshot.avgReadLatencyMs,
-            avgWriteLatencyMs: snapshot.avgWriteLatencyMs
-        )
+    func appendArchiveRecord(snapshot: DiskHealthSnapshot, metadata: TelemetrySampleMetadata? = nil) {
+        let point = TelemetryHistoryPoint.from(snapshot: snapshot, metadata: metadata)
         lock.lock()
         defer { lock.unlock() }
-        updateArchiveBucketLocked(forKey: snapshot.driveKey, point: point, nowTs: snapshot.timestamp)
+        let bucketPoint = updateArchiveBucketLocked(forKey: snapshot.driveKey, point: point, nowTs: snapshot.timestamp) ?? point
         forecastCacheByDriveKey.removeValue(forKey: snapshot.driveKey)
-        appendArchiveRecordLocked(snapshot: snapshot, point: point)
+        appendArchiveRecordLocked(snapshot: snapshot, point: bucketPoint)
     }
 
     private static func withArchiveFileLock<T>(forArchivePath filePath: String, _ body: () -> T) -> T {
@@ -565,7 +917,8 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         }
     }
 
-    /// Prunes JSONL archive entries older than 90 days and writes back atomically with 0600 permissions.
+    /// Prunes JSONL archive entries older than 90 days, compacts same-hour entries to one merged comparable point,
+    /// and writes back atomically with 0600 permissions.
     func pruneArchiveFileIfNeeded(filePath: String, nowTs: TimeInterval, minSizeBytes: UInt64 = 128 * 1024) {
         Self.withArchiveFileLock(forArchivePath: filePath) {
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: filePath),
@@ -575,22 +928,31 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             guard !rawLines.isEmpty else { return }
 
             let cutoffTs = nowTs - (90.0 * 86400.0)
-            var keptData = Data()
-            keptData.reserveCapacity(Int(min(size, 2 * 1024 * 1024)))
-            var keptCount = 0
             let decoder = JSONDecoder()
+            let encoder = JSONEncoder()
+            var byHour: [Int64: TelemetryHistoryPoint] = [:]
 
             for lineData in rawLines {
-                if let point = try? decoder.decode(TelemetryHistoryPoint.self, from: lineData),
-                   point.timestamp >= cutoffTs {
-                    keptData.append(lineData)
-                    keptData.append(0x0A)
-                    keptCount += 1
+                guard let point = try? decoder.decode(TelemetryHistoryPoint.self, from: lineData),
+                      point.timestamp >= cutoffTs else { continue }
+                let bucket = TelemetryHistoryPoint.utcHourBucket(for: point.timestamp)
+                if let existing = byHour[bucket] {
+                    byHour[bucket] = TelemetryHistoryPoint.mergeHourlyBucket(existing: existing, incoming: point)
+                } else {
+                    byHour[bucket] = point
                 }
             }
 
-            // Skip disk rewrite when zero entries expired and no malformed lines were dropped
-            guard keptCount < rawLines.count else { return }
+            // Skip disk rewrite when zero entries expired, no malformed lines were dropped, and no hours merged
+            guard byHour.count < rawLines.count else { return }
+            var keptData = Data()
+            keptData.reserveCapacity(Int(min(size, 2 * 1024 * 1024)))
+            for point in byHour.values.sorted(by: { $0.timestamp < $1.timestamp }) {
+                if let encoded = try? encoder.encode(point) {
+                    keptData.append(encoded)
+                    keptData.append(0x0A)
+                }
+            }
             _ = AtomicFileWriter.writeRestricted(data: keptData, toPath: filePath, permissions: 0o600)
         }
     }
@@ -645,10 +1007,37 @@ final class TelemetryHistoryStore: @unchecked Sendable {
                 if merged.isEmpty {
                     merged = diskPoints
                 } else {
-                    var byTs: [Int64: TelemetryHistoryPoint] = [:]
-                    for p in diskPoints { byTs[Int64(p.timestamp.rounded())] = p }
-                    for p in merged { byTs[Int64(p.timestamp.rounded())] = p }
-                    merged = byTs.values.sorted { $0.timestamp < $1.timestamp }
+                    struct PointDedupKey: Hashable {
+                        let tsSec: Int64
+                        let severity: HealthSeverity
+                        let sessionId: String?
+                    }
+                    var byKey: [PointDedupKey: (order: Int, point: TelemetryHistoryPoint)] = [:]
+                    var nextOrder = 0
+                    for p in diskPoints {
+                        let k = PointDedupKey(tsSec: Int64(p.timestamp.rounded()), severity: p.overallSeverity, sessionId: p.sessionId)
+                        if let existing = byKey[k] {
+                            byKey[k] = (existing.order, p)
+                        } else {
+                            byKey[k] = (nextOrder, p)
+                            nextOrder += 1
+                        }
+                    }
+                    for p in merged {
+                        let k = PointDedupKey(tsSec: Int64(p.timestamp.rounded()), severity: p.overallSeverity, sessionId: p.sessionId)
+                        if let existing = byKey[k] {
+                            byKey[k] = (existing.order, p)
+                        } else {
+                            byKey[k] = (nextOrder, p)
+                            nextOrder += 1
+                        }
+                    }
+                    merged = byKey.values.sorted {
+                        if $0.point.timestamp != $1.point.timestamp {
+                            return $0.point.timestamp < $1.point.timestamp
+                        }
+                        return $0.order < $1.order
+                    }.map(\.point)
                     if merged.count > Self.maxPointsPerDrive {
                         merged = Array(merged.suffix(Self.maxPointsPerDrive))
                     }
