@@ -33,3 +33,14 @@ Instruments and xctrace were unavailable. Repeat with Time Profiler, Allocations
 On the same M4 with two devices, a temporary optimized C harness primed the bridge with one enumeration. Five paired rounds alternated call order and timed each strategy with `CLOCK_UPTIME_RAW` outside the sandbox. Mean elapsed time was 850 µs for one `DiskListAllDevices` versus 2,369 µs for two `DiskReadHardwareMetrics` calls using explicit `/dev/` paths. This short warm-cache comparison measures elapsed time only. Instruments registry walk counts remain unavailable.
 
 Retain full physical enumeration on each poll to detect identity changes and fresh counters. The menu now shares that pass on startup and refreshes that previously enumerated twice. Mount discovery is reused for up to 300 seconds between invalidations, with reconciliation on the next poll. Target-specific reads still run where needed. No whole-agent CPU reduction is inferred from this comparison.
+
+## Phase 4 full scan peak memory
+
+Compared the scanner at `1164092` with the streaming implementation on the M4. Each row used the same temporary APFS tree for both builds, baseline first. Each scan ran in a fresh optimized arm64 process with one 1 MiB read buffer. The harness checked complete coverage, exact file counts and exactly 102,400,000 bytes read. Peak RSS comes from Darwin `getrusage(RUSAGE_SELF)` and includes the whole benchmark process.
+
+| Files | Bytes per file | Baseline peak RSS (bytes) | Streaming peak RSS (bytes) | Baseline time | Streaming time |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 102,400 | 9,175,040 | 9,027,584 | 104 ms | 63 ms |
+| 100,000 | 1,024 | 28,327,936 | 8,994,816 | 14.26 s | 14.95 s |
+
+The larger fixture used 68% less peak memory with streaming. It took about 5% longer in this single comparison. Cache state and concurrent builds were uncontrolled. These results do not establish a throughput trend. Directory fan-out was limited to 100 entries per directory. FTS can retain more traversal state in a wider or deeper tree.

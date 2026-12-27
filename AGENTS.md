@@ -8,6 +8,12 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ---
 
+### v3.9 work in progress — Phase 4
+
+- `SurfaceScannerService.walkFiles` uses physical, same-filesystem FTS traversal with no directory changes. Full scans consume each candidate immediately through one reusable 1 MiB buffer. Quick and standard modes retain at most 360 and 6,000 candidates respectively, then sample up to 120 or 2,000 by deterministic stride.
+- The visitor carries path, device, inode and size. Recheck descriptor identity, type, size and dataless flags before reads. An inaccessible or changed file prevents complete full coverage. Cancellation, budget exhaustion and ENXIO stop all roots. Thread policy spans traversal and reads. FTS retains its own directory traversal state.
+- See `testStreamingTraversal` in DiagnosticsAndUI and the scan measurements in `docs/performance.md`. Existing monitor-level identity checks and damage retention still apply.
+
 ### v3.9 work in progress — Phase 3
 
 - `AppDelegate` owns the repeating menu timer. `ProbeSchedule` doubles the interval every three unchanged healthy observations after a baseline, capped at max(base, 120s). It subtracts elapsed uptime and respects earlier canary expiry, quarantine recovery and future outbox attempts. Already-due retries use the existing coalesced drain. Manual requests remain immediate.
@@ -327,7 +333,7 @@ clang -O2 -Wall -Wextra -Isrc/bridge -I. tests/test_disk_health_bridge.c .build-
 
 ## 6. KNOWN PITFALLS & FUTURE ROADMAP
 
-See the [v3.7–v4.0 release roadmap](docs/superpowers/roadmap.md) for proposed implementation plans, acceptance tests, migration and rollback. `v3.8.0` (Build 21) is implemented; `v3.9` Phases 1–3 are implemented and later phases remain planned.
+See the [v3.7–v4.0 release roadmap](docs/superpowers/roadmap.md) for proposed implementation plans, acceptance tests, migration and rollback. `v3.8.0` (Build 21) is implemented; `v3.9` Phases 1–4 are implemented and later phases remain planned.
 
 ### What Must NEVER Be Done (Anti-Patterns)
 - **DO NOT** call `monitor.currentSnapshot`, `monitor.currentMultiSnapshot`, or `evaluateAllMonitoredDisks` synchronously on the main thread (`@MainActor` / SwiftUI `body` / `NSMenuDelegate.menuWillOpen`). Always read `monitor.publishedMultiSnapshot` and `monitor.publishedSnapshot`.

@@ -3,6 +3,7 @@ import Darwin
 import AppKit
 
 func runDiagnosticsAndUITests() {
+    testStreamingTraversal()
     testWarmMenu()
     let cfgMgr = ConfigManager.shared
     let monitor = DiskHealthMonitor.shared
@@ -2399,4 +2400,46 @@ private func testWarmMenu() {
     }
     assertTrue(accepted == 1 && FileManager.default.fileExists(atPath: path),
                "Twenty identical timestamps should persist one accepted batch")
+}
+
+private func testStreamingTraversal() {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    do {
+        let nested = root.appendingPathComponent("nested")
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        for i in 0..<6 {
+            try Data(repeating: 42, count: 8).write(to: nested.appendingPathComponent("file-\(i)"))
+        }
+        try Data().write(to: root.appendingPathComponent("empty"))
+        try fm.createSymbolicLink(at: root.appendingPathComponent("cycle"), withDestinationURL: root)
+        try fm.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: nested.appendingPathComponent("file-0"))
+
+        func descriptorCount() throws -> Int { try fm.contentsOfDirectory(atPath: "/dev/fd").count }
+        let before = try descriptorCount()
+        for _ in 0..<20 {
+            var visited = 0
+            let counts = SurfaceScannerService.walkFiles(roots: [root.path, nested.path], cancelled: { visited == 3 }) { _ in
+                visited += 1
+                return visited < 3
+            }
+            assertTrue(counts.visited == 3 && visited == 3 && counts.cancelled,
+                       "Cancellation must stop traversal across all roots")
+        }
+        let stopped = SurfaceScannerService.walkFiles(roots: [root.path, nested.path], cancelled: { false }) { _ in false }
+        assertTrue(stopped.visited == 1 && !stopped.cancelled, "A visitor stop must also stop later roots")
+        let after = try descriptorCount()
+        assertTrue(after <= before, "Repeated traversal cancellation must release descriptors")
+        let scanner = SurfaceScannerService.shared
+        let capped = scanner.runSurfaceReadScan(mountPoint: root.path, totalBytes: 48, freeBytes: 0,
+                                                mode: .full, maxBytesToScan: 1)
+        assertTrue(capped.bytesScanned == 1 && capped.filesScanned == 1 && capped.coverage == .partial,
+                   "One-byte budget must stop inside the first file")
+        let full = scanner.runSurfaceReadScan(mountPoint: root.path, totalBytes: 48, freeBytes: 0, mode: .full)
+        assertTrue(full.filesScanned == 6 && full.bytesScanned == 48 && full.coverage == .complete,
+                   "Full scan must ignore empty files, symlinks and cycles")
+    } catch {
+        assertTrue(false, "Streaming fixture failed: \(error)")
+    }
 }

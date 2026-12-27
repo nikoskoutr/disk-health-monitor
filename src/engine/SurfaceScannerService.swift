@@ -266,14 +266,30 @@ final class SurfaceScannerService: Sendable {
         return [mountPoint]
     }
 
+    struct ScanCandidate {
+        let path: String
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+    }
+
+    struct ScanWalkCounts {
+        var visited = 0
+        var skippedPermissions = 0
+        var skippedDataless = 0
+        var traversalErrors = 0
+        var wasCapped = false
+        var cancelled = false
+    }
+
     /// Collects regular, same-filesystem candidate files without triggering dataless downloads or firmlink loops.
-    private static func collectSafeScanCandidates(
-        rootPaths: [String],
-        mode: SurfaceScanMode,
-        maxBytesBudget: UInt64,
-        maxFilesBudget: Int,
-        isCancelled: () -> Bool
-    ) -> (candidates: [(path: String, size: UInt64)], skippedPermissions: Int, skippedDataless: Int, traversalErrors: Int, wasCapped: Bool) {
+    /// Full scans visit immediately. Only sampled modes retain a bounded pool.
+    static func walkFiles(
+        roots: [String],
+        mode: SurfaceScanMode = .full,
+        cancelled: () -> Bool,
+        visit: (ScanCandidate) -> Bool
+    ) -> ScanWalkCounts {
         let previousIoPolicy = getiopolicy_np(kIOPolTypeVfsMaterializeDataless, kIOPolScopeThread)
         _ = setiopolicy_np(kIOPolTypeVfsMaterializeDataless, kIOPolScopeThread, kIOPolMaterializeOff)
         defer {
@@ -282,66 +298,58 @@ final class SurfaceScannerService: Sendable {
             }
         }
 
-        var candidates: [(path: String, size: UInt64)] = []
-        var accumulatedBytes: UInt64 = 0
-        var skippedPermissions = 0
-        var skippedDataless = 0
-        var traversalErrors = 0
-        var wasCapped = false
+        var counts = ScanWalkCounts()
+        var pool: [ScanCandidate] = []
         // Collect a wider pool in quick/standard mode for stratified sampling across directory subtrees
-        let poolMultiplier = (mode == .full) ? 1 : 3
-        let poolFileCap = (mode == .full) ? maxFilesBudget : min(maxFilesBudget * poolMultiplier, 12_000)
+        let poolFileCap = mode == .full ? 0 : min(mode.maxFiles * 3, 12_000)
 
-        for rootPath in rootPaths {
-            if isCancelled() { break }
+        rootLoop: for rootPath in roots {
+            if cancelled() { break }
             var rootStat = stat()
             if lstat(rootPath, &rootStat) != 0 {
-                traversalErrors += 1
+                counts.traversalErrors += 1
                 if errno == EACCES || errno == EPERM {
-                    skippedPermissions += 1
+                    counts.skippedPermissions += 1
                 }
                 continue
             }
             let rootDev = rootStat.st_dev
 
-            guard let cPath = rootPath.cString(using: .utf8) else {
-                traversalErrors += 1
+            guard let cPath = strdup(rootPath) else {
+                counts.traversalErrors += 1
                 continue
             }
-            var paths: [UnsafeMutablePointer<CChar>?] = [strdup(cPath), nil]
-            defer { if let p = paths[0] { free(p) } }
+            defer { free(cPath) }
+            var paths: [UnsafeMutablePointer<CChar>?] = [cPath, nil]
 
             guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
-                traversalErrors += 1
+                counts.traversalErrors += 1
                 if errno == EACCES || errno == EPERM {
-                    skippedPermissions += 1
+                    counts.skippedPermissions += 1
                 }
                 continue
             }
             defer { fts_close(fts) }
 
-            var stoppedEarly = false
-            while true {
+            while !cancelled() {
                 errno = 0
                 guard let ent = fts_read(fts) else {
-                    if !stoppedEarly && !isCancelled() && errno != 0 {
-                        traversalErrors += 1
-                        if errno == EACCES || errno == EPERM {
-                            skippedPermissions += 1
+                    let error = errno
+                    if error != 0 {
+                        counts.traversalErrors += 1
+                        if error == EACCES || error == EPERM {
+                            counts.skippedPermissions += 1
                         }
                     }
                     break
                 }
-                if isCancelled() {
-                    stoppedEarly = true
-                    break
-                }
+                if cancelled() { break rootLoop }
                 let info = Int32(ent.pointee.fts_info)
 
                 if info == FTS_DNR || info == FTS_ERR || info == FTS_NS {
-                    traversalErrors += 1
+                    counts.traversalErrors += 1
                     if ent.pointee.fts_errno == EACCES || ent.pointee.fts_errno == EPERM {
-                        skippedPermissions += 1
+                        counts.skippedPermissions += 1
                     }
                     continue
                 }
@@ -359,37 +367,38 @@ final class SurfaceScannerService: Sendable {
                 guard st.st_dev == rootDev else { continue }
                 guard (st.st_mode & S_IFMT) == S_IFREG else { continue }
                 if (st.st_flags & kSFDatalessFlag) != 0 {
-                    skippedDataless += 1
+                    counts.skippedDataless += 1
                     continue
                 }
                 guard st.st_size > 0 else { continue }
 
-                let fileSize = UInt64(st.st_size)
-                candidates.append((String(cString: ent.pointee.fts_path), fileSize))
-                accumulatedBytes &+= min(fileSize, UInt64(mode.maxBytesPerFile))
-
-                if candidates.count >= poolFileCap || (mode == .full && accumulatedBytes >= maxBytesBudget) {
-                    wasCapped = true
-                    stoppedEarly = true
-                    break
+                guard let path = String(validatingUTF8: ent.pointee.fts_path) else {
+                    counts.traversalErrors += 1
+                    continue
+                }
+                let candidate = ScanCandidate(path: path, device: rootDev, inode: st.st_ino, size: st.st_size)
+                if mode == .full {
+                    counts.visited += 1
+                    if !visit(candidate) { break rootLoop }
+                } else {
+                    pool.append(candidate)
+                    if pool.count >= poolFileCap { break rootLoop }
                 }
             }
         }
 
         // Deterministic stride sampling in quick/standard modes so we don't always hit the same alphabetical prefix
-        if mode != .full && candidates.count > maxFilesBudget {
-            wasCapped = true
-            var sampled: [(path: String, size: UInt64)] = []
-            sampled.reserveCapacity(maxFilesBudget)
-            let step = Double(candidates.count) / Double(maxFilesBudget)
-            for i in 0..<maxFilesBudget {
-                let idx = min(candidates.count - 1, Int(Double(i) * step))
-                sampled.append(candidates[idx])
+        if !pool.isEmpty {
+            counts.wasCapped = pool.count > mode.maxFiles
+            let limit = min(pool.count, mode.maxFiles)
+            for i in 0..<limit {
+                if cancelled() { break }
+                counts.visited += 1
+                if !visit(pool[i * pool.count / limit]) { break }
             }
-            candidates = sampled
         }
-
-        return (candidates, skippedPermissions, skippedDataless, traversalErrors, wasCapped)
+        counts.cancelled = cancelled()
+        return counts
     }
 
     func runSurfaceReadScan(
@@ -439,80 +448,16 @@ final class SurfaceScannerService: Sendable {
             let start = DispatchTime.now()
             var lastProgressReportNs = start.uptimeNanoseconds
 
-            let collected = Self.collectSafeScanCandidates(
-                rootPaths: scanRoots,
-                mode: mode,
-                maxBytesBudget: effectiveMaxBytes,
-                maxFilesBudget: effectiveMaxFiles,
-                isCancelled: isCancelledClosure
-            )
-            let candidates = collected.candidates
-            var skippedPermissionFiles = collected.skippedPermissions
-            var skippedDatalessFiles = collected.skippedDataless
+            var skippedPermissionFiles = 0
+            var skippedDatalessFiles = 0
             var skippedFiles = 0
-            let traversalErrors = collected.traversalErrors
+            var traversalErrors = 0
             var unexpectedEOFCount = 0
-            var wasCapped = (maxBytesToScan != nil) || collected.wasCapped
-
-            if isCancelledClosure() {
-                let note = Self.formatCoverageNote(
-                    skippedPermissionFiles: skippedPermissionFiles,
-                    skippedDatalessFiles: skippedDatalessFiles,
-                    skippedFiles: skippedFiles,
-                    traversalErrors: traversalErrors,
-                    unexpectedEOFCount: unexpectedEOFCount,
-                    wasCapped: wasCapped,
-                    includeZeroSkipped: true
-                )
-                let summary = String(
-                    format: "CANCELLED [%@ • %@] after 0 files (0 B read, 0 I/O errors%@)",
-                    mode.shortLabel, ScanCoverage.cancelled.displayLabel, note
-                )
-                ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
-                return ScanResult(
-                    ok: false,
-                    summary: summary,
-                    coverage: .cancelled,
-                    skippedPermissionFiles: skippedPermissionFiles,
-                    skippedDatalessFiles: skippedDatalessFiles,
-                    skippedFiles: skippedFiles,
-                    traversalErrors: traversalErrors,
-                    unexpectedEOFCount: unexpectedEOFCount,
-                    wasCancelled: true,
-                    wasCapped: wasCapped
-                )
-            }
-
-            if candidates.isEmpty {
-                let note = Self.formatCoverageNote(
-                    skippedPermissionFiles: skippedPermissionFiles,
-                    skippedDatalessFiles: skippedDatalessFiles,
-                    skippedFiles: skippedFiles,
-                    traversalErrors: traversalErrors,
-                    unexpectedEOFCount: unexpectedEOFCount,
-                    wasCapped: wasCapped,
-                    includeZeroSkipped: false
-                )
-                let summary = "FAILED [\(mode.shortLabel) • \(ScanCoverage.failed.displayLabel)] (0 readable files verified on '\(scanRootLabel)'\(note))"
-                ConfigManager.shared.log("File read verification on '\(scanRootLabel)': \(summary)")
-                return ScanResult(
-                    ok: false,
-                    summary: summary,
-                    coverage: .failed,
-                    skippedPermissionFiles: skippedPermissionFiles,
-                    skippedDatalessFiles: skippedDatalessFiles,
-                    skippedFiles: skippedFiles,
-                    traversalErrors: traversalErrors,
-                    unexpectedEOFCount: unexpectedEOFCount,
-                    wasCancelled: false,
-                    wasCapped: wasCapped
-                )
-            }
+            var wasCapped = maxBytesToScan != nil
 
             var filesScanned = 0
             var bytesScanned: UInt64 = 0
             var readErrors = 0
-            var wasCancelled = false
             var currentDamagedExtents: [DamagedPhysicalExtent] = []
 
             let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 4096)
@@ -562,14 +507,11 @@ final class SurfaceScannerService: Sendable {
                 ))
             }
 
-            outerLoop: for candidate in candidates {
-                if isCancelledClosure() {
-                    wasCancelled = true
-                    break
-                }
+            let counts = Self.walkFiles(roots: scanRoots, mode: mode, cancelled: isCancelledClosure) { candidate in
+                guard !isCancelledClosure() else { return false }
                 if bytesScanned >= effectiveMaxBytes || filesScanned >= effectiveMaxFiles {
                     wasCapped = true
-                    break
+                    return false
                 }
 
                 let path = candidate.path
@@ -581,36 +523,29 @@ final class SurfaceScannerService: Sendable {
                     } else if err == EIO || err == ENXIO || err == ETIMEDOUT {
                         readErrors += 1
                         skippedFiles += 1
-                        if err == ENXIO { break outerLoop }
+                        if err == ENXIO { return false }
                     } else {
                         skippedFiles += 1
                     }
-                    continue
+                    return true
                 }
-                var usedNoCache = (fcntl(fd, F_NOCACHE, 1) == 0)
-
+                defer { close(fd) }
                 var st = stat()
-                guard fstat(fd, &st) == 0 else {
+                guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+                      st.st_dev == candidate.device, st.st_ino == candidate.inode else {
                     skippedFiles += 1
-                    close(fd)
-                    continue
-                }
-                if (st.st_mode & S_IFMT) != S_IFREG {
-                    skippedFiles += 1
-                    close(fd)
-                    continue
+                    return true
                 }
                 if (st.st_flags & kSFDatalessFlag) != 0 {
                     skippedDatalessFiles += 1
-                    close(fd)
-                    continue
+                    return true
                 }
-                guard st.st_size > 0 else {
+                guard st.st_size == candidate.size else {
                     // Candidate had st_size > 0 during traversal and shrunk before fstat.
                     skippedFiles += 1
-                    close(fd)
-                    continue
+                    return true
                 }
+                var usedNoCache = (fcntl(fd, F_NOCACHE, 1) == 0)
 
                 let fileSize = off_t(st.st_size)
                 let chunkOff = off_t(bufSize)
@@ -629,9 +564,7 @@ final class SurfaceScannerService: Sendable {
 
                 while offset < fileSize && fileBytesRead < fileTargetBytes && bytesScanned < effectiveMaxBytes {
                     if isCancelledClosure() {
-                        wasCancelled = true
-                        close(fd)
-                        break outerLoop
+                        return false
                     }
 
                     let remainingForFile = fileTargetBytes - fileBytesRead
@@ -689,8 +622,7 @@ final class SurfaceScannerService: Sendable {
                             }
                             if err == ENXIO {
                                 // Device disconnected mid-scan; stop scanning remaining candidates
-                                close(fd)
-                                break outerLoop
+                                return false
                             }
                             offset += step
                         } else if err == EACCES || err == EPERM {
@@ -705,8 +637,13 @@ final class SurfaceScannerService: Sendable {
                 if offset < fileSize && (fileBytesRead >= fileTargetBytes || bytesScanned >= effectiveMaxBytes) {
                     wasCapped = true
                 }
-                close(fd)
+                return bytesScanned < effectiveMaxBytes
             }
+            skippedPermissionFiles += counts.skippedPermissions
+            skippedDatalessFiles += counts.skippedDataless
+            traversalErrors = counts.traversalErrors
+            wasCapped = wasCapped || counts.wasCapped
+            let wasCancelled = counts.cancelled
 
             emitProgress("", true)
 
