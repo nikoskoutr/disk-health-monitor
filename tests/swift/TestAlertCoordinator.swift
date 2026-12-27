@@ -1199,6 +1199,7 @@ private func testMixedIncident() {
         inWakeGrace: false,
         canaryStatus: .ok
     )
+    _ = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: drvIoConnInc, evidence: cachedSmartConnEvidence, nowTs: t0 + 570, state: &sigState)
     let unsafeBlocked = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: [], evidence: cachedSmartConnEvidence, nowTs: t0 + 600.0, state: &sigState)
     assertTrue(unsafeBlocked.isEmpty && sigState.activeIncidentsByDrive[sigDrive]?[IncidentCategory.connection.rawValue] != nil, "Connection incident with NEW_UNSAFE_SHUTDOWN must not resolve when SMART is not live")
     let unsafeResolved = IncidentTransitionEngine.applyPoll(driveKey: sigDrive, incidents: [], evidence: liveEvidence, nowTs: t0 + 660.0, state: &sigState)

@@ -8,6 +8,12 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ---
 
+### Build 21 review fixes
+
+- Redacted diagnostic action history masks drive keys, trigger reasons and command output even for offline secondary drives. Redacted status always rebuilds disk snapshots, including UUID-only identities, retaining ATA and temperature evidence.
+- Grouped incidents retain prior codes until each has recovery evidence. Three-way known-drive merges honor remount clears against unchanged eject timestamps and retain fresh subsequent eject events.
+- Regression coverage lives in the DiagnosticsAndUI, SecurityAndNetwork, AlertCoordinator and PersistenceAndHistory suites.
+
 ## 1. PROJECT IDENTITY & CORE CONSTRAINTS
 
 - **Name**: Universal Disk Health Monitor (`DiskHealthMonitor.app` / `./disk-health` CLI symlink)

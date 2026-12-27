@@ -702,6 +702,18 @@ private func testStaleWriter() {
     do {
         let base = makeBase()
 
+        var ejected = base
+        ejected.knownDrives[driveId]?.cleanlyUnmountedAt = 1001
+        var mounted = ejected
+        mounted.knownDrives[driveId]?.cleanlyUnmountedAt = nil
+        mounted.knownDrives[driveId]?.lastSeenTimestamp = 1010
+        var renamed = ejected
+        renamed.knownDrives[driveId]?.productName = "Updated"
+        for (disk, incoming) in [(mounted, renamed), (renamed, mounted)] {
+            let merged = PersistentStateStore.mergeStates(onDisk: disk, incoming: incoming, base: ejected)
+            assertTrue(merged.knownDrives[driveId]?.cleanlyUnmountedAt == nil, "Concurrent metadata must not restore an old eject after remount")
+        }
+
         // 4a. Cleared damage/ack is NOT allowed to drop newer damage or newer verify timestamp on disk
         var diskNewDmg = base
         diskNewDmg.updateDriveState(key: driveId) { $0.damagedExtents = [oldExtent, newExtent] }

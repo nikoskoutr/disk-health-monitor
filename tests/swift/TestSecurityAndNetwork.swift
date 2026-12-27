@@ -722,6 +722,21 @@ func runSecurityAndNetworkTests() {
                 disks: [rawDisk77],
                 fleetIssues: [HealthIssue(code: "TM_BACKUP_STALE", severity: .critical, title: "Backup stale", detail: "At-risk drive \(rawSerial77)")]
             )
+            do {
+                let encoded = try JSONEncoder().encode(rawDisk77)
+                var fields = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+                fields["serialNumber"] = ""
+                fields["usbSerialNumber"] = ""
+                fields["mediaUUID"] = "PRIVATE-UUID"
+                fields["customDriveKey"] = "uuid:PRIVATE-UUID"
+                let serialless = try JSONDecoder().decode(DiskHealthSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
+                let fleet = MultiDiskHealthSnapshot(timestamp: 1, formattedTime: "", formattedShortTime: "",
+                    overallSeverity: .critical, worstHealthScore: 40, averageHealthScore: 40, totalIssuesCount: 1, disks: [serialless])
+                let sanitized = try JSONEncoder().encode(OpenMetricsServer.redactMultiSnapshotForStatusJSON(fleet))
+                assertTrue(!String(decoding: sanitized, as: UTF8.self).contains("PRIVATE-UUID"), "Serialless status must hide UUIDs")
+            } catch {
+                assertTrue(false, "Serialless status fixture failed \(error)")
+            }
             let redactedMulti = OpenMetricsServer.redactMultiSnapshotForStatusJSON(multiFixture)
             guard let redactedDisk = redactedMulti.disks.first,
                   let encodedRedacted = try? JSONEncoder().encode(redactedMulti),

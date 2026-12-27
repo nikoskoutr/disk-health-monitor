@@ -20,6 +20,15 @@ func runDiagnosticsAndUITests() {
         // Write a test log line with both raw and percent-encoded secret tokens to simulate legacy log leakage
         let encodedBotToken = secretBotToken.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? secretBotToken
         ConfigManager.shared.log("Simulated old log entry with token: \(secretBotToken) and encoded: \(encodedBotToken)")
+        let secondary = ActionExecutionRecord(id: "audit-secondary", timestamp: Date().timeIntervalSince1970,
+            formattedTime: "", ruleId: "test", ruleName: "Test", driveKey: "OTHER-SERIAL#disk9",
+            driveDisplayName: "Secondary", actionType: .sendNotification, status: .succeeded,
+            triggerReason: "OTHER-SERIAL", outputDetail: "OTHER-SERIAL#disk9")
+        monitor.recordActionExecutions([secondary], persistState: false)
+        let masked = DiagnosticExporter.shared.generateDiagnosticReport(snapshot: normalSnap, redact: true)
+        let audit = masked["recentActionExecutions"] as? [[String: Any]]
+        assertTrue(audit?.first?["ruleName"] as? String == "Test" && !String(describing: audit).contains("OTHER-SERIAL"),
+                   "Redacted action history must hide secondary identifiers and output")
         let diagJSON = DiagnosticExporter.shared.exportDiagnosticReportJSON(snapshot: normalSnap)
         assertTrue(diagJSON.contains("\"reportVersion\""), "Diagnostic JSON must include reportVersion")
         assertTrue(diagJSON.contains("\"evaluation\""), "Diagnostic JSON must include evaluation section")

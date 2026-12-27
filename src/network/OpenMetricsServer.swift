@@ -503,11 +503,11 @@ public final class OpenMetricsServer: @unchecked Sendable {
         }
 
         let redactedDisks = snap.disks.map { d -> DiskHealthSnapshot in
-            let rawSerials = Array(Set([d.serialNumber, d.usbSerialNumber].filter { !$0.isEmpty })).sorted { $0.count > $1.count }
-            guard !rawSerials.isEmpty else { return d }
-
             let redactedKey = d.bsdName.isEmpty ? "redacted" : d.bsdName
-            var textTokens = Set(rawSerials)
+            var textTokens = Set([d.serialNumber, d.usbSerialNumber].filter { !$0.isEmpty })
+            if let uuid = d.mediaUUID, !uuid.isEmpty {
+                textTokens.insert(uuid)
+            }
             if !d.driveKey.isEmpty && d.driveKey != redactedKey && d.driveKey != d.bsdName && !d.driveKey.hasPrefix("session:") {
                 textTokens.insert(d.driveKey)
             }
@@ -622,6 +622,15 @@ public final class OpenMetricsServer: @unchecked Sendable {
                 incidents: redactedIncidents,
                 advice: redactedAdvice
             )
+            copy.identityUnresolved = d.identityUnresolved
+            copy.warningTempThresholdC = d.warningTempThresholdC
+            copy.criticalTempThresholdC = d.criticalTempThresholdC
+            copy.rotationRateRpm = d.rotationRateRpm
+            copy.ataReallocatedSectors = d.ataReallocatedSectors
+            copy.ataPendingSectors = d.ataPendingSectors
+            copy.ataUncorrectableSectors = d.ataUncorrectableSectors
+            copy.ataThresholdExceeded = d.ataThresholdExceeded
+            copy.firstSeenTimestamp = d.firstSeenTimestamp
             copy.temperatureValid = d.temperatureValid
             copy.isRotational = d.isRotational
             copy.canaryStatus = d.canaryStatus

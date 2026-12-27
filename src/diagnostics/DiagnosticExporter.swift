@@ -283,9 +283,9 @@ final class DiagnosticExporter: @unchecked Sendable {
                 "ruleName": rec.ruleName,
                 "actionType": rec.actionType.rawValue,
                 "status": rec.status.rawValue,
-                "driveKey": maskDriveKey(rec.driveKey, snap.serialNumber),
-                "triggerReason": maskPath(rec.triggerReason),
-                "outputDetail": maskPath(rec.outputDetail)
+                "driveKey": redact ? "[REDACTED_DRIVE]" : rec.driveKey,
+                "triggerReason": redact ? "[REDACTED]" : rec.triggerReason,
+                "outputDetail": redact ? "[REDACTED]" : rec.outputDetail
             ]
         }
 

@@ -1380,22 +1380,25 @@ enum IncidentTransitionEngine {
         for catKey in currentByCategory.keys.sorted() {
             guard let inc = currentByCategory[catKey] else { continue }
             if var existing = active[catKey] {
+                // A different fault in the same category does not prove recovery.
+                let pending = existing.codes.filter { code in
+                    !evidence.canResolve(category: inc.category, activeCodes: [code])
+                }
+                let codes = Set(inc.codes).union(pending).sorted()
                 if existing.severity != inc.severity {
                     let ev = IncidentEvent(
                         timestamp: nowTs,
                         category: inc.category,
-                        codes: inc.codes,
+                        codes: codes,
                         transition: .severityChanged,
                         severity: inc.severity
                     )
                     existing.severity = inc.severity
-                    existing.codes = inc.codes
                     existing.lastChangedAt = nowTs
                     events.append(ev)
                     appended.append(ev)
-                } else {
-                    existing.codes = inc.codes
                 }
+                existing.codes = codes
                 active[catKey] = existing
             } else {
                 let ev = IncidentEvent(

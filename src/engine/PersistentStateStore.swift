@@ -229,27 +229,27 @@ enum PersistentStateStore {
     private static func mergeKnownDrive(
         onDisk: KnownDriveRecord,
         incoming: KnownDriveRecord,
-        isThreeWay: Bool
+        base: KnownDriveRecord?
     ) -> KnownDriveRecord {
-        if onDisk.lastSeenTimestamp > incoming.lastSeenTimestamp {
-            var winner = onDisk
-            if winner.mediaUUID == nil || winner.mediaUUID?.isEmpty == true {
-                winner.mediaUUID = incoming.mediaUUID
-            }
-            if isThreeWay, winner.cleanlyUnmountedAt == nil, let cleanAt = incoming.cleanlyUnmountedAt,
-               cleanAt >= winner.lastSeenTimestamp - 60.0 {
-                winner.cleanlyUnmountedAt = cleanAt
-            }
-            return winner
+        let diskIsNewer = onDisk.lastSeenTimestamp > incoming.lastSeenTimestamp
+        var winner = diskIsNewer ? onDisk : incoming
+        let other = diskIsNewer ? incoming : onDisk
+        if winner.mediaUUID?.isEmpty != false {
+            winner.mediaUUID = other.mediaUUID
         }
-        var winner = incoming
-        if winner.mediaUUID == nil || winner.mediaUUID?.isEmpty == true {
-            winner.mediaUUID = onDisk.mediaUUID
+
+        // A remount clears the previous eject even when another writer edits metadata.
+        let oldEject = base?.cleanlyUnmountedAt
+        let diskEject = onDisk.cleanlyUnmountedAt
+        let incomingEject = incoming.cleanlyUnmountedAt
+        if diskEject != incomingEject, let oldEject,
+           diskEject == oldEject || incomingEject == oldEject {
+            winner.cleanlyUnmountedAt = diskEject == oldEject ? incomingEject : diskEject
+        } else {
+            winner.cleanlyUnmountedAt = [diskEject, incomingEject].compactMap { $0 }.max()
         }
-        if winner.cleanlyUnmountedAt == nil, let cleanAt = onDisk.cleanlyUnmountedAt {
-            if !isThreeWay || cleanAt >= winner.lastSeenTimestamp - 60.0 {
-                winner.cleanlyUnmountedAt = cleanAt
-            }
+        if let eject = winner.cleanlyUnmountedAt, eject < winner.lastSeenTimestamp - 60 {
+            winner.cleanlyUnmountedAt = nil
         }
         return winner
     }
@@ -577,7 +577,7 @@ enum PersistentStateStore {
         }
         for (k, diskKnown) in onDisk.knownDrives {
             if let incKnown = merged.knownDrives[k] {
-                merged.knownDrives[k] = mergeKnownDrive(onDisk: diskKnown, incoming: incKnown, isThreeWay: false)
+                merged.knownDrives[k] = mergeKnownDrive(onDisk: diskKnown, incoming: incKnown, base: nil)
             } else {
                 merged.knownDrives[k] = diskKnown
             }
@@ -649,7 +649,7 @@ enum PersistentStateStore {
             } else if d == b {
                 mergedKnown[k] = i
             } else if let d, let i {
-                mergedKnown[k] = mergeKnownDrive(onDisk: d, incoming: i, isThreeWay: true)
+                mergedKnown[k] = mergeKnownDrive(onDisk: d, incoming: i, base: b)
             } else {
                 mergedKnown[k] = i ?? d
             }
