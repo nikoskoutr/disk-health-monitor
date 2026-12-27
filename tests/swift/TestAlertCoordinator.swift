@@ -717,5 +717,108 @@ private func testLateProbeAfterRemount() {
     }
     g.wait()
     assertTrue(overlapRes?.fsMetrics.totalBytes == 2_000_000_000, "Delayed old probe must not overwrite cached post-remount FS metrics (got \(overlapRes?.fsMetrics.totalBytes ?? 0))")
+
+    // 5. Remount fires BEFORE the old probe's deadline expires: fresh probe must not stick as alreadyInFlight,
+    //    stale timeout must not re-quarantine, and late completion must not overwrite post-remount cache.
+    let earlyMount = "/Volumes/EarlyRemountTest_\(UUID().uuidString)"
+    prober.clearQuarantinedMount(earlyMount)
+    defer { prober.clearQuarantinedMount(earlyMount) }
+
+    final class EarlyRemountMockProvider: DiskTelemetryProvider, @unchecked Sendable {
+        let mount: String
+        private let lock = NSLock()
+        private var callCount = 0
+        let oldEntered = DispatchSemaphore(value: 0)
+        let oldRelease = DispatchSemaphore(value: 0)
+        let oldFinished = DispatchSemaphore(value: 0)
+        var delayLaterCalls: TimeInterval = 0
+
+        init(mount: String) { self.mount = mount }
+        func readHardwareMetrics(query: String) -> DiskHardwareMetrics { DiskHardwareMetrics() }
+        func listAllDevices(maxCount: Int) -> [DiskHardwareMetrics] { [] }
+        func findMountPoint(forBsdName bsdName: String) -> String? { mount }
+        func inspectFilesystem(mountPath: String) -> FilesystemMountMetrics {
+            lock.lock()
+            callCount += 1
+            let n = callCount
+            let delay = delayLaterCalls
+            lock.unlock()
+            if n == 1 {
+                oldEntered.signal()
+                _ = oldRelease.wait(timeout: .now() + 5.0)
+                oldFinished.signal()
+                return FilesystemMountMetrics(isMounted: true, mountPoint: mount, filesystemType: "apfs", totalBytes: 3_000_000_000, freeBytes: 1_500_000_000, usedBytes: 1_500_000_000, usedPercent: 50.0)
+            }
+            if n >= 3 && delay > 0 {
+                Thread.sleep(forTimeInterval: delay)
+            }
+            return FilesystemMountMetrics(isMounted: true, mountPoint: mount, filesystemType: "apfs", totalBytes: 4_000_000_000, freeBytes: 2_000_000_000, usedBytes: 2_000_000_000, usedPercent: 50.0)
+        }
+        func checkSubpaths(mountPoint: String, isMounted: Bool, requiredSubpaths: [String]) -> [String: Bool] { [:] }
+        func runCanaryProbe(targetMount: String, force: Bool, nowTs: TimeInterval) -> CanaryProbeResult {
+            CanaryProbeResult(ok: true, latencyMs: 1.0, error: "")
+        }
+        func currentHostThermalState() -> ProcessInfo.ThermalState { .nominal }
+        func isDarkWakeActive() -> Bool { false }
+        func inspectApfsContainer(mountPath: String) -> ApfsContainerFleetMetrics? { nil }
+    }
+
+    final class EarlyProbeCapture: @unchecked Sendable {
+        private let lock = NSLock()
+        var firstResult: DriveProbeResult?
+        var overlapResult: DriveProbeResult?
+        func setFirst(_ r: DriveProbeResult?) { lock.lock(); firstResult = r; lock.unlock() }
+        func getFirst() -> DriveProbeResult? { lock.lock(); defer { lock.unlock() }; return firstResult }
+        func setOverlap(_ r: DriveProbeResult?) { lock.lock(); overlapResult = r; lock.unlock() }
+        func getOverlap() -> DriveProbeResult? { lock.lock(); defer { lock.unlock() }; return overlapResult }
+    }
+
+    let earlyProvider = EarlyRemountMockProvider(mount: earlyMount)
+    let earlyTarget = DriveProbeTarget(driveKey: "rm_early", mountPath: earlyMount, isInternal: false, runCanary: false)
+    let earlyCapture = EarlyProbeCapture()
+    let oldGroup = DispatchGroup()
+    oldGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        let r = prober.probeAll(targets: [earlyTarget], timeoutSeconds: 0.6, telemetry: earlyProvider)
+        earlyCapture.setFirst(r["rm_early"])
+        oldGroup.leave()
+    }
+    assertTrue(earlyProvider.oldEntered.wait(timeout: .now() + 1.0) == .success, "Pre-remount active probe must enter provider before deadline")
+
+    // Remount occurs while old probe is still active and before its 0.6s deadline expires
+    prober.clearQuarantinedMount(earlyMount)
+
+    let earlyFresh = prober.probeAll(targets: [earlyTarget], timeoutSeconds: 1.0, telemetry: earlyProvider)
+    assertTrue(earlyFresh["rm_early"]?.timedOut == false, "Post-remount probe after early remount must not time out")
+    assertTrue(earlyFresh["rm_early"]?.isQuarantined == false, "Post-remount probe after early remount must not be quarantined")
+    assertTrue(earlyFresh["rm_early"]?.fsMetrics.totalBytes == 4_000_000_000, "Post-remount probe must execute fresh instead of sticking as alreadyInFlight (got \(earlyFresh["rm_early"]?.fsMetrics.totalBytes ?? 0))")
+    assertTrue(!prober.isMountQuarantined(earlyMount), "isMountQuarantined(earlyMount) must be false after fresh success")
+
+    // Wait for old probe's deadline to expire; stale timeout must not re-quarantine or stick the slot
+    oldGroup.wait()
+    assertTrue(earlyCapture.getFirst()?.timedOut == true, "Pre-remount probe should time out on its own deadline")
+    assertTrue(!prober.isMountQuarantined(earlyMount), "Stale pre-remount timeout after early remount must not re-quarantine mount")
+
+    earlyProvider.oldRelease.signal()
+    assertTrue(earlyProvider.oldFinished.wait(timeout: .now() + 2.0) == .success, "Delayed early pre-remount probe must finish cleanly")
+    Thread.sleep(forTimeInterval: 0.05)
+    assertTrue(!prober.isMountQuarantined(earlyMount), "Delayed early pre-remount completion must keep mount unquarantined")
+
+    earlyProvider.delayLaterCalls = 0.25
+    let gEarly = DispatchGroup()
+    gEarly.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        _ = prober.probeAll(targets: [earlyTarget], timeoutSeconds: 1.0, telemetry: earlyProvider)
+        gEarly.leave()
+    }
+    Thread.sleep(forTimeInterval: 0.05)
+    gEarly.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        let r = prober.probeAll(targets: [earlyTarget], timeoutSeconds: 1.0, telemetry: earlyProvider)
+        earlyCapture.setOverlap(r["rm_early"])
+        gEarly.leave()
+    }
+    gEarly.wait()
+    assertTrue(earlyCapture.getOverlap()?.fsMetrics.totalBytes == 4_000_000_000, "Late early-remount probe must not overwrite cached post-remount FS metrics (got \(earlyCapture.getOverlap()?.fsMetrics.totalBytes ?? 0))")
     print("  [OK] testLateProbeAfterRemount verified")
 }

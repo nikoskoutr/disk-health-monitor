@@ -94,15 +94,16 @@ final class ParallelDriveProber: @unchecked Sendable {
     }
 
     /// Invalidates stale probe generation, clears quarantine/cached FS state on remount,
-    /// and releases a timed-out pre-remount slot while leaving healthy live probes untouched.
+    /// and clears the prior-generation in-flight slot so a fresh post-remount probe runs immediately.
     func clearQuarantinedMount(_ mountPath: String) {
         let key = PathSafety.canonicalMountKey(mountPath)
         guard !key.isEmpty else { return }
         lock.lock()
-        probeGenerationByMount[key] = (probeGenerationByMount[key] ?? 0) &+ 1
+        let nextGen = (probeGenerationByMount[key] ?? 0) &+ 1
+        probeGenerationByMount[key] = nextGen
         quarantinedUntilByMount.removeValue(forKey: key)
         lastKnownFsByMount.removeValue(forKey: key)
-        if inFlightStateByMount[key]?.timedOut == true {
+        if let existing = inFlightStateByMount[key], existing.gen != nextGen {
             inFlightStateByMount.removeValue(forKey: key)
         }
         lock.unlock()
@@ -325,8 +326,12 @@ final class ParallelDriveProber: @unchecked Sendable {
                     let isCurrentGen = (probeGenerationByMount[mountKey] ?? 0) == probeGen
                     if isCurrentGen {
                         quarantinedUntilByMount[mountKey] = Date().timeIntervalSince1970 + Self.quarantineTtlSeconds
-                        if inFlightStateByMount[mountKey]?.gen == probeGen {
+                    }
+                    if inFlightStateByMount[mountKey]?.gen == probeGen {
+                        if isCurrentGen {
                             inFlightStateByMount[mountKey] = InFlightProbeState(gen: probeGen, timedOut: true)
+                        } else {
+                            inFlightStateByMount.removeValue(forKey: mountKey)
                         }
                     }
                     leakedWorkerCount += 1
