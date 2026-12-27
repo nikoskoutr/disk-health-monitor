@@ -251,6 +251,14 @@ struct StatisticsAndInsightsTab: View {
         }
     }
 
+    private func driveDisplayName(_ disk: DiskHealthSnapshot) -> String {
+        let vendor = disk.vendorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let product = disk.productName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if vendor.isEmpty { return product }
+        if product.isEmpty { return vendor }
+        return "\(vendor) \(product)"
+    }
+
     // MARK: - 3. Drive Endurance Comparison Card
 
     @ViewBuilder
@@ -258,9 +266,10 @@ struct StatisticsAndInsightsTab: View {
         SettingsCard(title: "SSD Lifetime & Endurance Projections", icon: "hourglass.badge.plus", iconColor: .green) {
             VStack(spacing: 12) {
                 ForEach(activeDisks) { disk in
+                    let wf = disk.effectiveWearForecast
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("\(disk.vendorName) \(disk.productName)")
+                            Text(driveDisplayName(disk))
                                 .font(.system(size: 12, weight: .semibold))
                             if !disk.bsdName.isEmpty {
                                 Text(disk.bsdName)
@@ -271,9 +280,9 @@ struct StatisticsAndInsightsTab: View {
                                     .cornerRadius(4)
                             }
                             Spacer()
-                            Text(disk.smartValid ? disk.estimatedRemainingLifeFormatted : "Non-SMART Bus")
+                            Text(wf.formattedEstimate)
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(disk.smartValid ? .blue : .secondary)
+                                .foregroundColor(wf.status == .depleted ? .red : (wf.status == .estimated ? .blue : .secondary))
                         }
 
                         if disk.smartValid {
@@ -627,9 +636,10 @@ struct StatisticsAndInsightsTab: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(activeDisks) { disk in
                     let sampleCount = (viewModel.historySeriesByDriveKey[disk.driveKey] ?? []).count
+                    let wf = disk.effectiveWearForecast
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
+                            Text("\(driveDisplayName(disk)) (\(disk.bsdName))")
                                 .font(.system(size: 12, weight: .semibold))
                             Spacer()
                             Text("Ring Buffer: \(sampleCount) samples")
@@ -664,9 +674,9 @@ struct StatisticsAndInsightsTab: View {
                             )
                             forecastMetricPill(
                                 title: "ESTIMATED LIFE",
-                                value: disk.estimatedRemainingLifeFormatted,
-                                sub: "Based on wear",
-                                color: .indigo
+                                value: wf.formattedEstimate,
+                                sub: wf.evidenceSummary,
+                                color: wf.status == .depleted ? .red : (wf.status == .estimated ? .indigo : .secondary)
                             )
                         }
 
@@ -710,7 +720,7 @@ struct StatisticsAndInsightsTab: View {
                 ForEach(activeDisks) { disk in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
+                            Text("\(driveDisplayName(disk)) (\(disk.bsdName))")
                                 .font(.system(size: 12, weight: .semibold))
                             Spacer()
                             if let assessment = disk.trendAssessment {
@@ -750,6 +760,7 @@ struct StatisticsAndInsightsTab: View {
                                             .font(.system(size: 9.5, design: .monospaced))
                                             .foregroundColor(.secondary)
                                             .lineLimit(1)
+                                            .help(result.detail)
                                     }
                                     .padding(.vertical, 2)
                                 }

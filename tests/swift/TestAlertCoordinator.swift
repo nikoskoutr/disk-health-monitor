@@ -1236,6 +1236,18 @@ private func testMixedIncident() {
 
     // 5. Non-persisted poll vs persisted poll via DiskHealthMonitor.evaluateHealthAt
     let monitor = DiskHealthMonitor.shared
+    let origMonitorState = monitor.persistentState
+    let statePath = ConfigManager.shared.stateFilePath
+    let origStateFileData = try? Data(contentsOf: URL(fileURLWithPath: statePath))
+    defer {
+        monitor.mutateStateForTesting { $0 = origMonitorState }
+        monitor.clearCurrentSnapshotForTesting()
+        if let origStateFileData {
+            _ = AtomicFileWriter.writeRestricted(data: origStateFileData, toPath: statePath, permissions: 0o600)
+        } else {
+            try? FileManager.default.removeItem(atPath: statePath)
+        }
+    }
     monitor.resetBaselines()
     let mockDrvKey = "INC_MOCK_PERSIST"
     var hwMock = DiskHardwareMetrics()
@@ -1408,6 +1420,39 @@ private func testMixedIncident() {
         assertTrue(lineB.contains("BUS_PHY_ERRORS") && lineB.contains("USB_LINK_DEGRADED") && lineB.contains("MEDIA_ERRORS"), "Drive B alert log must include all 3 grouped eligible codes: \(lineB)")
     } else {
         assertTrue(false, "Expected alert log line for Drive B")
+    }
+
+    // 9. Snoozed CRITICAL + eligible WARNING must produce WARNING alert severity/title while preserving lastNotifiedSeverity
+    let driveC = "INC_DRV_SNOOZED_CRIT"
+    let prodC = "SnoozedCrit_\(UUID().uuidString.prefix(6))"
+    let snapCData = """
+    {"timestamp":\(t0 + 2000),"driveKey":"\(driveC)","productName":"\(prodC)","bsdName":"disk53","serialNumber":"\(driveC)","hardwareFound":true,"smartValid":true,"smartSourceType":1,"mediaErrors":4,"overallSeverity":"CRITICAL","healthScore":45,"issues":[{"code":"MEDIA_ERRORS","severity":"CRITICAL","title":"NVMe Media Errors","detail":"4 errors"},{"code":"USB_LINK_DEGRADED","severity":"WARNING","title":"USB Link Degraded","detail":"480Mbps"}]}
+    """.data(using: .utf8)!
+    let snapC = try! JSONDecoder().decode(DiskHealthSnapshot.self, from: snapCData)
+    var hwC = DiskHardwareMetrics()
+    hwC.found = true
+    hwC.smartValid = true
+    hwC.smartSourceType = 1
+    hwC.mediaErrors = 4
+    var stateC = DiskPersistentState()
+    stateC.dailySummaryEnabled = false
+    stateC.snoozedAlerts["\(driveC):MEDIA_ERRORS"] = t0 + 9000.0
+    var previewStateC = stateC
+    let eligibleC = AlertCoordinator.filterEligibleIssues(snapshot: snapC, rawMetrics: hwC, driveKey: driveC, state: &previewStateC, cooldown: alertCfg.alertCooldownSeconds, nowTs: snapC.timestamp)
+    let groupedC = AlertCoordinator.composeGroupedNotification(driveKey: driveC, eligibleIssues: eligibleC, context: IncidentContext.from(snapshot: snapC))
+    let effSevC = AlertCoordinator.effectiveAlertSeverity(eligibleIssues: eligibleC, grouped: groupedC)
+    assertTrue(effSevC == .warning, "Snoozed CRITICAL + eligible WARNING must produce effectiveAlertSeverity .warning, got \(effSevC)")
+    let tgTitleC = effSevC == .critical ? "\(snapC.productName) CRITICAL HEALTH ALERT" : "\(snapC.productName) HEALTH WARNING"
+    let tgHtmlC = AlertCoordinator.formatTelegramAlertHTML(snapshot: snapC, title: tgTitleC, grouped: groupedC)
+    assertTrue(tgHtmlC.contains("HEALTH WARNING") && !tgHtmlC.contains("CRITICAL HEALTH ALERT"), "Telegram HTML title must reflect eligible WARNING severity")
+    _ = AlertCoordinator.shared.processAlertsAndDigestLocked(snapshot: snapC, rawMetrics: hwC, driveKey: driveC, state: &stateC, config: alertCfg)
+    assertTrue(stateC.getDriveState(key: driveC).lastNotifiedSeverity == HealthSeverity.critical.rawValue, "lastNotifiedSeverity must continue tracking snapshot.overallSeverity for recovery notifications")
+    assertTrue(stateC.lastAlertTimestampByCode["\(driveC):MEDIA_ERRORS"] == nil && stateC.lastAlertTimestampByCode["\(driveC):USB_LINK_DEGRADED"] != nil, "Only eligible WARNING issue should record cooldown")
+    let logTextAfterC = (try? String(contentsOfFile: ConfigManager.shared.logFilePath, encoding: .utf8)) ?? ""
+    if let lineC = logTextAfterC.components(separatedBy: "\n").last(where: { $0.contains(prodC) }) {
+        assertTrue(lineC.contains("HEALTH WARNING") && !lineC.contains("CRITICAL HEALTH ALERT") && lineC.contains("USB_LINK_DEGRADED") && !lineC.contains("MEDIA_ERRORS"), "Alert log for snoozed CRITICAL + eligible WARNING must be WARNING only: \(lineC)")
+    } else {
+        assertTrue(false, "Expected alert log line for \(prodC)")
     }
 
     // Daily digest eligibility behavior must remain unchanged

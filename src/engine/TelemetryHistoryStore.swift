@@ -126,6 +126,7 @@ extension TelemetryHistoryPoint {
     }
 
     var effectiveReadLatencyOpsPerSec: Double? {
+        guard isReadLatencyEligible else { return nil }
         if let rate = readLatencyOpsPerSec {
             return (rate.isFinite && rate >= 0) ? rate : nil
         }
@@ -133,6 +134,7 @@ extension TelemetryHistoryPoint {
     }
 
     var effectiveWriteLatencyOpsPerSec: Double? {
+        guard isWriteLatencyEligible else { return nil }
         if let rate = writeLatencyOpsPerSec {
             return (rate.isFinite && rate >= 0) ? rate : nil
         }
@@ -154,11 +156,21 @@ extension TelemetryHistoryPoint {
     }
 
     static func utcHourBucket(for timestamp: TimeInterval) -> Int64 {
-        Int64(floor(timestamp / 3600.0))
+        guard timestamp.isFinite else { return 0 }
+        let scaled = floor(timestamp / 3600.0)
+        guard scaled.isFinite,
+              scaled >= Double(Int64.min),
+              scaled <= Double(Int64.max - 1024) else { return 0 }
+        return Int64(scaled)
     }
 
     static func utcDayBucket(for timestamp: TimeInterval) -> Int64 {
-        Int64(floor(timestamp / 86_400.0))
+        guard timestamp.isFinite else { return 0 }
+        let scaled = floor(timestamp / 86_400.0)
+        guard scaled.isFinite,
+              scaled >= Double(Int64.min),
+              scaled <= Double(Int64.max - 1024) else { return 0 }
+        return Int64(scaled)
     }
 
     var isProbeFailed: Bool {
@@ -238,8 +250,10 @@ extension TelemetryHistoryPoint {
 
         let readOpsPerSec = Self.computeOpsPerSec(ops: readOps, duration: validDt)
         let writeOpsPerSec = Self.computeOpsPerSec(ops: writeOps, duration: validDt)
-        let readLatEligible = !failed && validDt != nil && (readOps ?? 0) >= Self.minLatencyOps && snapshot.avgReadLatencyMs.isFinite && snapshot.avgReadLatencyMs >= 0
-        let writeLatEligible = !failed && validDt != nil && (writeOps ?? 0) >= Self.minLatencyOps && snapshot.avgWriteLatencyMs.isFinite && snapshot.avgWriteLatencyMs >= 0
+        let readLatValid = snapshot.avgReadLatencyMs.isFinite && snapshot.avgReadLatencyMs >= 0
+        let writeLatValid = snapshot.avgWriteLatencyMs.isFinite && snapshot.avgWriteLatencyMs >= 0
+        let readLatEligible = !failed && validDt != nil && (readOps ?? 0) >= Self.minLatencyOps && readLatValid
+        let writeLatEligible = !failed && validDt != nil && (writeOps ?? 0) >= Self.minLatencyOps && writeLatValid
 
         return TelemetryHistoryPoint(
             timestamp: snapshot.timestamp,
@@ -249,8 +263,8 @@ extension TelemetryHistoryPoint {
             freeBytes: snapshot.freeBytes,
             usedPercent: snapshot.usedPercent,
             totalTerabytesWritten: snapshot.totalTerabytesWritten,
-            avgReadLatencyMs: snapshot.avgReadLatencyMs.isFinite ? snapshot.avgReadLatencyMs : 0.0,
-            avgWriteLatencyMs: snapshot.avgWriteLatencyMs.isFinite ? snapshot.avgWriteLatencyMs : 0.0,
+            avgReadLatencyMs: readLatValid ? snapshot.avgReadLatencyMs : -1.0,
+            avgWriteLatencyMs: writeLatValid ? snapshot.avgWriteLatencyMs : -1.0,
             smartFreshness: smartFresh,
             temperatureValid: tempValid,
             temperatureFromHid: hidTempValid ? true : nil,
@@ -689,6 +703,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
     /// Returns comparable hourly baseline points in the prior 30 days strictly before the UTC hour containing `before`.
     /// Returns `[]` (calibrating) when the archive cache for `key` is still cold; never performs synchronous disk I/O.
     func baselinePoints(for key: String, before: TimeInterval) -> [TelemetryHistoryPoint] {
+        guard before.isFinite else { return [] }
         let currentHourStart = TimeInterval(TelemetryHistoryPoint.utcHourBucket(for: before)) * 3600.0
         let windowStart = currentHourStart - (30.0 * 86_400.0)
 
@@ -697,7 +712,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             lock.unlock()
             return []
         }
-        let copied = cached.filter { $0.timestamp >= windowStart && $0.timestamp < currentHourStart }
+        let copied = cached.filter { $0.timestamp.isFinite && $0.timestamp >= windowStart && $0.timestamp < currentHourStart }
         lock.unlock()
 
         var byHour: [Int64: TelemetryHistoryPoint] = [:]
@@ -867,10 +882,12 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         let rolling7d = computeOlsSlope(windowSeconds: 7 * 86400)
         let rolling30d = computeOlsSlope(windowSeconds: 30 * 86400)
 
-        // Percentiles: p95 of write latency and positive operating temperature
-        let writeLatencies = series.map(\.avgWriteLatencyMs).sorted()
+        // Percentiles: p95 of valid non-negative write latency and positive operating temperature
+        let writeLatencies = series.map(\.avgWriteLatencyMs).filter { $0.isFinite && $0 >= 0 }.sorted()
         let p95Lat: Double = {
-            guard !writeLatencies.isEmpty else { return snapshot.avgWriteLatencyMs }
+            guard !writeLatencies.isEmpty else {
+                return (snapshot.avgWriteLatencyMs.isFinite && snapshot.avgWriteLatencyMs >= 0) ? snapshot.avgWriteLatencyMs : 0.0
+            }
             let idx = min(writeLatencies.count - 1, Int(Double(writeLatencies.count - 1) * 0.95))
             return writeLatencies[idx]
         }()
@@ -951,6 +968,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         var byHour: [Int64: TelemetryHistoryPoint] = [:]
         for lineData in rawLines {
             guard let point = try? decoder.decode(TelemetryHistoryPoint.self, from: lineData),
+                  point.timestamp.isFinite,
                   point.timestamp >= cutoffTs else { continue }
             let bucket = TelemetryHistoryPoint.utcHourBucket(for: point.timestamp)
             if let existing = byHour[bucket] {
@@ -1076,6 +1094,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
 
             for lineData in rawLines {
                 guard let point = try? decoder.decode(TelemetryHistoryPoint.self, from: lineData),
+                      point.timestamp.isFinite,
                       point.timestamp >= cutoffTs else { continue }
                 let bucket = TelemetryHistoryPoint.utcHourBucket(for: point.timestamp)
                 if let existing = byHour[bucket] {

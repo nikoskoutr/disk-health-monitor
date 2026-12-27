@@ -632,7 +632,7 @@ struct WearForecast: Codable, Sendable, Equatable {
             if roundedMonths >= 12 {
                 let years = max(1, Int((days / 365.25).rounded()))
                 if years >= 10 {
-                    return "> 10 Years"
+                    return "~10 Years"
                 }
                 return years == 1 ? "~1 Year" : "~\(years) Years"
             }
@@ -645,6 +645,19 @@ struct WearForecast: Codable, Sendable, Equatable {
 
     var evidenceLabel: String {
         "\(evidenceDays) day\(evidenceDays == 1 ? "" : "s")"
+    }
+
+    var evidenceSummary: String {
+        switch status {
+        case .unavailable:
+            return "Unsupported bus"
+        case .calibrating:
+            return "\(evidenceLabel) evidence"
+        case .depleted:
+            return evidenceDays > 0 ? "\(evidenceLabel) evidence" : "Wear limit reached"
+        case .estimated:
+            return "\(confidence.displayLabel) • \(evidenceLabel)"
+        }
     }
 
     var qualifiedDisplaySummary: String {

@@ -457,67 +457,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
                 return makeResponse(status: "503 Service Unavailable", contentType: "application/json; charset=utf-8", body: "{\"error\":\"telemetry_unavailable\"}\n", isHead: isHead)
             }
             if ConfigManager.shared.currentConfig.redactSerialsInExternalAlerts {
-                let redactedDisks = snap.disks.map { d -> DiskHealthSnapshot in
-                    var copy = d
-                    if !copy.serialNumber.isEmpty {
-                        copy = DiskHealthSnapshot(
-                            timestamp: d.timestamp, formattedTime: d.formattedTime, formattedShortTime: d.formattedShortTime,
-                            overallSeverity: d.overallSeverity, healthScore: d.healthScore, issues: d.issues,
-                            hardwareFound: d.hardwareFound, vendorName: d.vendorName, productName: d.productName,
-                            productRevision: d.productRevision, bsdName: d.bsdName,
-                            serialNumber: "[REDACTED]", usbSerialNumber: "[REDACTED]",
-                            interconnectType: d.interconnectType, protocolType: d.protocolType,
-                            isInternal: d.isInternal, isRemovable: d.isRemovable,
-                            linkSpeedBps: d.linkSpeedBps, linkSpeedFormatted: d.linkSpeedFormatted,
-                            isMounted: d.isMounted, mountPoint: d.mountPoint, filesystemType: d.filesystemType,
-                            isReadOnly: d.isReadOnly, totalBytes: d.totalBytes, freeBytes: d.freeBytes,
-                            purgeableBytes: d.purgeableBytes, usedBytes: d.usedBytes, usedPercent: d.usedPercent,
-                            subpathsStatus: d.subpathsStatus, canaryOk: d.canaryOk, canaryLatencyMs: d.canaryLatencyMs,
-                            canaryError: d.canaryError, smartValid: d.smartValid, criticalWarning: d.criticalWarning,
-                            temperatureCelsius: d.temperatureCelsius, temperatureKelvin: d.temperatureKelvin,
-                            peakTemperatureCelsius: d.peakTemperatureCelsius, availableSpare: d.availableSpare,
-                            availableSpareThreshold: d.availableSpareThreshold, percentageUsed: d.percentageUsed,
-                            lifeRemainingPercent: d.lifeRemainingPercent, dataUnitsRead: d.dataUnitsRead,
-                            dataUnitsWritten: d.dataUnitsWritten, totalTerabytesRead: d.totalTerabytesRead,
-                            totalTerabytesWritten: d.totalTerabytesWritten, hostReadCommands: d.hostReadCommands,
-                            hostWriteCommands: d.hostWriteCommands, controllerBusyTime: d.controllerBusyTime,
-                            powerCycles: d.powerCycles, powerOnHours: d.powerOnHours, unsafeShutdowns: d.unsafeShutdowns,
-                            mediaErrors: d.mediaErrors, errorInfoLogEntries: d.errorInfoLogEntries,
-                            statsValid: d.statsValid, sessionBytesRead: d.sessionBytesRead,
-                            sessionBytesWritten: d.sessionBytesWritten, operationsRead: d.operationsRead,
-                            operationsWritten: d.operationsWritten, errorsRead: d.errorsRead,
-                            errorsWritten: d.errorsWritten, retriesRead: d.retriesRead, retriesWritten: d.retriesWritten,
-                            avgReadLatencyMs: d.avgReadLatencyMs, avgWriteLatencyMs: d.avgWriteLatencyMs,
-                            readThroughputMBps: d.readThroughputMBps, writeThroughputMBps: d.writeThroughputMBps,
-                            lastVerifyResult: d.lastVerifyResult, lastVerifyOk: d.lastVerifyOk,
-                            customDriveKey: d.bsdName.isEmpty ? "redacted" : d.bsdName,
-                            usbCurrentAvailableMa: d.usbCurrentAvailableMa, usbCurrentRequiredMa: d.usbCurrentRequiredMa,
-                            linkWidthLanes: d.linkWidthLanes, smartSourceType: d.smartSourceType,
-                            smartFreshness: d.smartFreshness, smartAgeSeconds: d.smartAgeSeconds,
-                            isControllerUnresponsive: d.isControllerUnresponsive, busErrorCount: d.busErrorCount,
-                            busResetCount: d.busResetCount, damagedExtents: d.damagedExtents,
-                            apfsContainer: d.apfsContainer, rolling7dTerabytesWrittenPerDay: d.rolling7dTerabytesWrittenPerDay,
-                            rolling30dTerabytesWrittenPerDay: d.rolling30dTerabytesWrittenPerDay,
-                            p95WriteLatencyMs: d.p95WriteLatencyMs, p95TemperatureCelsius: d.p95TemperatureCelsius
-                        )
-                        copy.temperatureValid = d.temperatureValid
-                        copy.isRotational = d.isRotational
-                        copy.canaryStatus = d.canaryStatus
-                    }
-                    return copy
-                }
-                snap = MultiDiskHealthSnapshot(
-                    timestamp: snap.timestamp,
-                    formattedTime: snap.formattedTime,
-                    formattedShortTime: snap.formattedShortTime,
-                    overallSeverity: snap.overallSeverity,
-                    worstHealthScore: snap.worstHealthScore,
-                    averageHealthScore: snap.averageHealthScore,
-                    totalIssuesCount: snap.totalIssuesCount,
-                    disks: redactedDisks,
-                    fleetIssues: snap.fleetIssues,
-                    timeMachineStatus: snap.timeMachineStatus
-                )
+                snap = Self.redactMultiSnapshotForStatusJSON(snap)
             }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -547,6 +487,169 @@ public final class OpenMetricsServer: @unchecked Sendable {
         default:
             return makeResponse(status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: "Not Found\n", isHead: isHead)
         }
+    }
+
+    static func redactMultiSnapshotForStatusJSON(_ snap: MultiDiskHealthSnapshot) -> MultiDiskHealthSnapshot {
+        var fleetSecrets: Set<String> = []
+
+        func replaceTokens(_ text: String, tokens: [String], replacement: String) -> String {
+            var out = text
+            for token in tokens {
+                if !token.isEmpty {
+                    out = out.replacingOccurrences(of: token, with: replacement)
+                }
+            }
+            return out
+        }
+
+        let redactedDisks = snap.disks.map { d -> DiskHealthSnapshot in
+            let rawSerials = Array(Set([d.serialNumber, d.usbSerialNumber].filter { !$0.isEmpty })).sorted { $0.count > $1.count }
+            guard !rawSerials.isEmpty else { return d }
+
+            let redactedKey = d.bsdName.isEmpty ? "redacted" : d.bsdName
+            var textTokens = Set(rawSerials)
+            if !d.driveKey.isEmpty && d.driveKey != redactedKey && d.driveKey != d.bsdName && !d.driveKey.hasPrefix("session:") {
+                textTokens.insert(d.driveKey)
+            }
+            fleetSecrets.formUnion(textTokens)
+            let sortedTextTokens = textTokens.sorted { $0.count > $1.count }
+            let prefixTokens = Array(Set([d.driveKey, d.serialNumber, d.usbSerialNumber].filter { !$0.isEmpty })).sorted { $0.count > $1.count }
+
+            func redactId(_ value: String) -> String {
+                for prefix in prefixTokens {
+                    if value == prefix {
+                        return redactedKey
+                    }
+                    if value.hasPrefix("\(prefix):") {
+                        let tail = String(value.dropFirst(prefix.count + 1))
+                        return "\(redactedKey):\(replaceTokens(tail, tokens: sortedTextTokens, replacement: "[REDACTED]"))"
+                    }
+                }
+                return replaceTokens(value, tokens: sortedTextTokens, replacement: "[REDACTED]")
+            }
+
+            func redactText(_ value: String) -> String {
+                replaceTokens(value, tokens: sortedTextTokens, replacement: "[REDACTED]")
+            }
+
+            let redactedIssues = d.issues.map { issue in
+                HealthIssue(
+                    code: issue.code,
+                    severity: issue.severity,
+                    title: redactText(issue.title),
+                    detail: redactText(issue.detail)
+                )
+            }
+            let redactedIncidents = d.incidents?.map { inc in
+                DriveIncident(
+                    id: redactId(inc.id),
+                    driveKey: redactedKey,
+                    category: inc.category,
+                    severity: inc.severity,
+                    codes: inc.codes,
+                    title: redactText(inc.title),
+                    summary: redactText(inc.summary),
+                    suggestions: inc.suggestions.map(redactText)
+                )
+            }
+            let redactedAdvice = d.advice?.map { adv in
+                DriveAdvice(
+                    id: redactId(adv.id),
+                    priority: adv.priority,
+                    action: adv.action,
+                    title: redactText(adv.title),
+                    reason: redactText(adv.reason),
+                    evidence: redactText(adv.evidence),
+                    uncertainty: redactText(adv.uncertainty),
+                    sourceCodes: adv.sourceCodes,
+                    confidence: adv.confidence,
+                    coverage: adv.coverage,
+                    backupEvidence: adv.backupEvidence.map { be in
+                        BackupEvidence(
+                            hostState: be.hostState,
+                            coverage: be.coverage,
+                            latestBackupTimestamp: be.latestBackupTimestamp,
+                            ageHours: be.ageHours,
+                            isExternalTarget: be.isExternalTarget,
+                            summary: redactText(be.summary)
+                        )
+                    },
+                    showsMissingSMART: adv.showsMissingSMART
+                )
+            }
+
+            var copy = DiskHealthSnapshot(
+                timestamp: d.timestamp, formattedTime: d.formattedTime, formattedShortTime: d.formattedShortTime,
+                overallSeverity: d.overallSeverity, healthScore: d.healthScore, issues: redactedIssues,
+                hardwareFound: d.hardwareFound, vendorName: d.vendorName, productName: d.productName,
+                productRevision: d.productRevision, bsdName: d.bsdName,
+                serialNumber: "[REDACTED]", usbSerialNumber: "[REDACTED]",
+                interconnectType: d.interconnectType, protocolType: d.protocolType,
+                isInternal: d.isInternal, isRemovable: d.isRemovable,
+                linkSpeedBps: d.linkSpeedBps, linkSpeedFormatted: d.linkSpeedFormatted,
+                isMounted: d.isMounted, mountPoint: d.mountPoint, filesystemType: d.filesystemType,
+                isReadOnly: d.isReadOnly, totalBytes: d.totalBytes, freeBytes: d.freeBytes,
+                purgeableBytes: d.purgeableBytes, usedBytes: d.usedBytes, usedPercent: d.usedPercent,
+                subpathsStatus: d.subpathsStatus, canaryOk: d.canaryOk, canaryLatencyMs: d.canaryLatencyMs,
+                canaryError: d.canaryError, smartValid: d.smartValid, criticalWarning: d.criticalWarning,
+                temperatureCelsius: d.temperatureCelsius, temperatureKelvin: d.temperatureKelvin,
+                peakTemperatureCelsius: d.peakTemperatureCelsius, availableSpare: d.availableSpare,
+                availableSpareThreshold: d.availableSpareThreshold, percentageUsed: d.percentageUsed,
+                lifeRemainingPercent: d.lifeRemainingPercent, dataUnitsRead: d.dataUnitsRead,
+                dataUnitsWritten: d.dataUnitsWritten, totalTerabytesRead: d.totalTerabytesRead,
+                totalTerabytesWritten: d.totalTerabytesWritten, hostReadCommands: d.hostReadCommands,
+                hostWriteCommands: d.hostWriteCommands, controllerBusyTime: d.controllerBusyTime,
+                powerCycles: d.powerCycles, powerOnHours: d.powerOnHours, unsafeShutdowns: d.unsafeShutdowns,
+                mediaErrors: d.mediaErrors, errorInfoLogEntries: d.errorInfoLogEntries,
+                statsValid: d.statsValid, sessionBytesRead: d.sessionBytesRead,
+                sessionBytesWritten: d.sessionBytesWritten, operationsRead: d.operationsRead,
+                operationsWritten: d.operationsWritten, errorsRead: d.errorsRead,
+                errorsWritten: d.errorsWritten, retriesRead: d.retriesRead, retriesWritten: d.retriesWritten,
+                avgReadLatencyMs: d.avgReadLatencyMs, avgWriteLatencyMs: d.avgWriteLatencyMs,
+                readThroughputMBps: d.readThroughputMBps, writeThroughputMBps: d.writeThroughputMBps,
+                lastVerifyResult: d.lastVerifyResult, lastVerifyOk: d.lastVerifyOk,
+                customDriveKey: redactedKey,
+                usbCurrentAvailableMa: d.usbCurrentAvailableMa, usbCurrentRequiredMa: d.usbCurrentRequiredMa,
+                linkWidthLanes: d.linkWidthLanes, smartSourceType: d.smartSourceType,
+                smartFreshness: d.smartFreshness, smartAgeSeconds: d.smartAgeSeconds,
+                isControllerUnresponsive: d.isControllerUnresponsive, busErrorCount: d.busErrorCount,
+                busResetCount: d.busResetCount, damagedExtents: d.damagedExtents,
+                apfsContainer: d.apfsContainer, rolling7dTerabytesWrittenPerDay: d.rolling7dTerabytesWrittenPerDay,
+                rolling30dTerabytesWrittenPerDay: d.rolling30dTerabytesWrittenPerDay,
+                p95WriteLatencyMs: d.p95WriteLatencyMs, p95TemperatureCelsius: d.p95TemperatureCelsius,
+                trendAssessment: d.trendAssessment,
+                wearForecast: d.wearForecast,
+                incidents: redactedIncidents,
+                advice: redactedAdvice
+            )
+            copy.temperatureValid = d.temperatureValid
+            copy.isRotational = d.isRotational
+            copy.canaryStatus = d.canaryStatus
+            return copy
+        }
+
+        let sortedFleetSecrets = fleetSecrets.sorted { $0.count > $1.count }
+        let redactedFleetIssues = sortedFleetSecrets.isEmpty ? snap.fleetIssues : snap.fleetIssues.map { issue in
+            HealthIssue(
+                code: issue.code,
+                severity: issue.severity,
+                title: replaceTokens(issue.title, tokens: sortedFleetSecrets, replacement: "[REDACTED]"),
+                detail: replaceTokens(issue.detail, tokens: sortedFleetSecrets, replacement: "[REDACTED]")
+            )
+        }
+
+        return MultiDiskHealthSnapshot(
+            timestamp: snap.timestamp,
+            formattedTime: snap.formattedTime,
+            formattedShortTime: snap.formattedShortTime,
+            overallSeverity: snap.overallSeverity,
+            worstHealthScore: snap.worstHealthScore,
+            averageHealthScore: snap.averageHealthScore,
+            totalIssuesCount: snap.totalIssuesCount,
+            disks: redactedDisks,
+            fleetIssues: redactedFleetIssues,
+            timeMachineStatus: snap.timeMachineStatus
+        )
     }
 
     private func makeResponse(
@@ -787,7 +890,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
 
     private func labels(for drive: DiskHealthSnapshot) -> String {
         let redact = ConfigManager.shared.currentConfig.redactSerialsInExternalAlerts
-        let key = sanitize(redact && !drive.bsdName.isEmpty ? drive.bsdName : drive.driveKey)
+        let key = sanitize(redact ? (drive.bsdName.isEmpty ? "redacted" : drive.bsdName) : drive.driveKey)
         let bsd = sanitize(drive.bsdName)
         let model = sanitize(drive.productName)
         let mount = sanitize(drive.mountPoint)

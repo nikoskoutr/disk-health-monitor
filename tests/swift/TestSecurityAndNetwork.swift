@@ -565,7 +565,177 @@ func runSecurityAndNetworkTests() {
             assertTrue(okMetrics.contains("disk_is_quarantined"), "Metrics must include disk_is_quarantined")
             assertTrue(okMetrics.contains("disk_damaged_extents_count"), "Metrics must include disk_damaged_extents_count")
 
-            print("  [OK] M4-2 OpenMetrics Hardening (77a-77d) verified")
+            // 77e. /status.json redaction preserves v3.8 fields while stripping raw serials and driveKey
+            let trendMetric = MetricTrendResult(
+                metric: .temperature,
+                status: .degrading,
+                confidence: .limited,
+                baselineSampleCount: 30,
+                baselineDayCount: 5,
+                workloadBand: nil,
+                median: 35.0,
+                mad: 2.0,
+                threshold: 43.0,
+                recentValues: [44.0, 45.0, 46.0],
+                detail: "3 consecutive hours above threshold"
+            )
+            let stableMetric = MetricTrendResult(
+                metric: .readLatency,
+                status: .stable,
+                confidence: .limited,
+                baselineSampleCount: 30,
+                baselineDayCount: 5,
+                workloadBand: "100-999 ops/s",
+                median: 1.0,
+                mad: 0.2,
+                threshold: 6.0,
+                recentValues: [1.1, 1.0, 1.2],
+                detail: "Within baseline"
+            )
+            let trendFixture = TrendAssessment(
+                temperature: trendMetric,
+                readLatency: stableMetric,
+                writeLatency: stableMetric,
+                readThroughput: stableMetric,
+                writeThroughput: stableMetric
+            )
+            let wearFixture = WearForecast(
+                status: .estimated,
+                daysRemaining: 1200.0,
+                evidenceDays: 14,
+                percentagePointDelta: 3.0,
+                dailyWearSlopePercent: 0.08,
+                confidence: .limited
+            )
+            let rawSerial77 = "SN_SECRET_77E_999"
+            let rawUsbSerial77 = "USB_SECRET_77E_888"
+            let incFixture = DriveIncident(
+                id: "\(rawSerial77):media",
+                driveKey: rawSerial77,
+                category: .media,
+                severity: .critical,
+                codes: ["MEDIA_ERRORS"],
+                title: "Media issue \(rawSerial77)",
+                summary: "Possible media degradation on \(rawUsbSerial77)",
+                suggestions: ["Back up data from \(rawSerial77)"]
+            )
+            let advFixture = DriveAdvice(
+                id: "\(rawSerial77):verifyBackup:MEDIA_ERRORS",
+                priority: .urgent,
+                action: .verifyBackup,
+                title: "Verify backup for \(rawSerial77)",
+                reason: "Detected on \(rawUsbSerial77)",
+                evidence: "MEDIA_ERRORS on \(rawSerial77)",
+                uncertainty: "Per-drive backup coverage unknown",
+                sourceCodes: ["MEDIA_ERRORS"],
+                confidence: .high,
+                coverage: .unknown,
+                backupEvidence: BackupEvidence(
+                    hostState: .unknown,
+                    coverage: .unknown,
+                    latestBackupTimestamp: nil,
+                    ageHours: nil,
+                    isExternalTarget: false,
+                    summary: "Status unavailable for \(rawSerial77)"
+                ),
+                showsMissingSMART: false
+            )
+            let rawDisk77 = DiskHealthSnapshot(
+                timestamp: 1_750_000_000.0,
+                formattedTime: "2025-06-15 00:00:00 UTC",
+                formattedShortTime: "00:00",
+                overallSeverity: .critical,
+                healthScore: 40,
+                issues: [HealthIssue(code: "MEDIA_ERRORS", severity: .critical, title: "Media Errors", detail: "3 errors on \(rawSerial77)")],
+                hardwareFound: true,
+                vendorName: "TestVendor",
+                productName: "TestNVMe",
+                productRevision: "1.0",
+                bsdName: "disk77",
+                serialNumber: rawSerial77,
+                usbSerialNumber: rawUsbSerial77,
+                interconnectType: "NVMe",
+                protocolType: "NVMe",
+                isInternal: true,
+                isRemovable: false,
+                linkSpeedBps: 0,
+                linkSpeedFormatted: "N/A",
+                isMounted: true,
+                mountPoint: "/",
+                filesystemType: "apfs",
+                isReadOnly: false,
+                totalBytes: 1_000_000_000_000,
+                freeBytes: 500_000_000_000,
+                usedBytes: 500_000_000_000,
+                usedPercent: 50.0,
+                subpathsStatus: [:],
+                canaryOk: true,
+                canaryLatencyMs: 1.0,
+                canaryError: "",
+                smartValid: true,
+                criticalWarning: 0,
+                temperatureCelsius: 45,
+                peakTemperatureCelsius: 55,
+                availableSpare: 100,
+                availableSpareThreshold: 10,
+                percentageUsed: 5,
+                lifeRemainingPercent: 95,
+                totalTerabytesRead: 10.0,
+                totalTerabytesWritten: 20.0,
+                powerCycles: 10,
+                powerOnHours: 100,
+                unsafeShutdowns: 0,
+                mediaErrors: 3,
+                errorInfoLogEntries: 0,
+                statsValid: true,
+                sessionBytesRead: 0,
+                sessionBytesWritten: 0,
+                operationsRead: 0,
+                operationsWritten: 0,
+                errorsRead: 0,
+                errorsWritten: 0,
+                retriesRead: 0,
+                retriesWritten: 0,
+                avgReadLatencyMs: 0.5,
+                avgWriteLatencyMs: 0.6,
+                readThroughputMBps: 100.0,
+                writeThroughputMBps: 100.0,
+                lastVerifyResult: "OK",
+                lastVerifyOk: true,
+                customDriveKey: rawSerial77,
+                smartSourceType: 1,
+                smartFreshness: .live,
+                smartAgeSeconds: 1.0,
+                trendAssessment: trendFixture,
+                wearForecast: wearFixture,
+                incidents: [incFixture],
+                advice: [advFixture]
+            )
+            let multiFixture = MultiDiskHealthSnapshot(
+                timestamp: 1_750_000_000.0,
+                formattedTime: "2025-06-15 00:00:00 UTC",
+                formattedShortTime: "00:00",
+                overallSeverity: .critical,
+                worstHealthScore: 40,
+                averageHealthScore: 40,
+                totalIssuesCount: 1,
+                disks: [rawDisk77],
+                fleetIssues: [HealthIssue(code: "TM_BACKUP_STALE", severity: .critical, title: "Backup stale", detail: "At-risk drive \(rawSerial77)")]
+            )
+            let redactedMulti = OpenMetricsServer.redactMultiSnapshotForStatusJSON(multiFixture)
+            guard let redactedDisk = redactedMulti.disks.first,
+                  let encodedRedacted = try? JSONEncoder().encode(redactedMulti),
+                  let redactedJson = String(data: encodedRedacted, encoding: .utf8) else {
+                assertTrue(false, "Redacted /status.json snapshot must encode cleanly")
+                return
+            }
+            assertTrue(redactedDisk.trendAssessment == trendFixture, "Redacted /status.json must preserve trendAssessment")
+            assertTrue(redactedDisk.wearForecast == wearFixture, "Redacted /status.json must preserve wearForecast")
+            assertTrue(redactedDisk.incidents?.count == 1 && redactedDisk.incidents?[0].id == "disk77:media" && redactedDisk.incidents?[0].driveKey == "disk77", "Redacted /status.json must preserve incidents with redacted id and driveKey")
+            assertTrue(redactedDisk.advice?.count == 1 && redactedDisk.advice?[0].id == "disk77:verifyBackup:MEDIA_ERRORS", "Redacted /status.json must preserve advice with redacted id")
+            assertTrue(!redactedJson.contains(rawSerial77) && !redactedJson.contains(rawUsbSerial77), "Redacted /status.json JSON must never contain raw serial numbers")
+
+            print("  [OK] M4-2 OpenMetrics Hardening (77a-77e) verified")
         }
 
 

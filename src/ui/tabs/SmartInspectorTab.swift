@@ -71,7 +71,9 @@ struct SmartInspectorTab: View {
                             MetricStatPill(title: "HEALTH SCORE", value: "\(snap.healthScore) / 100 (\(snap.overallSeverity.rawValue))", color: snap.overallSeverity.statusColor)
                         }
                         Text(wf.status == .unavailable
-                            ? "Wear Forecast: Unavailable (native NVMe wear counter unsupported on this bus)"
+                            ? (snap.smartValid && snap.smartSourceType != 1
+                                ? "Wear Forecast: Unavailable (native NVMe wear counter unsupported on this bus)"
+                                : "Wear Forecast: Unavailable (SMART unavailable or controller unresponsive)")
                             : "Wear Forecast Evidence: \(wf.evidenceLabel) • Confidence: \(wf.confidence.displayLabel)")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)

@@ -158,6 +158,19 @@ final class AlertCoordinator: @unchecked Sendable {
         return (incidents, bodyLines.joined(separator: "\n"), htmlLines.joined(separator: "\n"), logSummary)
     }
 
+    /// Computes the highest severity across eligible (post-snooze/ack/cooldown) incidents or issues.
+    static func effectiveAlertSeverity(
+        eligibleIssues: [HealthIssue],
+        grouped: (incidents: [DriveIncident], body: String, htmlSection: String, logSummary: String)
+    ) -> HealthSeverity {
+        if let topIncident = grouped.incidents.first {
+            return topIncident.severity
+        }
+        return eligibleIssues.reduce(HealthSeverity.healthy) { acc, issue in
+            issue.severity.rank > acc.rank ? issue.severity : acc
+        }
+    }
+
     /// Formats Telegram alert HTML using only grouped eligible incidents while leaving raw `snapshot.issues` intact.
     static func formatTelegramAlertHTML(
         snapshot: DiskHealthSnapshot,
@@ -217,20 +230,21 @@ final class AlertCoordinator: @unchecked Sendable {
         }
 
         if shouldSendAlert {
-            let alertTitle = snapshot.overallSeverity == .critical
-                ? "\(snapshot.productName) CRITICAL HEALTH ALERT"
-                : "\(snapshot.productName) HEALTH WARNING"
-
             let grouped = Self.composeGroupedNotification(
                 driveKey: driveKey,
                 eligibleIssues: eligibleIssues,
                 context: IncidentContext.from(snapshot: snapshot)
             )
+            let eligibleSeverity = Self.effectiveAlertSeverity(eligibleIssues: eligibleIssues, grouped: grouped)
+            let isEligibleCritical = (eligibleSeverity == .critical)
+            let alertTitle = isEligibleCritical
+                ? "\(snapshot.productName) CRITICAL HEALTH ALERT"
+                : "\(snapshot.productName) HEALTH WARNING"
             let primaryIssueCode = grouped.incidents.first?.codes.first ?? eligibleIssues.first?.code ?? "HEALTH_ALERT"
 
             ConfigManager.shared.log("Alert triggered: \(alertTitle) — \(grouped.logSummary)")
 
-            if cfg.enableCriticalSoundAlert && snapshot.overallSeverity == .critical && MacOSNotifier.hasValidAppBundle {
+            if cfg.enableCriticalSoundAlert && isEligibleCritical && MacOSNotifier.hasValidAppBundle {
                 DispatchQueue.main.async {
                     NSSound.beep()
                 }
@@ -240,10 +254,10 @@ final class AlertCoordinator: @unchecked Sendable {
                 group.enter()
                 MacOSNotifier.shared.postNotification(
                     title: alertTitle,
-                    subtitle: "Score: \(snapshot.healthScore)/100 (\(snapshot.overallSeverity.rawValue))",
+                    subtitle: "Score: \(snapshot.healthScore)/100 (\(eligibleSeverity.rawValue))",
                     body: grouped.body,
                     identifier: "disk-health-alert-\(driveKey)",
-                    isCritical: snapshot.overallSeverity == .critical,
+                    isCritical: isEligibleCritical,
                     playSound: true,
                     driveKey: driveKey,
                     issueCode: primaryIssueCode

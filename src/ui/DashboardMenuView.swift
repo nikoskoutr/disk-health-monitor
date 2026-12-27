@@ -169,7 +169,7 @@ struct DashboardMenuView: View {
                         icon: "bolt.heart.fill",
                         title: "SSD LIFESPAN",
                         value: snap.smartValid ? "\(snap.lifeRemainingPercent)% Left" : "N/A",
-                        subtitle: snap.smartValid ? "Est: \(snap.estimatedRemainingLifeFormatted) • Spare: \(snap.availableSpare)%" : "No SMART",
+                        subtitle: snap.smartValid ? "Est: \(snap.effectiveWearForecast.formattedEstimate) • Spare: \(snap.availableSpare)%" : "No SMART",
                         tint: .blue,
                         progress: snap.smartValid ? min(1.0, max(0.0, Double(snap.lifeRemainingPercent) / 100.0)) : nil,
                         progressColor: snap.lifeRemainingPercent < 20 ? .red : (snap.lifeRemainingPercent < 50 ? .orange : .blue)

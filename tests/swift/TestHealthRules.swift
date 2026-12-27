@@ -3600,7 +3600,7 @@ func runHealthRulesTests() {
         TelemetryHistoryStore.shared.clearAll(persistToDisk: false)
         let preloadDone = DispatchSemaphore(value: 0)
         TelemetryHistoryStore.shared.preloadArchivesAsync(driveKeys: [trendKey]) { preloadDone.signal() }
-        _ = preloadDone.wait(timeout: .now() + 5.0)
+        assertTrue(preloadDone.wait(timeout: .now() + 5.0) == .success, "Archive preload must complete within 5s timeout")
         var warm44Hw = hotHw
         warm44Hw.temperatureCelsius = 44
         mock82.allDevices = [warm44Hw]
@@ -3664,6 +3664,39 @@ func runHealthRulesTests() {
         )
         assertTrue(mixedTrend.readLatency.status == .degrading && mixedTrend.readLatency.baselineSampleCount == 24 && mixedTrend.readLatency.workloadBand == "100-999 ops/s", "Merged 10s+300s hour must remain in 100-999 ops/s read latency band (no 30x skew), got \(mixedTrend.readLatency)")
         assertTrue(mixedTrend.readThroughput.status == .degrading && mixedTrend.readThroughput.baselineSampleCount == 24 && mixedTrend.readThroughput.workloadBand == "100-999 ops/s", "Merged 10s+300s hour must remain in 100-999 ops/s read throughput band (no 30x skew), got \(mixedTrend.readThroughput)")
+
+        // Final review wave: WearForecast boundary (~10 Years vs > 10 Years) & TelemetryHistoryStore non-finite/negative guards
+        let near10Yr = WearForecast(status: .estimated, daysRemaining: 3500.0, evidenceDays: 25, percentagePointDelta: 3.0, dailyWearSlopePercent: 0.02, confidence: .high)
+        let over10Yr = WearForecast(status: .estimated, daysRemaining: 3650.0, evidenceDays: 25, percentagePointDelta: 3.0, dailyWearSlopePercent: 0.02, confidence: .high)
+        assertTrue(near10Yr.formattedEstimate == "~10 Years", "3500 days must format as '~10 Years', got \(near10Yr.formattedEstimate)")
+        assertTrue(over10Yr.formattedEstimate == "> 10 Years", "3650 days must format as '> 10 Years', got \(over10Yr.formattedEstimate)")
+        assertTrue(TelemetryHistoryPoint.utcHourBucket(for: .nan) == 0 && TelemetryHistoryPoint.utcHourBucket(for: .infinity) == 0, "utcHourBucket must guard non-finite timestamps")
+        assertTrue(TelemetryHistoryPoint.utcDayBucket(for: .nan) == 0 && TelemetryHistoryPoint.utcDayBucket(for: -.infinity) == 0, "utcDayBucket must guard non-finite timestamps")
+        assertTrue(TelemetryHistoryStore.shared.baselinePoints(for: trendKey, before: .nan).isEmpty, "baselinePoints must return empty on non-finite cutoff")
+        let nonFiniteLatSnap = DiskHealthSnapshot(
+            timestamp: baseDayStart + 61.0 * 3600.0,
+            formattedTime: "", formattedShortTime: "",
+            overallSeverity: .healthy, healthScore: 100, issues: [],
+            hardwareFound: true, vendorName: "", productName: "LatTest", productRevision: "", bsdName: "disk83",
+            serialNumber: "LAT83", usbSerialNumber: "LAT83", interconnectType: "NVMe", protocolType: "NVMe",
+            isInternal: true, isRemovable: false, linkSpeedBps: 0, linkSpeedFormatted: "",
+            isMounted: true, mountPoint: "/", filesystemType: "apfs", isReadOnly: false,
+            totalBytes: 100, freeBytes: 50, usedBytes: 50, usedPercent: 50.0, subpathsStatus: [:],
+            canaryOk: true, canaryLatencyMs: 0, canaryError: "", smartValid: true, criticalWarning: 0,
+            temperatureCelsius: 40, peakTemperatureCelsius: 40, availableSpare: 100, availableSpareThreshold: 10,
+            percentageUsed: 1, lifeRemainingPercent: 99, totalTerabytesRead: 1, totalTerabytesWritten: 1,
+            powerCycles: 1, powerOnHours: 10, unsafeShutdowns: 0, mediaErrors: 0, errorInfoLogEntries: 0,
+            statsValid: true, sessionBytesRead: 0, sessionBytesWritten: 0, operationsRead: 0, operationsWritten: 0,
+            errorsRead: 0, errorsWritten: 0, retriesRead: 0, retriesWritten: 0,
+            avgReadLatencyMs: .nan, avgWriteLatencyMs: -1.0,
+            readThroughputMBps: 10, writeThroughputMBps: 10, lastVerifyResult: "", lastVerifyOk: true,
+            smartSourceType: 1, smartFreshness: .live
+        )
+        let badLatMeta = TelemetrySampleMetadata(intervalDurationSeconds: 10.0, intervalReadOps: 500, intervalWriteOps: 500, readThroughputValid: true, writeThroughputValid: true, sessionId: "s-lat", wearSupported: true, probeFailed: false, hidTemperatureValid: false)
+        let badLatPt = TelemetryHistoryPoint.from(snapshot: nonFiniteLatSnap, metadata: badLatMeta)
+        assertTrue(!badLatPt.isReadLatencyEligible && !badLatPt.isWriteLatencyEligible, "Non-finite and negative latency must not be eligible")
+        assertTrue(badLatPt.readLatencyOpsPerSec == nil && badLatPt.writeLatencyOpsPerSec == nil, "Non-finite/negative latency must nil stored ops/sec")
+        assertTrue(badLatPt.effectiveReadLatencyOpsPerSec == nil && badLatPt.effectiveWriteLatencyOpsPerSec == nil, "Non-finite/negative latency must nil effective ops/sec")
 
         print("  [OK] Sustained change detection verified")
     }
