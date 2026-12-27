@@ -41,3 +41,4 @@ logs/
 
 # Local Agent Sessions & Scratchpads
 .agents/
+.worktrees/
