@@ -3,6 +3,7 @@ import Darwin
 import AppKit
 
 func runHealthRulesTests() {
+    testReplugDuringDiscovery()
     let cfgMgr = ConfigManager.shared
     let monitor = DiskHealthMonitor.shared
     let normalSnap = makeSharedNormalSnap()
@@ -3702,4 +3703,45 @@ func runHealthRulesTests() {
     }
     testSustainedShift()
 
+}
+
+private func testReplugDuringDiscovery() {
+    let monitor = DiskArbitrationMonitor.shared
+    monitor.invalidateInventory()
+    defer { monitor.invalidateInventory() }
+    func disk(_ bsd: String, errors: UInt32) -> DiskHardwareMetrics {
+        var hw = DiskHardwareMetrics()
+        hw.found = true
+        hw.busErrorCount = errors
+        copyStringToTuple(bsd, &hw.bsdName)
+        copyStringToTuple("stable-serial", &hw.serialNumber)
+        return hw
+    }
+    var mountReads = 0
+    func mounts() -> [MountedVolumeInfo] {
+        mountReads += 1
+        return []
+    }
+    let stale = monitor.discover(now: 0, devices: {
+        monitor.invalidateInventory()
+        _ = monitor.discover(now: 1, devices: { [disk("disk8", errors: 1)] }, mounts: mounts)
+        return [disk("disk6", errors: 0)]
+    }, mounts: mounts)
+    assertTrue(stale == nil && monitor.menuInventory?.devices.first?.bsd == "disk8",
+               "An old enumeration cannot overwrite the replugged device")
+    let fresh = monitor.discover(now: 300, devices: { [disk("disk8", errors: 2)] }, mounts: mounts)
+    assertTrue(fresh?.first?.busErrorCount == 2 && mountReads == 1,
+               "Read live counters without rediscovering mounts")
+    _ = monitor.discover(now: 301, devices: { [disk("disk8", errors: 3)] }, mounts: mounts)
+    assertTrue(mountReads == 2, "Reconcile missed mount events after 300 seconds")
+    _ = monitor.discover(now: 302, devices: { [disk("disk9", errors: 4)] }, mounts: mounts)
+    assertTrue(mountReads == 3 && monitor.menuInventory?.devices.first?.bsd == "disk9",
+               "Live identity changes invalidate the menu immediately")
+    let aborted = monitor.discover(now: 602, devices: { [disk("disk9", errors: 5)] }, mounts: {
+        monitor.invalidateInventory()
+        return [MountedVolumeInfo(path: "/Volumes/Old", displayName: "Old")]
+    })
+    assertTrue(aborted == nil && monitor.menuInventory == nil, "Drop mounts invalidated during lookup")
+    monitor.start()
+    monitor.stop()
 }

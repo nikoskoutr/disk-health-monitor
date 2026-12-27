@@ -979,6 +979,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     }
 
     private func collectPhaseATelemetry(
+        liveInventory: [DiskHardwareMetrics]?,
         cfg: DiskHealthConfig,
         provider: any DiskTelemetryProvider,
         forceCanary: Bool,
@@ -996,7 +997,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         let knownRecords = Array(state.knownDrives.values)
         engineLock.unlock()
 
-        let inventory = provider.physicalDeviceInventory(maxCount: 32)
+        let inventory = liveInventory ?? provider.physicalDeviceInventory(maxCount: 32)
         let serialCounts = DriveIdentity.physicalSerialCounts(in: inventory)
 
         var inputs: [PreparedTargetInput] = []
@@ -1745,7 +1746,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         forceCanary: Bool = false,
         allowNotifications: Bool = true,
         persistState: Bool = true,
-        telemetryProvider: (any DiskTelemetryProvider)? = nil
+        telemetryProvider: (any DiskTelemetryProvider)? = nil,
+        liveInventory: [DiskHardwareMetrics]? = nil
     ) -> MultiDiskHealthSnapshot {
         return evaluateAllMonitoredDisksCore(
             forceCanary: forceCanary,
@@ -1753,7 +1755,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             persistState: persistState,
             telemetryProvider: telemetryProvider,
             nowTsOverride: nil,
-            uptimeNsOverride: nil
+            uptimeNsOverride: nil,
+            liveInventory: liveInventory
         )
     }
 
@@ -1763,7 +1766,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         persistState: Bool,
         telemetryProvider: (any DiskTelemetryProvider)?,
         nowTsOverride: TimeInterval?,
-        uptimeNsOverride: UInt64?
+        uptimeNsOverride: UInt64?,
+        liveInventory: [DiskHardwareMetrics]? = nil
     ) -> MultiDiskHealthSnapshot {
         let provider = telemetryProvider ?? self.defaultTelemetryProvider
         let now = nowTsOverride.map(Date.init(timeIntervalSince1970:)) ?? Date()
@@ -1777,6 +1781,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         // Phase A: Concurrent Unlocked Telemetry Acquisition
         let preparedTargets = collectPhaseATelemetry(
+            liveInventory: liveInventory,
             cfg: cfg,
             provider: provider,
             forceCanary: forceCanary,

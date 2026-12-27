@@ -27,3 +27,9 @@ Both runs recorded ten history points with successive intervals rounding to 300 
 ## Remaining release evidence
 
 Instruments and xctrace were unavailable. Repeat with Time Profiler, Allocations, File Activity and Network traces, an agent-off control, separate internal-only and USB workloads, and 50 event-to-visible menu timings. Actual fault latency, drive wakes, outbound traffic, first-visible p95, Intel behavior and causes of RSS variability remain unverified. Keep raw traces private.
+
+## Phase 2 discovery comparison
+
+On the same M4 with two devices, a temporary optimized C harness primed the bridge with one enumeration. Five paired rounds alternated call order and timed each strategy with `CLOCK_UPTIME_RAW` outside the sandbox. Mean elapsed time was 850 µs for one `DiskListAllDevices` versus 2,369 µs for two `DiskReadHardwareMetrics` calls using explicit `/dev/` paths. This short warm-cache comparison measures elapsed time only. Instruments registry walk counts remain unavailable.
+
+Retain full physical enumeration on each poll to detect identity changes and fresh counters. The menu now shares that pass on startup and refreshes that previously enumerated twice. Mount discovery is reused for up to 300 seconds between invalidations, with reconciliation on the next poll. Target-specific reads still run where needed. No whole-agent CPU reduction is inferred from this comparison.

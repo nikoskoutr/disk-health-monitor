@@ -22,8 +22,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var dailyDigestItem: NSMenuItem!
     private var selectDiskMenu: NSMenu!
     private var selectDiskMenuItem: NSMenuItem!
-    private var cachedDevices: [DiskHardwareMetrics] = []
-    private var cachedMounts: [MountedVolumeInfo] = []
     private let cacheLock = NSLock()
     private let powerStateQueue = DispatchQueue(label: "io.github.disk-health.power-events", qos: .utility)
     private var mountDebounceWorkItem: DispatchWorkItem?
@@ -33,9 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastPollTimestamp: TimeInterval?
     private var pendingRefresh: Bool = false
     private var pendingForceCanary: Bool = false
-    private var pendingRefreshDiskCache: Bool = false
     private var isMenuOpen: Bool = false
-    private var pendingMenuRebuildAfterClose: Bool = false
+    private var pendingMountCanary = false
     private var dashboardSizeCancellable: AnyCancellable?
     private var lastStatusSymbolSeverity: HealthSeverity?
     private var statusSymbolCache: [HealthSeverity: NSImage] = [:]
@@ -89,10 +86,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wsCenter.addObserver(self, selector: #selector(systemDidWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
 
         // Initial check
-        refreshHealth(forceCanary: true, refreshDiskCache: true)
+        refreshHealth(forceCanary: true)
 
         // Register DiskArbitration orderly unmount/eject observer & hot-reload config.json watcher
-        DiskArbitrationMonitor.shared.start()
+        DiskArbitrationMonitor.shared.start {
+            DispatchQueue.main.async {
+                (NSApp.delegate as? AppDelegate)?.scheduleInventoryRefresh(forceCanary: false)
+            }
+        }
         ConfigManager.shared.startWatchingConfigFile()
 
         // Observe interactive macOS notification "Inspect Drive" click actions
@@ -136,6 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self = self else { return }
+                DiskArbitrationMonitor.shared.invalidateInventory()
                 let newInterval = ConfigManager.shared.currentConfig.pollIntervalSeconds
                 if abs(newInterval - self.currentPollInterval) > 0.01 {
                     self.schedulePollingTimer(interval: newInterval)
@@ -283,10 +285,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
     }
 
-    func populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: Bool = true) {
+    func populateSelectDiskMenu() {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
-                self?.populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: triggerBackgroundUpdateIfEmpty)
+                self?.populateSelectDiskMenu()
             }
             return
         }
@@ -294,24 +296,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         selectDiskMenu.removeAllItems()
 
-        cacheLock.lock()
-        let devices = cachedDevices
-        let mounts = cachedMounts
-        cacheLock.unlock()
-
-        if devices.isEmpty && mounts.isEmpty && triggerBackgroundUpdateIfEmpty {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self = self else { return }
-                self.updateDiskCache()
-                DispatchQueue.main.async {
-                    if !self.isMenuOpen {
-                        self.populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: false)
-                    } else {
-                        self.pendingMenuRebuildAfterClose = true
-                    }
-                }
-            }
-        }
+        let inventory = DiskArbitrationMonitor.shared.menuInventory
+        let devices = inventory?.devices ?? []
+        let mounts = inventory?.mounts ?? []
 
         let currentActive = DiskHealthMonitor.shared.publishedSnapshot?.bsdName ?? ""
         let currentMount = DiskHealthMonitor.shared.publishedSnapshot?.mountPoint ?? ""
@@ -340,20 +327,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Physical Disks
         for d in devices {
-            let prod = cStringToSwift(d.productName)
-            let vendor = cStringToSwift(d.vendorName)
-            let bsd = cStringToSwift(d.bsdName)
-            let serial = cStringToSwift(d.serialNumber)
-            let bus = cStringToSwift(d.interconnectType)
+            let prod = d.product
+            let vendor = d.vendor
+            let bsd = d.bsd
+            let serial = d.serial
+            let bus = d.bus
             var label = "\(vendor.isEmpty ? "" : vendor + " ")\(prod) (\(bsd), \(bus))"
 
-            if let dSnap = multi?.disks.first(where: { $0.bsdName == bsd || (!serial.isEmpty && $0.serialNumber == serial) }) {
+            if let dSnap = multi?.disks.first(where: {
+                !bsd.isEmpty && $0.bsdName == bsd && $0.serialNumber == serial &&
+                    DriveIdentity.normalizeUUID($0.mediaUUID) == DriveIdentity.normalizeUUID(d.uuid)
+            }) {
                 let statusText = dSnap.hasTemperature
                     ? "\(dSnap.temperatureCelsius)°C"
-                    : (d.temperatureCelsius > 0 ? "\(d.temperatureCelsius)°C" : "OK")
+                    : "OK"
                 label += " [\(dSnap.overallSeverity.emoji) \(statusText)]"
-            } else if d.temperatureCelsius > 0 {
-                label += " [🟢 \(d.temperatureCelsius)°C]"
             }
 
             let item = NSMenuItem(title: label, action: #selector(selectDiskTarget(_:)), keyEquivalent: "")
@@ -396,7 +384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             selectDiskMenu.addItem(item)
         }
         if let customDev = cfg.targetDeviceQuery, !customDev.isEmpty,
-           !devices.contains(where: { cStringToSwift($0.bsdName) == customDev || (!cStringToSwift($0.serialNumber).isEmpty && cStringToSwift($0.serialNumber) == customDev) }) {
+           !devices.contains(where: { $0.bsd == customDev || (!$0.serial.isEmpty && $0.serial == customDev) }) {
             selectDiskMenu.addItem(NSMenuItem.separator())
             let item = NSMenuItem(title: "📌 Configured Device (\(customDev))", action: #selector(selectDiskTarget(_:)), keyEquivalent: "")
             item.target = self
@@ -472,21 +460,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
-        pendingMenuRebuildAfterClose = false
         let digestHour = ConfigManager.shared.currentConfig.dailyDigestHour
         dailyDigestItem.title = String(format: "Daily Fleet Health Digest (%02d:00)", digestHour)
         dailyDigestItem.state = DiskHealthMonitor.shared.publishedDailySummaryEnabled ? .on : .off
-        populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: false)
+        populateSelectDiskMenu()
         resizeDashboardHostingView(in: menu)
-        refreshHealth(forceCanary: false, refreshDiskCache: true, menuInterval: currentPollInterval)
+        refreshHealth(forceCanary: false, menuInterval: currentPollInterval)
     }
 
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
-        if pendingMenuRebuildAfterClose {
-            pendingMenuRebuildAfterClose = false
-            populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: false)
-        }
     }
 
     static func shouldProcessVolumeNotification(volumePath: String?) -> Bool {
@@ -515,12 +498,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard AppDelegate.shouldProcessVolumeNotification(volumePath: volumePath) else {
             return
         }
+        DiskArbitrationMonitor.shared.invalidateInventory()
+        scheduleInventoryRefresh(forceCanary: true)
+    }
+
+    private func scheduleInventoryRefresh(forceCanary: Bool) {
+        guard pollTimer?.isValid == true, !DiskHealthMonitor.shared.isSystemSleeping else { return }
+        pendingMountCanary = pendingMountCanary || forceCanary
         mountDebounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, !DiskHealthMonitor.shared.isSystemSleeping else { return }
-            let pathSuffix = volumePath.map { " [\($0)]" } ?? ""
-            ConfigManager.shared.log("Processing settled volume mount change (\(note.name.rawValue)\(pathSuffix))")
-            self.refreshHealth(forceCanary: true, refreshDiskCache: true)
+            guard let self, !DiskHealthMonitor.shared.isSystemSleeping else { return }
+            let force = self.pendingMountCanary
+            self.pendingMountCanary = false
+            self.refreshHealth(forceCanary: force)
         }
         mountDebounceWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
@@ -540,6 +530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func systemWillSleep(_ note: Notification) {
         pollTimer?.invalidate()
+        pendingMountCanary = false
         mountDebounceWorkItem?.cancel()
         wakeWorkItem?.cancel()
         configRefreshWorkItem?.cancel()
@@ -551,6 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func systemDidWake(_ note: Notification) {
+        DiskArbitrationMonitor.shared.invalidateInventory()
         powerStateQueue.async {
             DiskHealthMonitor.shared.noteSystemDidWake()
         }
@@ -565,17 +557,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: work)
     }
 
-    private func updateDiskCache() {
-        let devices = IOKitTelemetryProvider.shared.listAllDevices(maxCount: 32).filter { $0.found && !DiskHealthMonitor.isVirtualDiskMetrics($0) }
-        let mounts = IOKitTelemetryProvider.shared.listLocalMountedVolumes()
-        cacheLock.lock()
-        cachedDevices = devices
-        cachedMounts = mounts
-        cacheLock.unlock()
-    }
-
-    private func refreshHealth(forceCanary: Bool, refreshDiskCache: Bool = false,
-                               menuInterval: TimeInterval? = nil) {
+    private func refreshHealth(forceCanary: Bool, menuInterval: TimeInterval? = nil) {
         cacheLock.lock()
         // Decide under the same lock as poll completion so opens never queue a second pass.
         if let menuInterval,
@@ -587,46 +569,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if isRefreshingHealth {
             pendingRefresh = true
             if forceCanary { pendingForceCanary = true }
-            if refreshDiskCache { pendingRefreshDiskCache = true }
             cacheLock.unlock()
             return
         }
         isRefreshingHealth = true
         var runForceCanary = forceCanary || pendingForceCanary
-        var runRefreshDiskCache = refreshDiskCache || pendingRefreshDiskCache
         pendingRefresh = false
         pendingForceCanary = false
-        pendingRefreshDiskCache = false
         cacheLock.unlock()
 
         DispatchQueue.global(qos: .utility).async {
             while true {
-                if runRefreshDiskCache {
-                    self.updateDiskCache()
-                }
-                let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: runForceCanary, allowNotifications: true)
-                if !DiskHealthMonitor.shared.isSystemSleeping {
-                    AlertCoordinator.shared.scheduleOutboxDrain(now: Date().timeIntervalSince1970)
-                }
-                DispatchQueue.main.async { [runRefreshDiskCache] in
-                    if runRefreshDiskCache {
-                        if self.isMenuOpen {
-                            self.pendingMenuRebuildAfterClose = true
-                        } else {
-                            self.populateSelectDiskMenu(triggerBackgroundUpdateIfEmpty: false)
-                        }
+                let provider = IOKitTelemetryProvider.shared
+                let live = DiskArbitrationMonitor.shared.discover(
+                    devices: { provider.physicalDeviceInventory() },
+                    mounts: { provider.listLocalMountedVolumes() }
+                )
+                if let live {
+                    let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(
+                        forceCanary: runForceCanary, allowNotifications: true, liveInventory: live)
+                    if !DiskHealthMonitor.shared.isSystemSleeping {
+                        AlertCoordinator.shared.scheduleOutboxDrain(now: Date().timeIntervalSince1970)
                     }
-                    self.updateStatusBarButton(with: multi)
+                    DispatchQueue.main.async { self.updateStatusBarButton(with: multi) }
+                    self.cacheLock.lock()
+                    self.lastPollTimestamp = multi.timestamp
+                } else {
+                    // An event overtook discovery. Retry after the burst without losing explicit checks.
+                    DispatchQueue.main.async { [force = runForceCanary] in
+                        self.scheduleInventoryRefresh(forceCanary: force)
+                    }
+                    self.cacheLock.lock()
                 }
-
-                self.cacheLock.lock()
-                self.lastPollTimestamp = multi.timestamp
-                if self.pendingRefresh || self.pendingForceCanary || self.pendingRefreshDiskCache {
+                if self.pendingRefresh || self.pendingForceCanary {
                     runForceCanary = self.pendingForceCanary
-                    runRefreshDiskCache = self.pendingRefreshDiskCache
                     self.pendingRefresh = false
                     self.pendingForceCanary = false
-                    self.pendingRefreshDiskCache = false
                     self.cacheLock.unlock()
                     continue
                 }
