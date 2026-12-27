@@ -42,6 +42,8 @@ final class SettingsViewModel: ObservableObject {
     @Published var surfaceScanCancelToken: DiskHealthMonitor.SurfaceScanCancellationToken? = nil
     @Published var lastSurfaceScanSummary: String? = nil
     @Published var lastSurfaceScanOk: Bool = true
+    @Published var lastSurfaceScanCoverage: ScanCoverage? = nil
+    @Published var lastSurfaceScanSkippedCount: Int = 0
     @Published var isVerifyingVolumeInSettings: Bool = false
     @Published var diagnosticsStatusMsg: String? = nil
     @Published var keychainState: KeychainIntegrationState = SecretStore.shared.keychainState
@@ -233,6 +235,8 @@ final class SettingsViewModel: ObservableObject {
     func resetTransientWindowState() {
         availableDisks.removeAll()
         surfaceScanProgress = nil
+        lastSurfaceScanCoverage = nil
+        lastSurfaceScanSkippedCount = 0
         testResult = nil
         webhookTestResult = nil
         alertScriptTestResult = nil
@@ -540,6 +544,16 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
+    static func formatSurfaceScanBanner(_ res: SurfaceScannerService.ScanResult) -> String {
+        let coverageLabel = res.coverage.displayLabel
+        let hasCoverage = res.summary.contains(coverageLabel)
+        let hasSkipped = res.summary.lowercased().contains("skipped")
+        if hasCoverage && hasSkipped {
+            return res.summary
+        }
+        return "\(res.summary) [Coverage: \(coverageLabel), Skipped: \(res.totalSkippedFiles), Traversal errors: \(res.traversalErrors), Unexpected EOF: \(res.unexpectedEOFCount)]"
+    }
+
     func runSurfaceScanAction() {
         guard !isRunningSurfaceScan else { return }
         let mode = selectedSurfaceScanMode
@@ -551,6 +565,8 @@ final class SettingsViewModel: ObservableObject {
         surfaceScanCancelToken = token
         isRunningSurfaceScan = true
         lastSurfaceScanSummary = nil
+        lastSurfaceScanCoverage = nil
+        lastSurfaceScanSkippedCount = 0
 
         DispatchQueue.global(qos: .userInitiated).async {
             let res = DiskHealthMonitor.shared.runSurfaceReadScan(
@@ -566,7 +582,9 @@ final class SettingsViewModel: ObservableObject {
                 self.isRunningSurfaceScan = false
                 self.surfaceScanCancelToken = nil
                 self.lastSurfaceScanOk = res.ok
-                self.lastSurfaceScanSummary = res.summary
+                self.lastSurfaceScanCoverage = res.coverage
+                self.lastSurfaceScanSkippedCount = res.totalSkippedFiles
+                self.lastSurfaceScanSummary = Self.formatSurfaceScanBanner(res)
                 DispatchQueue.global(qos: .utility).async {
                     _ = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false)
                 }

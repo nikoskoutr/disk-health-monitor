@@ -1949,7 +1949,8 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             ?? (resolvedSnap.hardwareFound && !resolvedSnap.bsdName.isEmpty ? "/dev/\(resolvedSnap.bsdName)" : "")
         guard !target.isEmpty, !resolvedSnap.isControllerUnresponsive,
               resolvedSnap.hardwareFound || resolvedSnap.isMounted else {
-            completion?(false, "Verification aborted: Selected drive is unavailable.")
+            let queryHint = ConfigManager.shared.currentConfig.targetDeviceQuery.map { " '\($0)'" } ?? ""
+            completion?(false, "Verification aborted: Selected drive\(queryHint) is unavailable.")
             return
         }
 
@@ -2153,7 +2154,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
     func resolveIdentityForScan(
         mountPoint: String,
         telemetryProvider: (any DiskTelemetryProvider)? = nil
-    ) -> (resolvedKey: String?, sessionKey: String, identityUnresolved: Bool, mediaUUID: String?) {
+    ) -> (resolvedKey: String?, sessionKey: String, identityUnresolved: Bool, mediaUUID: String?, serialNumber: String, bsdName: String) {
         let provider = telemetryProvider ?? self.defaultTelemetryProvider
         let hardware = provider.readHardwareMetrics(query: mountPoint)
         let inventory = provider.physicalDeviceInventory(maxCount: 32)
@@ -2177,7 +2178,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             )
             : nil
         let sessionKey = DriveIdentity.sessionOnlyIdentifier(bsd: bsdName, mountPoint: mountPoint)
-        return (resolvedKey, sessionKey, resolvedKey == nil, mediaUUID)
+        return (resolvedKey, sessionKey, resolvedKey == nil, mediaUUID, serialNumber, bsdName)
     }
 
     func runSurfaceReadScan(
@@ -2220,7 +2221,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         // Capture physical identity before I/O via the shared conservative resolver.
         let mount = fsMetrics.mountPoint
-        let identity = resolveIdentityForScan(mountPoint: mount, telemetryProvider: provider)
+        let beforeIdentity = resolveIdentityForScan(mountPoint: mount, telemetryProvider: provider)
 
         let res = SurfaceScannerService.shared.runSurfaceReadScan(
             mountPoint: fsMetrics.mountPoint,
@@ -2231,20 +2232,68 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             cancellationToken: cancellationToken,
             progressHandler: progressHandler
         )
-        guard let driveKey = identity.resolvedKey, !identity.identityUnresolved else {
-            let note = " Identity unresolved: displayed under session-only ID '\(identity.sessionKey)'; durable state was not updated."
+        let rewriteDowngradedSummary: (String, ScanCoverage, ScanCoverage) -> String = { summary, original, downgraded in
+            guard downgraded == .partial, original != .partial else { return summary }
+            return summary
+                .replacingOccurrences(of: "PASSED [", with: "PARTIAL [")
+                .replacingOccurrences(of: "• \(original.displayLabel)]", with: "• Partial]")
+        }
+        guard let driveKey = beforeIdentity.resolvedKey, !beforeIdentity.identityUnresolved else {
+            let note = " Identity unresolved: displayed under session-only ID '\(beforeIdentity.sessionKey)'; durable state was not updated."
+            let downgradedCoverage: ScanCoverage = (res.coverage == .complete) ? .partial : res.coverage
+            let downgradedOk = (res.coverage == .complete) ? false : res.ok
             return .init(
-                ok: res.ok,
-                summary: res.summary + note,
+                ok: downgradedOk,
+                summary: rewriteDowngradedSummary(res.summary, res.coverage, downgradedCoverage) + note,
                 filesScanned: res.filesScanned,
                 bytesScanned: res.bytesScanned,
                 readErrors: res.readErrors,
                 elapsedMs: res.elapsedMs,
                 damagedExtents: res.damagedExtents,
-                completedFullScan: res.completedFullScan
+                coverage: downgradedCoverage,
+                skippedPermissionFiles: res.skippedPermissionFiles,
+                skippedDatalessFiles: res.skippedDatalessFiles,
+                skippedFiles: res.skippedFiles,
+                traversalErrors: res.traversalErrors,
+                unexpectedEOFCount: res.unexpectedEOFCount,
+                wasCancelled: res.wasCancelled,
+                wasCapped: res.wasCapped,
+                identityChanged: res.identityChanged
             )
         }
-        guard res.completedFullScan || !res.damagedExtents.isEmpty else { return res }
+
+        // Recheck physical identity after I/O before clearing damage or attributing new extents.
+        let afterIdentity = resolveIdentityForScan(mountPoint: mount, telemetryProvider: provider)
+        let identityUnchanged = !afterIdentity.identityUnresolved
+            && afterIdentity.resolvedKey == driveKey
+            && afterIdentity.mediaUUID == beforeIdentity.mediaUUID
+            && afterIdentity.serialNumber == beforeIdentity.serialNumber
+            && afterIdentity.bsdName == beforeIdentity.bsdName
+
+        guard identityUnchanged else {
+            let note = " Drive identity changed or became uncertain during scan; durable state was not updated."
+            let downgradedCoverage: ScanCoverage = (res.coverage == .cancelled || res.coverage == .failed) ? res.coverage : .partial
+            return .init(
+                ok: false,
+                summary: rewriteDowngradedSummary(res.summary, res.coverage, downgradedCoverage) + note,
+                filesScanned: res.filesScanned,
+                bytesScanned: res.bytesScanned,
+                readErrors: res.readErrors,
+                elapsedMs: res.elapsedMs,
+                damagedExtents: res.damagedExtents,
+                coverage: downgradedCoverage,
+                skippedPermissionFiles: res.skippedPermissionFiles,
+                skippedDatalessFiles: res.skippedDatalessFiles,
+                skippedFiles: res.skippedFiles,
+                traversalErrors: res.traversalErrors,
+                unexpectedEOFCount: res.unexpectedEOFCount,
+                wasCancelled: res.wasCancelled,
+                wasCapped: res.wasCapped,
+                identityChanged: true
+            )
+        }
+
+        guard res.coverage == .complete || !res.damagedExtents.isEmpty else { return res }
 
         // CLI exits immediately after this call. Commit the scan result before returning.
         engineLock.lock()

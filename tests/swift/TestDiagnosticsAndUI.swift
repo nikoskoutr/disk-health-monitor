@@ -928,7 +928,7 @@ func runDiagnosticsAndUITests() {
             let failure = SurfaceScannerService.ScanResult(ok: false, summary: "First read failed",
                                                           readErrors: 1, damagedExtents: [damage])
             PersistentStateStore.applyScanResult(failure, driveKey: "A", to: &scanState)
-            let clean = SurfaceScannerService.ScanResult(ok: true, summary: "Passed", completedFullScan: true)
+            let clean = SurfaceScannerService.ScanResult(ok: true, summary: "Passed", coverage: .complete)
             PersistentStateStore.applyScanResult(clean, driveKey: "B", to: &scanState)
             assertTrue(scanState.getDriveState(key: "A").damagedExtents == [damage], "Drive A must retain first-read failure")
             assertTrue(scanState.getDriveState(key: "B").damagedExtents.isEmpty, "Replacement drive must not inherit damage")
@@ -1457,5 +1457,377 @@ func runDiagnosticsAndUITests() {
 
 
     }
+
+    func testPartialCoverage() {
+        print("=== Swift Unit Test 82: Require Evidence Before Clearing Damage (v3.7 Task 5) ===")
+        let fm = FileManager.default
+        let rootDir = fm.temporaryDirectory.appendingPathComponent("dhm_cov_\(UUID().uuidString)")
+        let cleanDir = rootDir.appendingPathComponent("clean")
+        let deniedDirRoot = rootDir.appendingPathComponent("denied_dir")
+        let lockedSubdir = deniedDirRoot.appendingPathComponent("locked_sub")
+        let deniedFileRoot = rootDir.appendingPathComponent("denied_file")
+        let lockedFile = deniedFileRoot.appendingPathComponent("secret.bin")
+        let emptyDir = rootDir.appendingPathComponent("empty")
+        let zeroReadLockedOnlyDir = rootDir.appendingPathComponent("locked_only")
+        let onlyLockedFile = zeroReadLockedOnlyDir.appendingPathComponent("only.bin")
+
+        defer {
+            _ = chmod(lockedSubdir.path, 0o755)
+            _ = chmod(lockedFile.path, 0o644)
+            _ = chmod(onlyLockedFile.path, 0o644)
+            try? fm.removeItem(at: rootDir)
+        }
+
+        do {
+            for dir in [cleanDir, lockedSubdir, deniedFileRoot, emptyDir, zeroReadLockedOnlyDir] {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            let payload = Data(repeating: 0x42, count: 4096)
+            try payload.write(to: cleanDir.appendingPathComponent("alpha.bin"))
+            try payload.write(to: cleanDir.appendingPathComponent("beta.bin"))
+            try payload.write(to: deniedDirRoot.appendingPathComponent("ok.bin"))
+            try payload.write(to: lockedSubdir.appendingPathComponent("hidden.bin"))
+            try payload.write(to: deniedFileRoot.appendingPathComponent("ok.bin"))
+            try payload.write(to: lockedFile)
+            try payload.write(to: onlyLockedFile)
+            assertTrue(chmod(lockedSubdir.path, 0o000) == 0, "chmod 000 on lockedSubdir must succeed")
+            assertTrue(chmod(lockedFile.path, 0o000) == 0, "chmod 000 on lockedFile must succeed")
+            assertTrue(chmod(onlyLockedFile.path, 0o000) == 0, "chmod 000 on onlyLockedFile must succeed")
+        } catch {
+            assertTrue(false, "Failed to prepare coverage test fixtures: \(error)")
+            return
+        }
+
+        let driveKey = "COV_DRIVE_A"
+        let ackKey = "\(driveKey):SURFACE_READ_ERRORS"
+        let originalDamage = [
+            DamagedPhysicalExtent(
+                filePath: cleanDir.appendingPathComponent("alpha.bin").path,
+                logicalOffset: 0,
+                physicalLbaOffset: 4096,
+                contiguousBytes: 4096,
+                errorCode: EIO
+            )
+        ]
+
+        var seedState = DiskPersistentState()
+        seedState.updateDriveState(key: driveKey) { d in
+            d.damagedExtents = originalDamage
+        }
+        seedState.acknowledgedFaults[ackKey] = 1
+
+        func assertRetained(_ res: SurfaceScannerService.ScanResult, label: String) {
+            var copy = seedState
+            PersistentStateStore.applyScanResult(res, driveKey: driveKey, to: &copy)
+            let remainingDamage = copy.getDriveState(key: driveKey).damagedExtents
+            let ackRetained = (copy.acknowledgedFaults[ackKey] == 1)
+            assertTrue(remainingDamage == originalDamage, "\(label): remainingDamage must equal originalDamage")
+            assertTrue(ackRetained, "\(label): ackRetained must remain true")
+        }
+
+        let scanner = SurfaceScannerService()
+
+        // 1. Denied traversal (FTS_DNR / EACCES)
+        let deniedTraversalRes = scanner.runSurfaceReadScan(
+            mountPoint: deniedDirRoot.path,
+            totalBytes: 65536,
+            freeBytes: 0,
+            mode: .full
+        )
+        assertTrue(!deniedTraversalRes.ok, "Denied traversal full scan must not be ok")
+        assertTrue(deniedTraversalRes.coverage == .partial, "Denied traversal full scan must be .partial, got \(deniedTraversalRes.coverage)")
+        assertTrue(deniedTraversalRes.traversalErrors >= 1, "Denied traversal must record traversalErrors >= 1")
+        assertTrue(deniedTraversalRes.skippedPermissionFiles >= 1, "Denied traversal must record skippedPermissionFiles >= 1")
+        assertTrue(deniedTraversalRes.summary.contains("Partial"), "Partial scan summary must expose Partial coverage")
+        assertRetained(deniedTraversalRes, label: "denied traversal")
+
+        // 2. Denied file open (EACCES)
+        let deniedFileRes = scanner.runSurfaceReadScan(
+            mountPoint: deniedFileRoot.path,
+            totalBytes: 65536,
+            freeBytes: 0,
+            mode: .full
+        )
+        assertTrue(!deniedFileRes.ok, "Denied file full scan must not be ok")
+        assertTrue(deniedFileRes.coverage == .partial, "Denied file full scan must be .partial, got \(deniedFileRes.coverage)")
+        assertTrue(deniedFileRes.skippedPermissionFiles >= 1, "Denied file scan must record skippedPermissionFiles >= 1")
+        assertRetained(deniedFileRes, label: "denied file")
+
+        // 3. Skipped offline/dataless files
+        let datalessCov = SurfaceScannerService.classifyCoverage(
+            mode: .full,
+            filesScanned: 2,
+            bytesScanned: 8192,
+            readErrors: 0,
+            wasCancelled: false,
+            wasCapped: false,
+            traversalErrors: 0,
+            skippedPermissionFiles: 0,
+            skippedDatalessFiles: 1,
+            skippedFiles: 0,
+            unexpectedEOFCount: 0,
+            identityChanged: false
+        )
+        assertTrue(datalessCov == .partial, "Full scan with skipped dataless file must classify as .partial")
+        let datalessRes = SurfaceScannerService.ScanResult(
+            ok: false,
+            summary: "PARTIAL [Full Volume • Partial] (1 dataless skipped)",
+            filesScanned: 2,
+            bytesScanned: 8192,
+            coverage: datalessCov,
+            skippedDatalessFiles: 1
+        )
+        assertRetained(datalessRes, label: "skipped offline/dataless file")
+
+        // 4. Unexpected EOF / truncation
+        let eofCov = SurfaceScannerService.classifyCoverage(
+            mode: .full,
+            filesScanned: 2,
+            bytesScanned: 4096,
+            readErrors: 0,
+            wasCancelled: false,
+            wasCapped: false,
+            traversalErrors: 0,
+            skippedPermissionFiles: 0,
+            skippedDatalessFiles: 0,
+            skippedFiles: 0,
+            unexpectedEOFCount: 1,
+            identityChanged: false
+        )
+        assertTrue(eofCov == .partial, "Full scan with unexpected EOF/truncation must classify as .partial")
+        let eofRes = SurfaceScannerService.ScanResult(
+            ok: false,
+            summary: "PARTIAL [Full Volume • Partial] (1 unexpected EOF)",
+            filesScanned: 2,
+            bytesScanned: 4096,
+            coverage: eofCov,
+            unexpectedEOFCount: 1
+        )
+        assertRetained(eofRes, label: "truncation / unexpected EOF")
+
+        // 5. Zero reads (empty dir and unreadable-only dir)
+        let emptyRes = scanner.runSurfaceReadScan(
+            mountPoint: emptyDir.path,
+            totalBytes: 65536,
+            freeBytes: 0,
+            mode: .full
+        )
+        assertTrue(!emptyRes.ok && emptyRes.coverage == .failed, "Zero-read empty dir must be .failed and not ok")
+        assertTrue(emptyRes.filesScanned == 0 && emptyRes.bytesScanned == 0, "Empty dir must scan 0 files and 0 bytes")
+        assertRetained(emptyRes, label: "zero reads (empty)")
+
+        let lockedOnlyRes = scanner.runSurfaceReadScan(
+            mountPoint: zeroReadLockedOnlyDir.path,
+            totalBytes: 65536,
+            freeBytes: 0,
+            mode: .full
+        )
+        assertTrue(!lockedOnlyRes.ok && lockedOnlyRes.coverage == .failed, "Zero-read unreadable-only dir must be .failed and not ok")
+        assertRetained(lockedOnlyRes, label: "zero reads (locked only)")
+
+        // 6. Cancellation
+        let cancelToken = SurfaceScanCancellationToken()
+        cancelToken.cancel()
+        let cancelRes = scanner.runSurfaceReadScan(
+            mountPoint: cleanDir.path,
+            totalBytes: 65536,
+            freeBytes: 0,
+            mode: .full,
+            cancellationToken: cancelToken
+        )
+        assertTrue(!cancelRes.ok && cancelRes.wasCancelled && cancelRes.coverage == .cancelled, "Cancelled scan must be .cancelled and not ok")
+        assertRetained(cancelRes, label: "cancellation")
+
+        // 7. Capped scans (full with byte cap, plus quick and standard sampled)
+        let cappedFullRes = scanner.runSurfaceReadScan(
+            mountPoint: cleanDir.path,
+            totalBytes: 65536,
+            freeBytes: 0,
+            mode: .full,
+            maxBytesToScan: 1024
+        )
+        assertTrue(!cappedFullRes.ok && cappedFullRes.wasCapped && cappedFullRes.coverage == .partial, "Byte-capped full scan must be .partial and not ok")
+        assertRetained(cappedFullRes, label: "capped full scan")
+
+        let quickRes = scanner.runSurfaceReadScan(
+            mountPoint: cleanDir.path,
+            totalBytes: 65536,
+            freeBytes: 0,
+            mode: .quick
+        )
+        assertTrue(quickRes.ok && quickRes.coverage == .sampled, "Clean quick scan must be ok and .sampled")
+        assertTrue(quickRes.summary.contains("Sampled"), "Quick scan summary must expose Sampled coverage")
+        assertRetained(quickRes, label: "quick sampled scan")
+
+        let standardRes = scanner.runSurfaceReadScan(
+            mountPoint: cleanDir.path,
+            totalBytes: 65536,
+            freeBytes: 0,
+            mode: .standard
+        )
+        assertTrue(standardRes.ok && standardRes.coverage == .sampled, "Clean standard scan must be ok and .sampled")
+        assertRetained(standardRes, label: "standard sampled scan")
+
+        // 8. Changed identity & uncertain post-scan identity via DiskHealthMonitor.runSurfaceReadScan
+        final class SwappingIdentityProvider: DiskTelemetryProvider, @unchecked Sendable {
+            private let lock = NSLock()
+            private var callCount = 0
+            private let beforeHw: DiskHardwareMetrics
+            private let afterHw: DiskHardwareMetrics
+            private let mountPath: String
+
+            init(beforeHw: DiskHardwareMetrics, afterHw: DiskHardwareMetrics, mountPath: String) {
+                self.beforeHw = beforeHw
+                self.afterHw = afterHw
+                self.mountPath = mountPath
+            }
+
+            func readHardwareMetrics(query: String) -> DiskHardwareMetrics {
+                lock.lock()
+                defer { lock.unlock() }
+                callCount += 1
+                return callCount == 1 ? beforeHw : afterHw
+            }
+
+            func listAllDevices(maxCount: Int) -> [DiskHardwareMetrics] {
+                lock.lock()
+                defer { lock.unlock() }
+                let active = callCount <= 1 ? beforeHw : afterHw
+                return active.found ? [active] : []
+            }
+
+            func findMountPoint(forBsdName bsdName: String) -> String? { mountPath }
+
+            func inspectFilesystem(mountPath: String) -> FilesystemMountMetrics {
+                FilesystemMountMetrics(
+                    isMounted: true,
+                    mountPoint: mountPath,
+                    filesystemType: "apfs",
+                    isReadOnly: false,
+                    totalBytes: 65536,
+                    freeBytes: 32768,
+                    purgeableBytes: 0,
+                    usedBytes: 32768,
+                    usedPercent: 50.0
+                )
+            }
+
+            func checkSubpaths(mountPoint: String, isMounted: Bool, requiredSubpaths: [String]) -> [String: Bool] { [:] }
+            func currentHostThermalState() -> ProcessInfo.ThermalState { .nominal }
+        }
+
+        let uuidA = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+        let uuidB = "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"
+        var hwA = makeMockDiskHardwareMetrics(found: true, bsdName: "disk88", serialNumber: driveKey, productName: "CovDriveA", isInternal: false, smartValid: true, temperatureCelsius: 35)
+        copyStringToTuple(uuidA, &hwA.mediaUUID)
+        var hwB = makeMockDiskHardwareMetrics(found: true, bsdName: "disk89", serialNumber: "COV_DRIVE_B", productName: "CovDriveB", isInternal: false, smartValid: true, temperatureCelsius: 35)
+        copyStringToTuple(uuidB, &hwB.mediaUUID)
+        var hwMissing = DiskHardwareMetrics()
+        hwMissing.found = false
+
+        monitor.mutateStateForTesting { st in
+            st.knownDrives[driveKey] = KnownDriveRecord(
+                driveKey: driveKey,
+                productName: "CovDriveA",
+                serialNumber: driveKey,
+                lastMountPoint: cleanDir.path,
+                lastBsdName: "disk88",
+                lastSeenTimestamp: Date().timeIntervalSince1970,
+                mediaUUID: uuidA
+            )
+            st.updateDriveState(key: driveKey) { d in
+                d.damagedExtents = originalDamage
+            }
+            st.acknowledgedFaults[ackKey] = 1
+        }
+
+        // 8b. Misconstructed .complete result with skips/traversal/EOF must not clear damage
+        let inconsistentComplete = SurfaceScannerService.ScanResult(
+            ok: true,
+            summary: "Inconsistent",
+            filesScanned: 2,
+            bytesScanned: 8192,
+            coverage: .complete,
+            skippedPermissionFiles: 1
+        )
+        assertRetained(inconsistentComplete, label: "inconsistent complete with skipped file")
+
+        let bannerFromMinimal = SettingsViewModel.formatSurfaceScanBanner(
+            SurfaceScannerService.ScanResult(
+                ok: false,
+                summary: "FAILED [Full Volume • Failed] (0 readable files)",
+                coverage: .failed,
+                skippedPermissionFiles: 2,
+                traversalErrors: 1,
+                unexpectedEOFCount: 3
+            )
+        )
+        assertTrue(
+            bannerFromMinimal.contains("Coverage: Failed") &&
+            bannerFromMinimal.contains("Skipped: 2") &&
+            bannerFromMinimal.contains("Traversal errors: 1") &&
+            bannerFromMinimal.contains("Unexpected EOF: 3"),
+            "GUI banner must expose coverage, skipped, traversal error, and EOF counts"
+        )
+
+        let swapProvider = SwappingIdentityProvider(beforeHw: hwA, afterHw: hwB, mountPath: cleanDir.path)
+        let swappedRes = monitor.runSurfaceReadScan(
+            targetMount: cleanDir.path,
+            mode: .full,
+            telemetryProvider: swapProvider
+        )
+        assertTrue(!swappedRes.ok, "Full scan with changed identity must not be ok")
+        assertTrue(swappedRes.identityChanged, "Full scan with changed identity must set identityChanged")
+        assertTrue(swappedRes.coverage == .partial, "Full scan with changed identity must downgrade to .partial")
+        assertTrue(swappedRes.summary.contains("PARTIAL [") && !swappedRes.summary.contains("PASSED [") && swappedRes.summary.contains("• Partial]"), "Downgraded identity-change summary must say PARTIAL / Partial, not PASSED / Complete")
+        assertTrue(monitor.persistentState.getDriveState(key: driveKey).damagedExtents == originalDamage, "Changed identity must retain original drive damage")
+        assertTrue(monitor.persistentState.acknowledgedFaults[ackKey] == 1, "Changed identity must retain original drive acknowledgement")
+        assertTrue(monitor.persistentState.drives["COV_DRIVE_B"] == nil, "Replacement drive must not receive state writes from swapped scan")
+
+        let uncertainProvider = SwappingIdentityProvider(beforeHw: hwA, afterHw: hwMissing, mountPath: cleanDir.path)
+        let uncertainRes = monitor.runSurfaceReadScan(
+            targetMount: cleanDir.path,
+            mode: .full,
+            telemetryProvider: uncertainProvider
+        )
+        assertTrue(!uncertainRes.ok && uncertainRes.identityChanged && uncertainRes.coverage == .partial, "Uncertain post-scan identity must downgrade to .partial and not be ok")
+        assertTrue(monitor.persistentState.getDriveState(key: driveKey).damagedExtents == originalDamage, "Uncertain post-scan identity must retain original drive damage")
+        assertTrue(monitor.persistentState.acknowledgedFaults[ackKey] == 1, "Uncertain post-scan identity must retain original drive acknowledgement")
+
+        // 9. Complete clean scan clears both damagedExtents and SURFACE_READ_ERRORS acknowledgement
+        let stableProvider = SwappingIdentityProvider(beforeHw: hwA, afterHw: hwA, mountPath: cleanDir.path)
+        let baseBeforeClear = monitor.persistentState
+        let completeRes = monitor.runSurfaceReadScan(
+            targetMount: cleanDir.path,
+            mode: .full,
+            telemetryProvider: stableProvider
+        )
+        assertTrue(completeRes.ok, "Clean uncapped full scan with unchanged identity must be ok")
+        assertTrue(completeRes.coverage == .complete, "Clean uncapped full scan must be .complete, got \(completeRes.coverage)")
+        assertTrue(completeRes.filesScanned == 2 && completeRes.bytesScanned == 8192, "Clean full scan must read all bytes of both files")
+        assertTrue(completeRes.totalSkippedFiles == 0 && completeRes.traversalErrors == 0 && completeRes.unexpectedEOFCount == 0, "Clean full scan must have zero skips, traversal errors, and EOFs")
+        assertTrue(!completeRes.wasCancelled && !completeRes.wasCapped && !completeRes.identityChanged, "Clean full scan flags must all be false")
+        assertTrue(completeRes.summary.contains("Complete"), "Complete scan summary must expose Complete coverage")
+        assertTrue(monitor.persistentState.getDriveState(key: driveKey).damagedExtents.isEmpty, "Complete clean scan must clear damagedExtents")
+        assertTrue(monitor.persistentState.acknowledgedFaults[ackKey] == nil, "Complete clean scan must clear SURFACE_READ_ERRORS acknowledgement")
+
+        let mergedAfterClear = PersistentStateStore.mergeStates(
+            onDisk: baseBeforeClear,
+            incoming: monitor.persistentState,
+            base: baseBeforeClear
+        )
+        assertTrue(mergedAfterClear.getDriveState(key: driveKey).damagedExtents.isEmpty, "3-way merge must preserve clean-scan damage clear")
+        assertTrue(mergedAfterClear.acknowledgedFaults[ackKey] == nil, "3-way merge must preserve clean-scan acknowledgement clear")
+
+        // 10. 256 extent cap remains enforced
+        let manyExtents = (0..<300).map { i in
+            DamagedPhysicalExtent(filePath: "/f/\(i)", logicalOffset: UInt64(i * 4096), physicalLbaOffset: UInt64(i * 4096), contiguousBytes: 4096, errorCode: EIO)
+        }
+        let cappedMerged = SurfaceScannerService.mergeDamagedExtents(existing: [], incoming: manyExtents)
+        assertTrue(cappedMerged.count == 256, "mergeDamagedExtents must preserve 256 extent cap")
+
+        print("  [OK] Partial coverage, identity recheck, and complete clear verified")
+    }
+    testPartialCoverage()
 
 }

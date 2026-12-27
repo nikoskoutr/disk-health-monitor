@@ -870,7 +870,7 @@ enum PersistentStateStore {
                     existing: drive.damagedExtents, incoming: result.damagedExtents
                 )
             }
-        } else if result.completedFullScan {
+        } else if result.coverage == .complete && result.ok && result.readErrors == 0 && result.totalSkippedFiles == 0 && result.traversalErrors == 0 && result.unexpectedEOFCount == 0 && !result.identityChanged && !result.wasCancelled && !result.wasCapped {
             state.updateDriveState(key: driveKey) { $0.damagedExtents = [] }
             state.acknowledgedFaults.removeValue(forKey: "\(driveKey):SURFACE_READ_ERRORS")
         }

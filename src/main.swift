@@ -577,11 +577,12 @@ func parseCommandLine() {
         let res = DiskHealthMonitor.shared.runSurfaceReadScan(targetMount: targetMount, mode: selectedMode) { prog in
             guard isTTY && selectedMode != .quick else { return }
             let pct = Int((prog.fractionCompleted * 100.0).rounded())
+            let skippedTotal = prog.skippedPermissionFiles + prog.skippedDatalessFiles + prog.skippedFiles
             let etaStr = prog.estimatedRemainingSec.map { $0.isFinite ? String(format: "ETA %.0fs", $0) : "ETA --" } ?? "ETA --"
             let line = String(
-                format: "\r\u{1B}[KScanning [%@]: %3d%% | %d files | %@ | %.1f MB/s | Errors: %d | %@",
+                format: "\r\u{1B}[KScanning [%@]: %3d%% | %d files | %@ | %.1f MB/s | Errors: %d | Skipped: %d | %@",
                 selectedMode.shortLabel, pct, prog.filesScanned, formatBytes(prog.bytesScanned),
-                prog.throughputMBps, prog.readErrors, etaStr
+                prog.throughputMBps, prog.readErrors, skippedTotal, etaStr
             )
             fputs(line, stderr)
             fflush(stderr)
@@ -592,8 +593,12 @@ func parseCommandLine() {
         }
         if !cli.isQuiet {
             print("Surface Read Validation: \(res.summary)")
+            print("Scan Coverage: \(res.coverage.displayLabel) | Skipped: \(res.totalSkippedFiles) (permission: \(res.skippedPermissionFiles), dataless: \(res.skippedDatalessFiles), other: \(res.skippedFiles)) | Traversal Errors: \(res.traversalErrors) | Unexpected EOF: \(res.unexpectedEOFCount)")
         }
-        exit(res.ok ? 0 : 2)
+        let exitOk = (selectedMode == .full)
+            ? (res.ok && res.coverage == .complete)
+            : (res.ok && (res.coverage == .sampled || res.coverage == .complete))
+        exit(exitOk ? 0 : 2)
     }
 
     if cli.has("--test-alert-script") {
