@@ -79,9 +79,14 @@ final class DiagnosticExporter: @unchecked Sendable {
         ] as [String: Any]
     }
 
-    private static func adviceItemJSON(_ item: DriveAdvice, maskPath: (String) -> String) -> [String: Any] {
+    private static func adviceItemJSON(
+        _ item: DriveAdvice,
+        serial: String,
+        maskDriveKey: (String, String) -> String,
+        maskPath: (String) -> String
+    ) -> [String: Any] {
         return [
-            "id": maskPath(item.id),
+            "id": maskPath(maskDriveKey(item.id, serial)),
             "priority": item.priority.rawValue,
             "priorityLabel": item.priority.displayLabel,
             "action": item.action.rawValue,
@@ -225,22 +230,36 @@ final class DiagnosticExporter: @unchecked Sendable {
             return cleaned
         } : rawLogLines
 
-        let fleetIssuesList: [[String: Any]] = (multi?.fleetIssues ?? []).map { [
-            "code": $0.code,
-            "title": $0.title,
-            "detail": maskPath($0.detail),
-            "severity": $0.severity.rawValue
-        ] }
+        let fleetIssuesList: [[String: Any]] = (multi?.fleetIssues ?? []).map { issue in
+            let safeDetail: String
+            if redact && issue.code == "TM_BACKUP_STALE" {
+                safeDetail = "Time Machine backup status stale or unverified (destination and error details redacted)."
+            } else {
+                safeDetail = maskPath(issue.detail)
+            }
+            return [
+                "code": issue.code,
+                "title": issue.title,
+                "detail": safeDetail,
+                "severity": issue.severity.rawValue
+            ]
+        }
 
         let timeMachinePayload: Any = {
             guard let tm = multi?.timeMachineStatus else { return NSNull() }
+            let errorMessageObj: Any
+            if let err = tm.errorMessage {
+                errorMessageObj = redact ? "[REDACTED_ERROR]" : err
+            } else {
+                errorMessageObj = NSNull()
+            }
             return [
                 "isConfigured": tm.isConfigured,
                 "destinationNames": redact ? tm.destinationNames.map { _ in "[REDACTED_DEST]" } : tm.destinationNames,
                 "latestBackupTimestamp": tm.latestBackupTimestamp ?? NSNull(),
                 "ageHours": tm.ageHours ?? NSNull(),
                 "lastCheckedTimestamp": tm.lastCheckedTimestamp,
-                "errorMessage": tm.errorMessage ?? NSNull()
+                "errorMessage": errorMessageObj
             ] as [String: Any]
         }()
 
@@ -318,7 +337,7 @@ final class DiagnosticExporter: @unchecked Sendable {
                     "p95TemperatureCelsius": d.p95TemperatureCelsius,
                     "isControllerUnresponsive": d.isControllerUnresponsive,
                     "issuesCount": d.issues.count,
-                    "advice": dAdvice.map { Self.adviceItemJSON($0, maskPath: maskPath) }
+                    "advice": dAdvice.map { Self.adviceItemJSON($0, serial: d.serialNumber, maskDriveKey: maskDriveKey, maskPath: maskPath) }
                 ]
             },
             "fleetIssues": fleetIssuesList,
@@ -414,7 +433,7 @@ final class DiagnosticExporter: @unchecked Sendable {
                     "severity": $0.severity.rawValue
                 ]}
             ],
-            "advice": snapAdvice.map { Self.adviceItemJSON($0, maskPath: maskPath) },
+            "advice": snapAdvice.map { Self.adviceItemJSON($0, serial: snap.serialNumber, maskDriveKey: maskDriveKey, maskPath: maskPath) },
             "baselines": baselinesSummary,
             "recentActionExecutions": recentActionsList,
             "configuration": [

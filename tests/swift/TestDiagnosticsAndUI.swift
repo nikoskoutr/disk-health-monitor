@@ -1975,6 +1975,7 @@ func runDiagnosticsAndUITests() {
         )
 
         // 1. SURFACE_READ_ERRORS + missing SMART + recent host backup on external disk
+        // Use driveKey == serial to prove redacted JSON/HTML mask serial-keyed advice[].id.
         let surfaceIssue = HealthIssue(
             code: "SURFACE_READ_ERRORS",
             severity: .critical,
@@ -1982,6 +1983,8 @@ func runDiagnosticsAndUITests() {
             detail: "1 damaged extent detected at /Users/\(NSUserName())/secret.bin <script>&\"'"
         )
         var surfaceSnap = makeAdviceTestSnapshot(
+            driveKey: "SECRET_ADV_SERIAL_99",
+            serial: "SECRET_ADV_SERIAL_99",
             severity: .critical,
             smartValid: false,
             smartFreshness: .unavailable,
@@ -2097,12 +2100,25 @@ func runDiagnosticsAndUITests() {
         let unknownAdvice = DriveAdvice.make(snapshot: makeAdviceTestSnapshot(smartValid: true, smartFreshness: .live, smartSourceType: 1), backup: unknownTM)
         assertTrue(unknownAdvice.first?.coverage == .unknown && unknownAdvice.first?.backupEvidence?.hostState == .unknown, "Configured TM with no verified timestamp must report .unknown")
 
-        let failedTM = TimeMachineStatus(isConfigured: false, destinationNames: [], latestBackupTimestamp: nil, ageHours: nil, lastCheckedTimestamp: 1_760_000_000, errorMessage: "tmutil destinationinfo timed out")
+        let failedTM = TimeMachineStatus(isConfigured: false, destinationNames: [], latestBackupTimestamp: nil, ageHours: nil, lastCheckedTimestamp: 1_760_000_000, errorMessage: "tmutil failed on /Volumes/SecretMount (SecretBackupDisk)")
         let failedTmAdvice = DriveAdvice.make(snapshot: makeAdviceTestSnapshot(smartValid: true, smartFreshness: .live, smartSourceType: 1), backup: failedTM)
         assertTrue(failedTmAdvice.first?.coverage == .unknown && failedTmAdvice.first?.backupEvidence?.hostState == .unknown, "Timed-out TM check must report .unknown rather than unconfigured")
+        assertTrue(failedTmAdvice.first?.backupEvidence?.summary.contains("SecretMount") == false && failedTmAdvice.first?.backupEvidence?.summary.contains("SecretBackupDisk") == false, "BackupEvidence.summary must not leak raw tmutil error text")
+
+        let configuredNoBackupErrTM = TimeMachineStatus(isConfigured: true, destinationNames: ["SecretBackupDisk"], latestBackupTimestamp: nil, ageHours: nil, lastCheckedTimestamp: 1_760_000_000, errorMessage: "No backup at /Volumes/SecretMount (SecretBackupDisk)")
+        let cfgErrAdvice = DriveAdvice.make(snapshot: makeAdviceTestSnapshot(smartValid: true, smartFreshness: .live, smartSourceType: 1), backup: configuredNoBackupErrTM)
+        assertTrue(cfgErrAdvice.first?.coverage == .unknown && cfgErrAdvice.first?.backupEvidence?.summary.contains("SecretMount") == false && cfgErrAdvice.first?.backupEvidence?.summary.contains("SecretBackupDisk") == false, "Configured TM error summary must not leak raw tmutil output")
+
+        let staleLinkAdvice = DriveAdvice.make(snapshot: linkSnap, backup: staleTM, staleThresholdHours: 72)
+        assertTrue(staleLinkAdvice.first?.action == .checkTransport, "Isolated USB_LINK_DEGRADED must still sort ahead of stale host backup reminder")
+        assertTrue(!staleLinkAdvice.contains(where: { $0.action == .reviewReplacement }), "Stale TM + USB_LINK_DEGRADED must never recommend replacement")
+        assertTrue(staleLinkAdvice.contains(where: { $0.id.hasSuffix(":verifyBackup:host") }), "Stale host backup reminder should remain listed behind checkTransport")
 
         let disabledAdvice = DriveAdvice.make(snapshot: makeAdviceTestSnapshot(smartValid: true, smartFreshness: .live, smartSourceType: 1), backup: nil, staleThresholdHours: 0)
         assertTrue(disabledAdvice.first?.coverage == .unknown && disabledAdvice.first?.backupEvidence?.hostState == .disabled, "Disabled TM check must report .disabled host state with .unknown coverage")
+
+        let disabledCachedAdvice = DriveAdvice.make(snapshot: makeAdviceTestSnapshot(smartValid: true, smartFreshness: .live, smartSourceType: 1), backup: recentHostTM, staleThresholdHours: 0)
+        assertTrue(disabledCachedAdvice.first?.coverage == .unknown && disabledCachedAdvice.first?.backupEvidence?.hostState == .disabled, "Cached non-nil TM status must still report .disabled when threshold <= 0")
 
         // Verify Time Machine inspection remains disabled when configured off
         final class CountingTMProvider: DiskTelemetryProvider, @unchecked Sendable {
@@ -2131,18 +2147,44 @@ func runDiagnosticsAndUITests() {
         }
         let tmHw = makeMockDiskHardwareMetrics(found: true, bsdName: "disk77", serialNumber: "ADV_NOTM_1", isInternal: false, smartValid: false)
         let tmProvider = CountingTMProvider(hw: tmHw, tmStatus: recentHostTM)
-        ConfigManager.shared.updateConfig {
-            $0.monitorAllDisks = false
-            $0.targetVolumePath = "/Volumes/NoTM"
-            $0.targetDeviceQuery = "disk77"
-            $0.enableActiveCanary = false
-            $0.timeMachineStaleWarningHours = 0
+        let savedConfig = ConfigManager.shared.currentConfig
+        let offMulti: MultiDiskHealthSnapshot
+        do {
+            defer {
+                ConfigManager.shared.updateConfig { $0 = savedConfig }
+            }
+            ConfigManager.shared.updateConfig {
+                $0.monitorAllDisks = false
+                $0.targetVolumePath = "/Volumes/NoTM"
+                $0.targetDeviceQuery = "disk77"
+                $0.enableActiveCanary = false
+                $0.timeMachineStaleWarningHours = 0
+            }
+            offMulti = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: false, telemetryProvider: tmProvider)
         }
-        let offMulti = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: false, telemetryProvider: tmProvider)
         assertTrue(tmProvider.tmCalls == 0, "Time Machine inspection must stay disabled when timeMachineStaleWarningHours == 0")
         assertTrue(offMulti.timeMachineStatus == nil, "timeMachineStatus must remain nil when configured off")
         assertTrue(offMulti.disks.first?.advice?.first?.backupEvidence?.hostState == .disabled, "Monitor must attach disabled backup evidence when TM inspection is off")
         assertTrue(offMulti.disks.first?.advice?.first?.showsMissingSMART == true, "No-SMART disk from monitor must keep showsMissingSMART == true")
+
+        // Exercise redacted timeMachine.errorMessage through monitor multiSnapshot
+        let errTmProvider = CountingTMProvider(hw: tmHw, tmStatus: configuredNoBackupErrTM)
+        do {
+            defer {
+                ConfigManager.shared.updateConfig { $0 = savedConfig }
+            }
+            ConfigManager.shared.updateConfig {
+                $0.monitorAllDisks = false
+                $0.targetVolumePath = "/Volumes/NoTM"
+                $0.targetDeviceQuery = "disk77"
+                $0.enableActiveCanary = false
+                $0.timeMachineStaleWarningHours = 72
+            }
+            _ = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: false, telemetryProvider: errTmProvider)
+        }
+        let redactedErrJSON = DiagnosticExporter.shared.exportDiagnosticReportJSON(snapshot: surfaceSnap, redact: true)
+        assertTrue(!redactedErrJSON.contains("SecretMount") && !redactedErrJSON.contains("SecretBackupDisk"), "Redacted JSON timeMachine.errorMessage must not leak mount paths or destination names")
+        assertTrue(redactedErrJSON.contains("[REDACTED_ERROR]"), "Redacted JSON must replace non-empty timeMachine.errorMessage with [REDACTED_ERROR]")
 
         // TM_BACKUP_STALE fleet rule remains unchanged
         let fleetStale = FleetHealthRulePipeline.evaluateFleetIssues(
@@ -2186,12 +2228,39 @@ func runDiagnosticsAndUITests() {
         if let jsonData = diagJSONStr.data(using: .utf8),
            let parsed = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
            let adviceArr = parsed["advice"] as? [[String: Any]],
-           let evalDict = parsed["evaluation"] as? [String: Any] {
+           let evalDict = parsed["evaluation"] as? [String: Any],
+           let fleetArr = parsed["monitoredFleet"] as? [[String: Any]] {
             assertTrue(evalDict["smartAvailability"] as? String == "SMART unavailable", "JSON evaluation must expose SMART unavailable separately from severity")
             assertTrue(adviceArr.map { $0["action"] as? String ?? "" } == surfaceAdvice.map(\.action.rawValue), "Redacted JSON advice must match exact order")
+            assertTrue(adviceArr.allSatisfy { ($0["id"] as? String ?? "").contains("[REDACTED_SERIAL]") }, "Redacted JSON advice[].id must mask serial-keyed driveKey")
+            for entry in fleetArr {
+                let fleetAdvice = entry["advice"] as? [[String: Any]] ?? []
+                let rawSerial = entry["serialNumber"] as? String ?? ""
+                assertTrue(!rawSerial.contains("SECRET_ADV_SERIAL_99"), "monitoredFleet serial must stay redacted")
+                assertTrue(fleetAdvice.allSatisfy { !($0["id"] as? String ?? "").contains("SECRET_ADV_SERIAL_99") }, "monitoredFleet[].advice[].id must not leak serial")
+            }
         } else {
             assertTrue(false, "Redacted JSON must parse and contain ordered advice array")
         }
+
+        // Verify monitoredFleet[].advice[].id masks serial-keyed driveKey when present in multiSnapshot
+        let serialFleetProvider = CountingTMProvider(hw: makeMockDiskHardwareMetrics(found: true, bsdName: "disk78", serialNumber: "SECRET_ADV_SERIAL_99", isInternal: false, smartValid: false), tmStatus: configuredNoBackupErrTM)
+        do {
+            defer {
+                ConfigManager.shared.updateConfig { $0 = savedConfig }
+            }
+            ConfigManager.shared.updateConfig {
+                $0.monitorAllDisks = false
+                $0.targetVolumePath = "/Volumes/NoTM"
+                $0.targetDeviceQuery = "disk78"
+                $0.enableActiveCanary = false
+                $0.timeMachineStaleWarningHours = 72
+            }
+            _ = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: false, telemetryProvider: serialFleetProvider)
+        }
+        let fleetRedactedJSON = DiagnosticExporter.shared.exportDiagnosticReportJSON(redact: true)
+        assertTrue(!fleetRedactedJSON.contains("SECRET_ADV_SERIAL_99"), "Redacted fleet diagnostic JSON must not leak serial in monitoredFleet[].advice[].id")
+        assertTrue(fleetRedactedJSON.contains("[REDACTED_SERIAL]:"), "Redacted fleet advice[].id must replace serial prefix with [REDACTED_SERIAL]")
 
         let diagHTML = DiagnosticExporter.shared.exportDiagnosticReportHTML(snapshot: surfaceSnap, redact: true)
         assertTrue(!diagHTML.contains("SECRET_ADV_SERIAL_99"), "Redacted HTML must not leak serial")
@@ -2242,24 +2311,44 @@ func runDiagnosticsAndUITests() {
         case .failure(let err):
             assertTrue(false, "Unexpected CLI parse error: \(err.message)")
         }
-        let invalidCases: [[String]] = [
-            ["disk-health", "--volume", "--status"],
-            ["disk-health", "--not-a-flag"],
-            ["disk-health", "stray"],
-            ["disk-health", "--status=1"],
-            ["disk-health", "--format", "yaml"],
-            ["disk-health", "--snooze", "disk1", "CODE"]
+        let invalidCases: [([String], String)] = [
+            (["disk-health", "--volume", "--status"], "Error: Option '--volume' requires a value.\n"),
+            (["disk-health", "--not-a-flag"], "Error: Unrecognized option '--not-a-flag'. Use --help for usage information.\n"),
+            (["disk-health", "stray"], "Error: Unexpected positional argument 'stray'. Use --help for usage information.\n"),
+            (["disk-health", "--status=1"], "Error: Flag '--status' does not accept a value.\n"),
+            (["disk-health", "--format", "yaml"], "Error: Invalid --format 'yaml'. Supported formats: text, json.\n"),
+            (["disk-health", "--snooze", "disk1", "CODE"], "Error: Option '--snooze' requires 3 argument(s), got 2.\n")
         ]
-        for badArgs in invalidCases {
+        for (badArgs, expectedMsg) in invalidCases {
             switch CLIFlagSpec.parse(args: badArgs) {
             case .success:
                 assertTrue(false, "Invalid args \(badArgs) must fail with exit 64")
             case .failure(let err):
                 assertTrue(err.exitCode == 64, "Invalid args \(badArgs) must return exit 64, got \(err.exitCode)")
+                assertTrue(err.message == expectedMsg, "Expected stderr '\(expectedMsg)', got '\(err.message)'")
             }
         }
         assertTrue(CLIFlagSpec.isHeadlessMode(args: ["disk-health", "--status"]), "--status must detect headless CLI mode")
         assertTrue(!CLIFlagSpec.isHeadlessMode(args: ["disk-health", "--menubar"]), "--menubar must not detect headless CLI mode")
+        assertTrue(HealthOutput.formatSmartFreshnessLabel(freshness: .live, ageSeconds: 1.25) == "Live, 1.2s", "formatSmartFreshnessLabel parity check")
+        let encodedSnap = HealthOutput.encodeJSONEncodable(surfaceSnap)
+        assertTrue(encodedSnap.contains("\"overallSeverity\" : \"CRITICAL\"") && encodedSnap.contains("\"advice\""), "HealthOutput JSON keeps legacy keys with additive advice")
+        let cliFleet = HealthOutput.formatFleetStatusReport(
+            multi: MultiDiskHealthSnapshot(
+                timestamp: surfaceSnap.timestamp,
+                formattedTime: surfaceSnap.formattedTime,
+                formattedShortTime: surfaceSnap.formattedShortTime,
+                overallSeverity: .critical,
+                worstHealthScore: surfaceSnap.healthScore,
+                averageHealthScore: surfaceSnap.healthScore,
+                totalIssuesCount: 1,
+                disks: [surfaceSnap],
+                fleetIssues: [],
+                timeMachineStatus: recentHostTM
+            ),
+            config: ConfigManager.shared.currentConfig
+        )
+        assertTrue(cliFleet.contains("SMART unavailable") && cliFleet.contains("Verify backup coverage") && cliFleet.contains("Review replacement plan"), "Fleet status report must separate SMART availability and render ordered advice")
 
         print("  [OK] DriveAdvice priorities, backup evidence, cross-surface parity, and CLI extraction verified")
     }

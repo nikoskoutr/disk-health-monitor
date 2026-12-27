@@ -1514,17 +1514,18 @@ extension DriveAdvice {
     ) -> BackupEvidence {
         let isExternal = !snapshot.isInternal || snapshot.isRemovable
 
+        if staleThresholdHours <= 0 {
+            return BackupEvidence(
+                hostState: .disabled,
+                coverage: .unknown,
+                latestBackupTimestamp: nil,
+                ageHours: nil,
+                isExternalTarget: isExternal,
+                summary: "Time Machine inspection is disabled (threshold 0h); backup coverage is unknown."
+            )
+        }
+
         guard let tm = backup else {
-            if staleThresholdHours <= 0 {
-                return BackupEvidence(
-                    hostState: .disabled,
-                    coverage: .unknown,
-                    latestBackupTimestamp: nil,
-                    ageHours: nil,
-                    isExternalTarget: isExternal,
-                    summary: "Time Machine inspection is disabled (threshold 0h); backup coverage is unknown."
-                )
-            }
             return BackupEvidence(
                 hostState: .unknown,
                 coverage: .unknown,
@@ -1543,7 +1544,7 @@ extension DriveAdvice {
                     latestBackupTimestamp: nil,
                     ageHours: nil,
                     isExternalTarget: isExternal,
-                    summary: "Backup status unknown (Time Machine check failed: \(err))."
+                    summary: "Backup status unknown (Time Machine check failed or timed out)."
                 )
             }
             return BackupEvidence(
@@ -1561,14 +1562,13 @@ extension DriveAdvice {
               let ageHours = tm.ageHours,
               ageHours.isFinite,
               ageHours >= 0 else {
-            let suffix = (tm.errorMessage?.isEmpty == false) ? " (\(tm.errorMessage!))" : ""
             return BackupEvidence(
                 hostState: .unknown,
                 coverage: .unknown,
                 latestBackupTimestamp: nil,
                 ageHours: nil,
                 isExternalTarget: isExternal,
-                summary: "Host Time Machine is configured, but no completed backup timestamp could be verified\(suffix)."
+                summary: "Host Time Machine is configured, but no completed backup timestamp could be verified."
             )
         }
 
@@ -1949,10 +1949,23 @@ extension DriveAdvice {
             if lhs.priority != rhs.priority {
                 return lhs.priority > rhs.priority
             }
-            if lhs.action.sortOrder != rhs.action.sortOrder {
-                return lhs.action.sortOrder < rhs.action.sortOrder
+            let lhsRank = sortRank(for: lhs)
+            let rhsRank = sortRank(for: rhs)
+            if lhsRank != rhsRank {
+                return lhsRank < rhsRank
             }
             return lhs.id < rhs.id
         }
+    }
+
+    private static func sortRank(for item: DriveAdvice) -> Int {
+        // Keep advisory host-backup reminders behind active drive fault checks (e.g. transport warnings).
+        if item.id.hasSuffix(":verifyBackup:host") {
+            return 8
+        }
+        if item.action == .monitor {
+            return 9
+        }
+        return item.action.sortOrder
     }
 }
