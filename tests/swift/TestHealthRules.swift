@@ -2763,6 +2763,19 @@ func runHealthRulesTests() {
         )
         assertTrue(DriveIdentity.resolve(serial: "CLONE123", bsd: "disk11", mediaUUID: uuidA, known: [legacyClone], serialCount: 2) == nil, "Connected clones must not inherit legacy UUID-less record")
 
+        // Lone legacy UUID-less composite key (e.g. Build 19 disambiguated clone whose peer record is missing)
+        let loneLegacyComposite = KnownDriveRecord(
+            driveKey: "CLONE123#disk10",
+            productName: "CloneBridge",
+            serialNumber: "CLONE123",
+            lastMountPoint: "/Volumes/CloneA",
+            lastBsdName: "disk10",
+            lastSeenTimestamp: 1_760_000_000,
+            mediaUUID: nil
+        )
+        assertTrue(DriveIdentity.resolve(serial: "CLONE123", bsd: "disk10", mediaUUID: uuidA, known: [loneLegacyComposite], serialCount: 1) == nil, "Lone legacy UUID-less composite key must not bind an incoming UUID at serialCount==1")
+        assertTrue(DriveIdentity.resolve(serial: "CLONE123", bsd: "disk10", mediaUUID: nil, known: [loneLegacyComposite], serialCount: 1) == nil, "Lone legacy UUID-less composite key must not be inherited without UUID at serialCount==1")
+
         // Multiple known records sharing serial when only one clone is connected without UUID -> nil
         assertTrue(DriveIdentity.resolve(serial: "CLONE123", bsd: "disk11", mediaUUID: nil, known: known, serialCount: 1) == nil, "Multiple known records sharing serial without UUID must return nil even at serialCount==1")
 

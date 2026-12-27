@@ -1009,6 +1009,11 @@ enum DriveIdentity {
             if cleanUUID == nil && existingUUID != nil {
                 return nil
             }
+            // Legacy composite keys (e.g. "CLONE123#disk10") indicate prior disambiguation;
+            // never bind or inherit a UUID-less composite key by serial alone.
+            if existingUUID == nil && existing.driveKey != cleanSerial {
+                return nil
+            }
             return existing.driveKey
         }
 
