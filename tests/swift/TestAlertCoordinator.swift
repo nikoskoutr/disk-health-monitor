@@ -474,4 +474,248 @@ func runAlertCoordinatorTests() {
 
     }
 
+    testWakeDrain()
+    testLateProbeAfterRemount()
+}
+
+private func testWakeDrain() {
+    print("=== Swift Unit Test: testWakeDrain (Lease Contention, Sleep Skip & Recovery) ===")
+    let outboxPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("dhm_wake_drain_\(UUID().uuidString).jsonl")
+    defer {
+        try? FileManager.default.removeItem(atPath: outboxPath)
+        try? FileManager.default.removeItem(atPath: "\(outboxPath).lock")
+        try? FileManager.default.removeItem(atPath: "\(outboxPath).drain.lock")
+    }
+
+    let outbox = AlertOutboxStore(customFilePath: outboxPath)
+    let contender = AlertOutboxStore(customFilePath: outboxPath)
+    let t0: TimeInterval = 1_700_010_000.0
+
+    final class WakeDrainTestState: @unchecked Sendable {
+        let lock = NSLock()
+        var sleeping = true
+        var sends = 0
+        var sendsDuringSleep = 0
+        var deliveredTitles: [String] = []
+        var blockFirstSend = true
+    }
+
+    let testState = WakeDrainTestState()
+    let senderEntered = DispatchSemaphore(value: 0)
+    let releaseSender = DispatchSemaphore(value: 0)
+
+    let coordinator = AlertCoordinator(
+        outbox: outbox,
+        isSystemSleepingProvider: {
+            testState.lock.lock(); defer { testState.lock.unlock() }
+            return testState.sleeping
+        },
+        canAttemptItemProvider: { item, _ in
+            return item.channel == .telegram
+        },
+        deliveryHandler: { item, _ in
+            testState.lock.lock()
+            testState.sends += 1
+            if testState.sleeping { testState.sendsDuringSleep += 1 }
+            let shouldBlock = testState.blockFirstSend
+            testState.blockFirstSend = false
+            testState.lock.unlock()
+
+            if shouldBlock {
+                senderEntered.signal()
+                _ = releaseSender.wait(timeout: .now() + 5.0)
+            }
+            testState.lock.lock()
+            testState.deliveredTitles.append(item.title)
+            testState.lock.unlock()
+            return (true, nil, "")
+        }
+    )
+
+    outbox.enqueue(
+        channel: .telegram,
+        driveKey: "D_WAKE",
+        issueCode: "TEMP_CRITICAL",
+        title: "First",
+        eventType: "health_alert",
+        htmlText: "<b>First</b>",
+        snapshotJSON: nil,
+        nowTs: t0,
+        retryAfterSeconds: nil,
+        lastError: "Offline"
+    )
+    outbox.enqueue(
+        channel: .webhook,
+        driveKey: "D_WAKE",
+        issueCode: "DISABLED_CH",
+        title: "DisabledWebhook",
+        eventType: "health_alert",
+        htmlText: nil,
+        snapshotJSON: Data("{}".utf8),
+        nowTs: t0,
+        retryAfterSeconds: nil,
+        lastError: "Unconfigured"
+    )
+
+    // Sleep must suppress draining without advancing attempts
+    coordinator.scheduleOutboxDrain(now: t0 + 35.0)
+    coordinator.waitForPendingNotifications(timeout: 2.0)
+    testState.lock.lock()
+    let sleepSends = testState.sendsDuringSleep
+    testState.lock.unlock()
+    assertTrue(sleepSends == 0, "Drains scheduled during sleep must not send (got \(sleepSends))")
+    assertTrue(outbox.pendingItems(nowTs: t0 + 35.0).first(where: { $0.channel == .telegram })?.attemptCount == 0, "Sleep-skipped item must keep attemptCount == 0")
+
+    // Wake and start first drain; block inside fake sender
+    testState.lock.lock()
+    testState.sleeping = false
+    testState.lock.unlock()
+    coordinator.scheduleOutboxDrain(now: t0 + 35.0)
+    assertTrue(senderEntered.wait(timeout: .now() + 3.0) == .success, "First awake drain must enter fake sender")
+
+    // Second lease contention must fail nonblocking while first drain holds lease
+    let secondLease = contender.acquireDrainLease()
+    assertTrue(secondLease == nil, "Second drain lease must fail nonblocking while drain is active")
+    let drainLockPerms = (try? FileManager.default.attributesOfItem(atPath: outbox.drainLockPath)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    assertTrue((drainLockPerms & 0o777) == 0o600, "Drain lock file must have 0600 permissions, got \(String(drainLockPerms, radix: 8))")
+
+    // Schedule a second refresh while first drain is blocked and replace same key (proves data lock is free)
+    coordinator.scheduleOutboxDrain(now: t0 + 35.0)
+    outbox.enqueue(
+        channel: .telegram,
+        driveKey: "D_WAKE",
+        issueCode: "TEMP_CRITICAL",
+        title: "Second",
+        eventType: "health_alert",
+        htmlText: "<b>Second</b>",
+        snapshotJSON: nil,
+        nowTs: t0 + 36.0,
+        retryAfterSeconds: nil,
+        lastError: "Newer"
+    )
+
+    // Unblock first sender and wait for drain completion
+    releaseSender.signal()
+    coordinator.waitForPendingNotifications(timeout: 3.0)
+
+    testState.lock.lock()
+    let sendsAfterFirst = testState.sends
+    testState.lock.unlock()
+    let itemsAfterFirst = outbox.pendingItems(nowTs: t0 + 37.0)
+    let newerItem = itemsAfterFirst.first(where: { $0.channel == .telegram })
+    let newerItemSurvived = (newerItem?.title == "Second" && newerItem?.attemptCount == 0)
+    let disabledItem = itemsAfterFirst.first(where: { $0.channel == .webhook })
+    assertTrue(sendsAfterFirst == 1, "Expected sends == 1 with contended lease and duplicate refresh, got \(sendsAfterFirst)")
+    assertTrue(newerItemSurvived, "Same-key replacement enqueued during network send must survive intact")
+    assertTrue(disabledItem?.title == "DisabledWebhook" && disabledItem?.attemptCount == 0, "Disabled channel item must stay pending without incrementing attemptCount")
+
+    // Lease must be released after drain returns
+    let postLease = contender.acquireDrainLease()
+    assertTrue(postLease != nil, "Drain lease must be released when drain returns")
+    postLease?.release()
+
+    // Advance past due date for Second (t0 + 36 + 30 = t0 + 66) and verify recovery
+    coordinator.scheduleOutboxDrain(now: t0 + 70.0)
+    coordinator.waitForPendingNotifications(timeout: 3.0)
+    testState.lock.lock()
+    let finalSends = testState.sends
+    let finalTitles = testState.deliveredTitles
+    testState.lock.unlock()
+    let remainingAfterRecovery = outbox.pendingItems(nowTs: t0 + 70.0)
+    assertTrue(finalSends == 2 && finalTitles == ["First", "Second"], "Recovery drain must deliver Second once due (sends=\(finalSends), titles=\(finalTitles))")
+    assertTrue(remainingAfterRecovery.count == 1 && remainingAfterRecovery.first?.channel == .webhook, "Only disabled webhook item should remain pending after recovery")
+    print("  [OK] testWakeDrain verified")
+}
+
+private func testLateProbeAfterRemount() {
+    print("=== Swift Unit Test: testLateProbeAfterRemount (Generation Invalidation & Quarantine) ===")
+    let mount = "/Volumes/RemountTest_\(UUID().uuidString)"
+    let prober = ParallelDriveProber.shared
+    prober.clearQuarantinedMount(mount)
+    defer { prober.clearQuarantinedMount(mount) }
+
+    final class RemountMockProvider: DiskTelemetryProvider, @unchecked Sendable {
+        let mount: String
+        private let lock = NSLock()
+        private var callCount = 0
+        let oldProbeEntered = DispatchSemaphore(value: 0)
+        let oldProbeRelease = DispatchSemaphore(value: 0)
+        let oldProbeFinished = DispatchSemaphore(value: 0)
+        var thirdProbeDelaySec: TimeInterval = 0
+
+        init(mount: String) { self.mount = mount }
+        func readHardwareMetrics(query: String) -> DiskHardwareMetrics { DiskHardwareMetrics() }
+        func listAllDevices(maxCount: Int) -> [DiskHardwareMetrics] { [] }
+        func findMountPoint(forBsdName bsdName: String) -> String? { mount }
+        func inspectFilesystem(mountPath: String) -> FilesystemMountMetrics {
+            lock.lock()
+            callCount += 1
+            let n = callCount
+            let delay = thirdProbeDelaySec
+            lock.unlock()
+            if n == 1 {
+                oldProbeEntered.signal()
+                _ = oldProbeRelease.wait(timeout: .now() + 5.0)
+                oldProbeFinished.signal()
+                return FilesystemMountMetrics(isMounted: true, mountPoint: mount, filesystemType: "apfs", totalBytes: 1_000_000_000, freeBytes: 500_000_000, usedBytes: 500_000_000, usedPercent: 50.0)
+            }
+            if n >= 3 && delay > 0 {
+                Thread.sleep(forTimeInterval: delay)
+            }
+            return FilesystemMountMetrics(isMounted: true, mountPoint: mount, filesystemType: "apfs", totalBytes: 2_000_000_000, freeBytes: 1_000_000_000, usedBytes: 1_000_000_000, usedPercent: 50.0)
+        }
+        func checkSubpaths(mountPoint: String, isMounted: Bool, requiredSubpaths: [String]) -> [String: Bool] { [:] }
+        func runCanaryProbe(targetMount: String, force: Bool, nowTs: TimeInterval) -> CanaryProbeResult {
+            CanaryProbeResult(ok: true, latencyMs: 1.0, error: "")
+        }
+        func currentHostThermalState() -> ProcessInfo.ThermalState { .nominal }
+        func isDarkWakeActive() -> Bool { false }
+        func inspectApfsContainer(mountPath: String) -> ApfsContainerFleetMetrics? { nil }
+    }
+
+    let provider = RemountMockProvider(mount: mount)
+    let target = DriveProbeTarget(driveKey: "rm_drv", mountPath: mount, isInternal: false, runCanary: false)
+
+    // 1. Trigger timeout and quarantine on pre-remount generation
+    let res1 = prober.probeAll(targets: [target], timeoutSeconds: 0.15, telemetry: provider)
+    assertTrue(provider.oldProbeEntered.wait(timeout: .now() + 1.0) == .success, "Old probe must have entered provider")
+    assertTrue(res1["rm_drv"]?.timedOut == true, "Hung pre-remount probe must time out")
+    assertTrue(prober.isMountQuarantined(mount), "Timed-out external mount must be quarantined")
+
+    // 2. Actual remount invalidates stale probe generation and clears quarantine
+    prober.clearQuarantinedMount(mount)
+    assertTrue(!prober.isMountQuarantined(mount), "Remount must clear quarantine immediately")
+
+    // 3. Fresh probe runs and succeeds while delayed old probe is still blocked
+    let res2 = prober.probeAll(targets: [target], timeoutSeconds: 1.0, telemetry: provider)
+    assertTrue(res2["rm_drv"]?.timedOut == false, "Fresh post-remount probe must not time out")
+    assertTrue(res2["rm_drv"]?.isQuarantined == false, "Fresh post-remount probe must not be quarantined")
+    assertTrue(res2["rm_drv"]?.fsMetrics.totalBytes == 2_000_000_000, "Fresh post-remount probe must return post-remount filesystem metrics")
+    assertTrue(!prober.isMountQuarantined(mount), "isMountQuarantined(mount) must be false after fresh success")
+
+    // 4. Release delayed old result; must stay unquarantined and must not overwrite cached post-remount FS metrics
+    provider.oldProbeRelease.signal()
+    assertTrue(provider.oldProbeFinished.wait(timeout: .now() + 2.0) == .success, "Delayed old probe must finish cleanly")
+    Thread.sleep(forTimeInterval: 0.05)
+    assertTrue(!prober.isMountQuarantined(mount), "Delayed old completion must leave mount unquarantined")
+
+    provider.thirdProbeDelaySec = 0.25
+    let g = DispatchGroup()
+    let capLock = NSLock()
+    var overlapRes: DriveProbeResult?
+    g.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        _ = prober.probeAll(targets: [target], timeoutSeconds: 1.0, telemetry: provider)
+        g.leave()
+    }
+    Thread.sleep(forTimeInterval: 0.05)
+    g.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        let r = prober.probeAll(targets: [target], timeoutSeconds: 1.0, telemetry: provider)
+        capLock.lock(); overlapRes = r["rm_drv"]; capLock.unlock()
+        g.leave()
+    }
+    g.wait()
+    assertTrue(overlapRes?.fsMetrics.totalBytes == 2_000_000_000, "Delayed old probe must not overwrite cached post-remount FS metrics (got \(overlapRes?.fsMetrics.totalBytes ?? 0))")
+    print("  [OK] testLateProbeAfterRemount verified")
 }

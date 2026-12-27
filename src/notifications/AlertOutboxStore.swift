@@ -3,8 +3,10 @@
 // Module: Layer 3 (Notifications & Alerting)
 // Purpose: Durable 0600 JSONL delivery outbox with per-(channel, driveKey, issueCode)
 //          deduplication, exponential backoff (30s -> 2m -> 10m -> 30m), HTTP 429
-//          Retry-After support, 50-item cap, and 24h TTL.
-// Concurrency: Thread-safe NSLock + cross-process flock on alert_outbox.lock.
+//          Retry-After support, 50-item cap, 24h TTL, and cross-process nonblocking
+//          drain lease. Delivery is at-least-once after a crash.
+// Concurrency: Thread-safe NSLock + cross-process flock on alert_outbox.lock (data only,
+//              released during network calls) and alert_outbox.jsonl.drain.lock (drain lease).
 // ============================================================================
 
 import Foundation
@@ -31,7 +33,34 @@ struct AlertOutboxItem: Codable, Sendable, Equatable {
     var lastError: String
 }
 
+/// Exclusive nonblocking cross-process drain lease backed by a dedicated 0600 lock file.
+final class AlertOutboxDrainLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fd: Int32
+
+    fileprivate init(fd: Int32) {
+        self.fd = fd
+    }
+
+    func release() {
+        lock.lock()
+        let current = fd
+        fd = -1
+        lock.unlock()
+        if current >= 0 {
+            _ = flock(current, LOCK_UN)
+            close(current)
+        }
+    }
+
+    deinit {
+        release()
+    }
+}
+
 /// Durable retry outbox preventing alert loss during transient network/DNS outages or locked Keychain states.
+/// Delivery is at-least-once after a crash: if a process terminates after a remote endpoint accepts an alert
+/// but before the atomic outbox update commits, the next eligible drain may redeliver that item.
 final class AlertOutboxStore: @unchecked Sendable {
     static let shared = AlertOutboxStore()
 
@@ -46,8 +75,42 @@ final class AlertOutboxStore: @unchecked Sendable {
         customFilePath ?? "\(ConfigManager.shared.stateDir)/alert_outbox.jsonl"
     }
 
+    /// Dedicated lock file serializing alert drains across GUI, CLI, and metrics processes.
+    var drainLockPath: String {
+        "\(filePath).drain.lock"
+    }
+
     init(customFilePath: String? = nil) {
         self.customFilePath = customFilePath
+    }
+
+    /// Acquires an exclusive nonblocking cross-process drain lease (`O_NOFOLLOW | O_CLOEXEC`, `0600`).
+    /// Returns `nil` when another process/thread holds the lease or the lock file cannot be opened safely.
+    func acquireDrainLease() -> AlertOutboxDrainLease? {
+        let path = drainLockPath
+        let parentDir = (path as NSString).deletingLastPathComponent
+        if !parentDir.isEmpty {
+            try? FileManager.default.createDirectory(
+                atPath: parentDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            close(fd)
+            return nil
+        }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            close(fd)
+            return nil
+        }
+        if (st.st_mode & 0o777) != 0o600 {
+            _ = fchmod(fd, 0o600)
+        }
+        return AlertOutboxDrainLease(fd: fd)
     }
 
     private func withFileLock<T>(_ body: () -> T) -> T {
@@ -170,12 +233,21 @@ final class AlertOutboxStore: @unchecked Sendable {
     }
 
     /// Drains due outbox items up to `maxDurationSeconds`, removing delivered items and backing off failures.
+    /// Acquires the dedicated nonblocking drain lease so competing GUI/CLI/metrics drains never duplicate
+    /// in-flight deliveries, while keeping `alert_outbox.lock` free during network calls.
+    /// Delivery is at-least-once after a crash.
     @discardableResult
     func drainDueItems(
         nowTs: TimeInterval = Date().timeIntervalSince1970,
         maxDurationSeconds: TimeInterval = 10.0,
+        shouldAttempt: (AlertOutboxItem) -> Bool = { _ in true },
         sender: (AlertOutboxItem) -> (ok: Bool, retryAfterSeconds: TimeInterval?, error: String)
     ) -> (delivered: Int, remaining: Int) {
+        guard let lease = acquireDrainLease() else {
+            return (0, pendingItems(nowTs: nowTs).count)
+        }
+        defer { lease.release() }
+
         let deadline = ProcessInfo.processInfo.systemUptime + max(0.5, maxDurationSeconds)
         lock.lock()
         let snapshotItems = withFileLock { loadItemsLocked(nowTs: nowTs) }
@@ -188,6 +260,7 @@ final class AlertOutboxStore: @unchecked Sendable {
         for item in snapshotItems {
             if ProcessInfo.processInfo.systemUptime >= deadline { break }
             guard item.nextAttemptAt <= nowTs else { continue }
+            guard shouldAttempt(item) else { continue }
             let result = sender(item)
             if result.ok {
                 outcomes.append((item, nil))

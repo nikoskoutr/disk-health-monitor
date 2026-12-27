@@ -501,7 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let volumeURL = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
         let volumePath = volumeURL?.path
-        if let vp = volumePath {
+        if note.name == NSWorkspace.didMountNotification, let vp = volumePath {
             ParallelDriveProber.shared.clearQuarantinedMount(vp)
         }
         guard AppDelegate.shouldProcessVolumeNotification(volumePath: volumePath) else {
@@ -589,6 +589,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.updateDiskCache()
                 }
                 let multi = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: runForceCanary, allowNotifications: true)
+                if !DiskHealthMonitor.shared.isSystemSleeping {
+                    AlertCoordinator.shared.scheduleOutboxDrain(now: Date().timeIntervalSince1970)
+                }
                 DispatchQueue.main.async { [runRefreshDiskCache] in
                     if runRefreshDiskCache {
                         if self.isMenuOpen {

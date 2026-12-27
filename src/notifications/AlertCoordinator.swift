@@ -29,8 +29,27 @@ final class AlertCoordinator: @unchecked Sendable {
     ]
 
     private let notificationGroup = DispatchGroup()
+    private let drainStateLock = NSLock()
+    private var isDrainInFlight = false
+    private let outbox: AlertOutboxStore
+    private let isSystemSleepingProvider: @Sendable () -> Bool
+    private let allowNotificationsProvider: @Sendable () -> Bool
+    private let canAttemptItemProvider: (@Sendable (AlertOutboxItem, TimeInterval) -> Bool)?
+    private let deliveryHandler: (@Sendable (AlertOutboxItem, TimeInterval) -> (ok: Bool, retryAfterSeconds: TimeInterval?, error: String))?
 
-    private init() {}
+    init(
+        outbox: AlertOutboxStore = .shared,
+        isSystemSleepingProvider: @escaping @Sendable () -> Bool = { DiskHealthMonitor.shared.isSystemSleeping },
+        allowNotificationsProvider: @escaping @Sendable () -> Bool = { true },
+        canAttemptItemProvider: (@Sendable (AlertOutboxItem, TimeInterval) -> Bool)? = nil,
+        deliveryHandler: (@Sendable (AlertOutboxItem, TimeInterval) -> (ok: Bool, retryAfterSeconds: TimeInterval?, error: String))? = nil
+    ) {
+        self.outbox = outbox
+        self.isSystemSleepingProvider = isSystemSleepingProvider
+        self.allowNotificationsProvider = allowNotificationsProvider
+        self.canAttemptItemProvider = canAttemptItemProvider
+        self.deliveryHandler = deliveryHandler
+    }
 
     /// Returns true if an issue is currently snoozed (per-issue or drive-wide wildcard).
     static func isIssueSnoozed(driveKey: String, issueCode: String, in state: DiskPersistentState, nowTs: TimeInterval) -> Bool {
@@ -552,62 +571,150 @@ final class AlertCoordinator: @unchecked Sendable {
         }
     }
 
-    /// Drains due alert outbox retries (used both by Menu Bar polls and headless CLI `--check` before exit).
-    @discardableResult
-    func drainOutbox(maxDurationSeconds: TimeInterval = 10.0) -> (delivered: Int, remaining: Int) {
-        return AlertOutboxStore.shared.drainDueItems(maxDurationSeconds: maxDurationSeconds) { item in
-            switch item.channel {
-            case .telegram:
-                guard let html = item.htmlText, !html.isEmpty else {
-                    return (true, nil, "")
-                }
-                let token = ConfigManager.shared.resolvedTelegramBotToken.trimmingCharacters(in: .whitespacesAndNewlines)
-                let chatId = ConfigManager.shared.resolvedTelegramChatId.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !token.isEmpty && !chatId.isEmpty else {
-                    return (false, 120.0, SecretStore.shared.isKeychainLockedWarning ? "Keychain locked" : "Telegram unconfigured")
-                }
-                let sem = DispatchSemaphore(value: 0)
-                let box = LockedDeliveryOutcome()
-                TelegramNotifier.shared.sendMessageDetailedAsync(htmlText: html, disableNotification: false) { ok, retryAfter, err in
-                    box.set((ok, retryAfter, err))
-                    sem.signal()
-                }
-                if sem.wait(timeout: .now() + 8.0) == .timedOut {
-                    return (false, nil, "Telegram outbox retry timed out")
-                }
-                return box.get()
+    /// Schedules a coalesced utility-QoS outbox drain with a 5s scheduling budget after awake refreshes.
+    /// Avoids extra timers, skips sleeping or suppressed sessions, and relies on the shared nonblocking
+    /// drain lease in `AlertOutboxStore`. Delivery is at-least-once after a crash.
+    func scheduleOutboxDrain(now: TimeInterval = Date().timeIntervalSince1970) {
+        guard !isSystemSleepingProvider(), allowNotificationsProvider() else { return }
+        guard FileManager.default.fileExists(atPath: outbox.filePath) else { return }
 
-            case .webhook:
-                let url = ConfigManager.shared.resolvedWebhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !url.isEmpty else {
-                    return (false, 120.0, SecretStore.shared.isKeychainLockedWarning ? "Keychain locked" : "Webhook unconfigured")
-                }
-                guard let data = item.snapshotJSON,
-                      let snap = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: data) else {
-                    return (true, nil, "")
-                }
-                let sem = DispatchSemaphore(value: 0)
-                let box = LockedDeliveryOutcome()
-                WebhookNotifier.shared.sendWebhookDetailedAsync(snapshot: snap, title: item.title, eventType: item.eventType) { ok, retryAfter, err in
-                    box.set((ok, retryAfter, err))
-                    sem.signal()
-                }
-                if sem.wait(timeout: .now() + 8.0) == .timedOut {
-                    return (false, nil, "Webhook outbox retry timed out")
-                }
-                return box.get()
-
-            case .script:
-                guard let data = item.snapshotJSON,
-                      let snap = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: data),
-                      case .success(let path) = Self.validateExecutableScript(rawPath: ConfigManager.shared.resolvedAlertScriptPath, missingReason: "") else {
-                    return (true, nil, "")
-                }
-                let env = Self.makeCleanAlertScriptEnvironment(snapshot: snap, title: item.title, eventType: item.eventType)
-                let res = SubprocessRunner.run(executable: path, arguments: [], environment: env, timeoutSeconds: 8.0)
-                return (res.exitCode == 0 && !res.timedOut, nil, res.combinedOutput)
-            }
+        drainStateLock.lock()
+        if isDrainInFlight {
+            drainStateLock.unlock()
+            return
         }
+        isDrainInFlight = true
+        drainStateLock.unlock()
+
+        let group = notificationGroup
+        group.enter()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer {
+                self?.drainStateLock.lock()
+                self?.isDrainInFlight = false
+                self?.drainStateLock.unlock()
+                group.leave()
+            }
+            guard let self = self,
+                  !self.isSystemSleepingProvider(),
+                  self.allowNotificationsProvider() else {
+                return
+            }
+            _ = self.drainOutbox(nowTs: now, maxDurationSeconds: 5.0)
+        }
+    }
+
+    private func defaultCanAttemptItem(_ item: AlertOutboxItem, nowTs: TimeInterval, loadedState: DiskPersistentState?) -> Bool {
+        guard !isSystemSleepingProvider(), allowNotificationsProvider() else { return false }
+        if let state = loadedState,
+           (item.eventType == "health_alert" || item.eventType == "fleet_alert"),
+           Self.isIssueSnoozed(driveKey: item.driveKey, issueCode: item.issueCode, in: state, nowTs: nowTs) {
+            return false
+        }
+        switch item.channel {
+        case .telegram:
+            let token = ConfigManager.shared.resolvedTelegramBotToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            let chatId = ConfigManager.shared.resolvedTelegramChatId.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !token.isEmpty && !chatId.isEmpty
+        case .webhook:
+            let url = ConfigManager.shared.resolvedWebhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !url.isEmpty
+        case .script:
+            if case .success = Self.validateExecutableScript(rawPath: ConfigManager.shared.resolvedAlertScriptPath, missingReason: "") {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// Drains due alert outbox retries (used by Menu Bar wake/background refreshes, metrics polls, and CLI `--check`).
+    /// Skips disabled channels, locked credentials, sleeping sessions, and snoozed alerts without advancing
+    /// retry counts. Shares a nonblocking process-wide drain lease via `AlertOutboxStore`.
+    /// Delivery is at-least-once after a crash.
+    @discardableResult
+    func drainOutbox(
+        nowTs: TimeInterval = Date().timeIntervalSince1970,
+        maxDurationSeconds: TimeInterval = 10.0
+    ) -> (delivered: Int, remaining: Int) {
+        guard !isSystemSleepingProvider(), allowNotificationsProvider() else {
+            return (0, outbox.pendingItems(nowTs: nowTs).count)
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0.5, maxDurationSeconds)
+        var didLoadState = false
+        var cachedState: DiskPersistentState? = nil
+
+        return outbox.drainDueItems(
+            nowTs: nowTs,
+            maxDurationSeconds: maxDurationSeconds,
+            shouldAttempt: { item in
+                guard !isSystemSleepingProvider(), allowNotificationsProvider() else { return false }
+                if let customCheck = canAttemptItemProvider {
+                    return customCheck(item, nowTs)
+                }
+                if !didLoadState {
+                    didLoadState = true
+                    cachedState = PersistentStateStore.loadStateIfAvailable()
+                }
+                return defaultCanAttemptItem(item, nowTs: nowTs, loadedState: cachedState)
+            },
+            sender: { item in
+                let remainingBudget = max(0.5, min(8.0, deadline - ProcessInfo.processInfo.systemUptime))
+                if let handler = deliveryHandler {
+                    return handler(item, remainingBudget)
+                }
+                switch item.channel {
+                case .telegram:
+                    guard let html = item.htmlText, !html.isEmpty else {
+                        return (true, nil, "")
+                    }
+                    let token = ConfigManager.shared.resolvedTelegramBotToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let chatId = ConfigManager.shared.resolvedTelegramChatId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !token.isEmpty && !chatId.isEmpty else {
+                        return (false, 120.0, SecretStore.shared.isKeychainLockedWarning ? "Keychain locked" : "Telegram unconfigured")
+                    }
+                    let sem = DispatchSemaphore(value: 0)
+                    let box = LockedDeliveryOutcome()
+                    TelegramNotifier.shared.sendMessageDetailedAsync(htmlText: html, disableNotification: false) { ok, retryAfter, err in
+                        box.set((ok, retryAfter, err))
+                        sem.signal()
+                    }
+                    if sem.wait(timeout: .now() + remainingBudget) == .timedOut {
+                        return (false, nil, "Telegram outbox retry timed out")
+                    }
+                    return box.get()
+
+                case .webhook:
+                    let url = ConfigManager.shared.resolvedWebhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !url.isEmpty else {
+                        return (false, 120.0, SecretStore.shared.isKeychainLockedWarning ? "Keychain locked" : "Webhook unconfigured")
+                    }
+                    guard let data = item.snapshotJSON,
+                          let snap = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: data) else {
+                        return (true, nil, "")
+                    }
+                    let sem = DispatchSemaphore(value: 0)
+                    let box = LockedDeliveryOutcome()
+                    WebhookNotifier.shared.sendWebhookDetailedAsync(snapshot: snap, title: item.title, eventType: item.eventType) { ok, retryAfter, err in
+                        box.set((ok, retryAfter, err))
+                        sem.signal()
+                    }
+                    if sem.wait(timeout: .now() + remainingBudget) == .timedOut {
+                        return (false, nil, "Webhook outbox retry timed out")
+                    }
+                    return box.get()
+
+                case .script:
+                    guard let data = item.snapshotJSON,
+                          let snap = try? JSONDecoder().decode(DiskHealthSnapshot.self, from: data),
+                          case .success(let path) = Self.validateExecutableScript(rawPath: ConfigManager.shared.resolvedAlertScriptPath, missingReason: "") else {
+                        return (true, nil, "")
+                    }
+                    let env = Self.makeCleanAlertScriptEnvironment(snapshot: snap, title: item.title, eventType: item.eventType)
+                    let res = SubprocessRunner.run(executable: path, arguments: [], environment: env, timeoutSeconds: remainingBudget)
+                    return (res.exitCode == 0 && !res.timedOut, nil, res.combinedOutput)
+                }
+            }
+        )
     }
 }
 

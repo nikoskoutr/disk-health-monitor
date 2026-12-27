@@ -42,9 +42,15 @@ final class ParallelDriveProber: @unchecked Sendable {
 
     private static let quarantineTtlSeconds: TimeInterval = 120.0
 
+    private struct InFlightProbeState {
+        let gen: UInt64
+        var timedOut: Bool
+    }
+
     private let lock = NSLock()
     private var quarantinedUntilByMount: [String: TimeInterval] = [:]
-    private var inFlightMounts = Set<String>()
+    private var probeGenerationByMount: [String: UInt64] = [:]
+    private var inFlightStateByMount: [String: InFlightProbeState] = [:]
     private var lastKnownFsByMount: [String: FilesystemMountMetrics] = [:]
     private var leakedWorkerCount: Int = 0
     private static let maxHealthyExternalWorkers = 4
@@ -87,13 +93,18 @@ final class ParallelDriveProber: @unchecked Sendable {
         return false
     }
 
-    /// Clears a mount path from quarantine (e.g. upon DiskArbitration mount notification).
-    /// Leaves `inFlightMounts` strictly owned by active worker `defer` blocks so live probes cannot double-launch.
+    /// Invalidates stale probe generation, clears quarantine/cached FS state on remount,
+    /// and releases a timed-out pre-remount slot while leaving healthy live probes untouched.
     func clearQuarantinedMount(_ mountPath: String) {
         let key = PathSafety.canonicalMountKey(mountPath)
         guard !key.isEmpty else { return }
         lock.lock()
+        probeGenerationByMount[key] = (probeGenerationByMount[key] ?? 0) &+ 1
         quarantinedUntilByMount.removeValue(forKey: key)
+        lastKnownFsByMount.removeValue(forKey: key)
+        if inFlightStateByMount[key]?.timedOut == true {
+            inFlightStateByMount.removeValue(forKey: key)
+        }
         lock.unlock()
     }
 
@@ -114,7 +125,7 @@ final class ParallelDriveProber: @unchecked Sendable {
         let isDarkWake = telemetry.isDarkWakeActive()
         let wallNow = Date().timeIntervalSince1970
 
-        var pendingGroups: [(DriveProbeTarget, DispatchGroup, LockedFlag, LockedFlag, LockedFlag)] = []
+        var pendingGroups: [(DriveProbeTarget, UInt64, DispatchGroup, LockedFlag, LockedFlag, LockedFlag)] = []
         pendingGroups.reserveCapacity(targets.count)
 
         for target in targets {
@@ -127,7 +138,7 @@ final class ParallelDriveProber: @unchecked Sendable {
             if !neverQuarantine && qUntil > 0 && wallNow >= qUntil {
                 quarantinedUntilByMount.removeValue(forKey: mountKey)
             }
-            let alreadyInFlight = !mountKey.isEmpty && inFlightMounts.contains(mountKey)
+            let alreadyInFlight = !mountKey.isEmpty && inFlightStateByMount[mountKey] != nil
             let cachedFs = lastKnownFsByMount[mountKey]
             let leakedCeilingHit = !neverQuarantine && (leakedWorkerCount >= Self.maxLeakedWorkersCeiling)
             if isQuarantined || alreadyInFlight || leakedCeilingHit {
@@ -154,8 +165,12 @@ final class ParallelDriveProber: @unchecked Sendable {
                 ))
                 continue
             }
+            let probeGen: UInt64
             if !mountKey.isEmpty {
-                inFlightMounts.insert(mountKey)
+                probeGen = probeGenerationByMount[mountKey] ?? 0
+                inFlightStateByMount[mountKey] = InFlightProbeState(gen: probeGen, timedOut: false)
+            } else {
+                probeGen = 0
             }
             lock.unlock()
 
@@ -164,13 +179,15 @@ final class ParallelDriveProber: @unchecked Sendable {
             let acquiredSlot = LockedFlag()
             let releasedSlot = LockedFlag()
             group.enter()
-            pendingGroups.append((target, group, didTimeOut, acquiredSlot, releasedSlot))
+            pendingGroups.append((target, probeGen, group, didTimeOut, acquiredSlot, releasedSlot))
 
             let workBlock: @Sendable () -> Void = { [weak self] in
                 defer {
                     if !mountKey.isEmpty {
                         self?.lock.lock()
-                        self?.inFlightMounts.remove(mountKey)
+                        if self?.inFlightStateByMount[mountKey]?.gen == probeGen {
+                            self?.inFlightStateByMount.removeValue(forKey: mountKey)
+                        }
                         if didTimeOut.get(), !neverQuarantine {
                             self?.leakedWorkerCount = max(0, (self?.leakedWorkerCount ?? 1) - 1)
                         }
@@ -240,10 +257,11 @@ final class ParallelDriveProber: @unchecked Sendable {
 
                 if !mountKey.isEmpty {
                     self?.lock.lock()
-                    if fsMetrics.isMounted && fsMetrics.totalBytes > 0 {
-                        self?.lastKnownFsByMount[mountKey] = fsMetrics
-                    }
-                    if !didTimeOut.get() {
+                    let isCurrentGen = (self?.probeGenerationByMount[mountKey] ?? 0) == probeGen
+                    if isCurrentGen && !didTimeOut.get() {
+                        if fsMetrics.isMounted && fsMetrics.totalBytes > 0 {
+                            self?.lastKnownFsByMount[mountKey] = fsMetrics
+                        }
                         self?.quarantinedUntilByMount.removeValue(forKey: mountKey)
                     }
                     self?.lock.unlock()
@@ -262,7 +280,9 @@ final class ParallelDriveProber: @unchecked Sendable {
                     if waitStatus == .timedOut {
                         if !mountKey.isEmpty {
                             self.lock.lock()
-                            self.inFlightMounts.remove(mountKey)
+                            if self.inFlightStateByMount[mountKey]?.gen == probeGen {
+                                self.inFlightStateByMount.removeValue(forKey: mountKey)
+                            }
                             self.lock.unlock()
                         }
                         group.leave()
@@ -275,7 +295,7 @@ final class ParallelDriveProber: @unchecked Sendable {
         }
 
         let overallDeadline = DispatchTime.now() + timeoutSeconds
-        for (target, group, didTimeOut, acquiredSlot, releasedSlot) in pendingGroups {
+        for (target, probeGen, group, didTimeOut, acquiredSlot, releasedSlot) in pendingGroups {
             let waitRes = group.wait(timeout: overallDeadline)
             if waitRes == .timedOut {
                 let mountKey = PathSafety.canonicalMountKey(target.mountPath)
@@ -302,7 +322,13 @@ final class ParallelDriveProber: @unchecked Sendable {
 
                 if !alreadyCompleted && shouldQuarantine && !mountKey.isEmpty {
                     lock.lock()
-                    quarantinedUntilByMount[mountKey] = Date().timeIntervalSince1970 + Self.quarantineTtlSeconds
+                    let isCurrentGen = (probeGenerationByMount[mountKey] ?? 0) == probeGen
+                    if isCurrentGen {
+                        quarantinedUntilByMount[mountKey] = Date().timeIntervalSince1970 + Self.quarantineTtlSeconds
+                        if inFlightStateByMount[mountKey]?.gen == probeGen {
+                            inFlightStateByMount[mountKey] = InFlightProbeState(gen: probeGen, timedOut: true)
+                        }
+                    }
                     leakedWorkerCount += 1
                     let leakedNow = leakedWorkerCount
                     lock.unlock()
@@ -310,7 +336,9 @@ final class ParallelDriveProber: @unchecked Sendable {
                     if acquiredSlot.get() && !releasedSlot.getAndSet(true) {
                         healthyExternalSemaphore.signal()
                     }
-                    ConfigManager.shared.log("CIRCUIT BREAKER (CONC-03): Drive '\(target.driveKey)' at '\(mountKey)' hung during I/O probe (> \(String(format: "%.1f", timeoutSeconds))s). Quarantined for \(Int(Self.quarantineTtlSeconds))s (leaked D-state workers: \(leakedNow)/\(Self.maxLeakedWorkersCeiling)).")
+                    if isCurrentGen {
+                        ConfigManager.shared.log("CIRCUIT BREAKER (CONC-03): Drive '\(target.driveKey)' at '\(mountKey)' hung during I/O probe (> \(String(format: "%.1f", timeoutSeconds))s). Quarantined for \(Int(Self.quarantineTtlSeconds))s (leaked D-state workers: \(leakedNow)/\(Self.maxLeakedWorkersCeiling)).")
+                    }
                 }
             }
         }
@@ -340,8 +368,8 @@ private final class LockedProbeResults: @unchecked Sendable {
     func markTimedOutIfAbsent(_ key: String, timedOutFlag: LockedFlag, timeoutResult: DriveProbeResult) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        timedOutFlag.set(true)
         if results[key] != nil { return true }
+        timedOutFlag.set(true)
         results[key] = timeoutResult
         return false
     }
