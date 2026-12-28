@@ -87,7 +87,7 @@ disk-health-monitor/
     ├── main.swift                # Process exit routing and NSApplication / Menu Bar bootstrap
     ├── cli/                      # Extracted declarative CLI flag parser (CLIArguments) and status/advice formatter (HealthOutput)
     ├── bridge/                   # Low-level C11 IOKit / NVMe & ATA SMART, HID/power, and libproc bridges
-    ├── models/                   # Domain models (v4.0.0), automation schemas, trends, wear forecasts, incidents, advice, and POSIX formatters
+    ├── models/                   # Domain models (v4.0.1), automation schemas, trends, wear forecasts, incidents, advice, and POSIX formatters
     ├── security/                 # PathSafety, SubprocessRunner, Keychain SecretStore, and SingleInstanceLock
     ├── config/                   # Schema v2 ConfigManager (per-drive profiles, hot-reload), .env parser, and logger
     ├── notifications/            # AlertCoordinator, AlertOutboxStore, Notification Center (interactive), Telegram, Webhook
