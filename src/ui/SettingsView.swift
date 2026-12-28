@@ -55,6 +55,7 @@ enum SettingsSection: String, CaseIterable {
 struct SettingsView: View {
     @ObservedObject var configMgr = ConfigManager.shared
     @ObservedObject var viewModel: SettingsViewModel
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     @FocusState private var focusedDestination: SettingsDestination?
 
@@ -71,6 +72,7 @@ struct SettingsView: View {
                         HStack(spacing: 5) {
                             Image(systemName: tab.icon)
                                 .font(.system(size: 12, weight: .semibold))
+                                .accessibilityHidden(true)
                             Text(tab.rawValue)
                                 .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                                 .lineLimit(1)
@@ -83,6 +85,10 @@ struct SettingsView: View {
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.06))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(isSelected ? Color.accentColor : Color.primary.opacity(colorSchemeContrast == .increased ? 0.35 : 0.0), lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)

@@ -24,15 +24,10 @@ Coordinates the application lifecycle, menu bar status item, and system observer
 ---
 
 ### 2. [`DashboardMenuView.swift`](DashboardMenuView.swift)
-Renders the visual telemetry popover card in the status bar menu:
-- **Header**: Drive product name, BSD identifier (`diskX`), transport speed, and health severity badge.
-- **Telemetry Grid**:
-  - **Capacity**: Free vs. total space, nominal usage bar, and APFS purgeable space accounting.
-  - **Thermal**: Current drive temperature with a color-coded gauge scaled against `tempCriticalCelsius`.
-  - **SSD Wear & Lifespan**: Remaining lifespan percentage (`100 - percentageUsed`) and available spare health.
-  - **Power & Health**: S.M.A.R.T. readiness, Power-On Hours (POH), power cycles, and unsafe shutdowns.
-- **Live I/O & Canary**: Active read/write throughput ($\text{MB/s}$), cumulative lifetime TBW, canary latency ($\text{ms}$), and driver error tallies.
-- **Issues Banner**: Real-time listing of active health anomalies with severity badges.
+Renders the compact fleet menu card in the status bar dropdown (385 pt width, 160–540 pt dynamic height):
+- **Header**: App title, fleet severity/affected count, and direct **Settings** button.
+- **Scrollable Per-Drive Rows**: Severity-ordered drive buttons capped at 5 initially visible rows (auto-scrolling to keep the selected drive visible), each rendering non-color severity text, valid temperature (distinguishing `0°C` from missing sensor), and `DashboardMenuView.rowSummary(for:)` (shared with VoiceOver accessibility values). Selecting a connected row opens Health (`.smart`); offline rows stay readable and disabled.
+- **Footer**: Last checked timestamp, coalesced **Refresh** action, and direct **Diagnostics** button. Advanced menu commands and shortcuts remain accessible below the card.
 
 ---
 

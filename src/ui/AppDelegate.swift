@@ -467,7 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hostingView.invalidateIntrinsicContentSize()
         hostingView.layoutSubtreeIfNeeded()
         let fitting = hostingView.fittingSize
-        let targetHeight = max(310, min(640, fitting.height))
+        let targetHeight = max(160, min(540, fitting.height))
         if abs(hostingView.frame.height - targetHeight) > 2.0 {
             hostingView.frame = NSRect(x: 0, y: 0, width: 385, height: targetHeight)
         }
@@ -552,6 +552,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func systemWillSleep(_ note: Notification) {
         pollTimer?.invalidate()
+    /// Triggers a coalesced manual health refresh from menu UI controls.
+    static func triggerManualRefresh() {
+        let trigger: () -> Void = {
+            if let delegate = NSApp.delegate as? AppDelegate {
+                delegate.refreshHealth(forceCanary: true)
+            } else {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: false)
+                }
+            }
+        }
+        if Thread.isMainThread {
+            trigger()
+        } else {
+            DispatchQueue.main.async(execute: trigger)
+        }
+    }
+
         pendingMountCanary = false
         mountDebounceWorkItem?.cancel()
         wakeWorkItem?.cancel()

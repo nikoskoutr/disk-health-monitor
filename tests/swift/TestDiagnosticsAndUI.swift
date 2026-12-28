@@ -24,6 +24,7 @@ private func testLegacyNavigation() {
 func runDiagnosticsAndUITests() {
     testLegacyNavigation()
     testConfirmationScope()
+    testMenuSummary()
     testOverviewOrdering()
     testHistoricalComparison()
     testHistoryGeneration()
@@ -2774,4 +2775,105 @@ private func testConfirmationScope() {
     let requiredSections: [SettingsSection] = [.overview, .smart, .statistics, .advice, .tools, .blockers, .rules, .notifications, .general, .thresholds]
     assertTrue(Set(SettingsDestination.allCases.flatMap(\.sections)) == Set(requiredSections),
                "All former feature sections must remain reachable across the five destinations")
+}
+
+private func testMenuSummary() {
+    let normal = makeSharedNormalSnap()
+    func makeMenuDisk(
+        key: String,
+        product: String = "NVMe Drive",
+        severity: HealthSeverity = .healthy,
+        tempC: Int = 35,
+        tempValid: Bool = true,
+        smartValid: Bool = true,
+        freshness: SmartFreshness = .live,
+        issues: [HealthIssue] = []
+    ) -> DiskHealthSnapshot {
+        var snap = DiskHealthSnapshot(
+            timestamp: normal.timestamp, formattedTime: normal.formattedTime, formattedShortTime: normal.formattedShortTime,
+            overallSeverity: severity, healthScore: severity == .critical ? 30 : (severity == .warning ? 75 : 100),
+            issues: issues,
+            hardwareFound: true, vendorName: "Vendor", productName: product, productRevision: "1.0",
+            bsdName: "disk4", serialNumber: key, usbSerialNumber: key,
+            interconnectType: "USB", protocolType: "NVMe", isInternal: false, isRemovable: true,
+            linkSpeedBps: 10_000_000_000, linkSpeedFormatted: "10 Gbps",
+            isMounted: true, mountPoint: "/Volumes/\(key)", filesystemType: "apfs", isReadOnly: false,
+            totalBytes: 1_000_000, freeBytes: 500_000, usedBytes: 500_000, usedPercent: 50.0,
+            subpathsStatus: [:], canaryOk: true, canaryLatencyMs: 1.0, canaryError: "",
+            smartValid: smartValid, criticalWarning: 0, temperatureCelsius: tempC,
+            temperatureKelvin: tempValid ? max(0, tempC + 273) : 0,
+            peakTemperatureCelsius: tempC, availableSpare: 100, availableSpareThreshold: 10,
+            percentageUsed: 1, lifeRemainingPercent: 99, dataUnitsRead: 100, dataUnitsWritten: 100,
+            totalTerabytesRead: 0.1, totalTerabytesWritten: 0.1, hostReadCommands: 100, hostWriteCommands: 100,
+            controllerBusyTime: 0, powerCycles: 10, powerOnHours: 100, unsafeShutdowns: 0,
+            mediaErrors: 0, errorInfoLogEntries: 0, statsValid: true, sessionBytesRead: 0, sessionBytesWritten: 0,
+            operationsRead: 0, operationsWritten: 0, errorsRead: 0, errorsWritten: 0, retriesRead: 0, retriesWritten: 0,
+            avgReadLatencyMs: 0, avgWriteLatencyMs: 0, readThroughputMBps: 0, writeThroughputMBps: 0,
+            lastVerifyResult: "", lastVerifyOk: true, customDriveKey: key, smartFreshness: freshness
+        )
+        snap.temperatureValid = tempValid
+        return snap
+    }
+
+    let unicodeLabel = "日本語テスト外付けSSD🚀_超長いボリューム名_Ελληνικά_1234567890"
+    let validZero = makeMenuDisk(key: "UNICODE_0C", product: unicodeLabel, tempC: 0, tempValid: true, smartValid: true, freshness: .live)
+    let missingTemp = makeMenuDisk(key: "NO_TEMP", tempC: 0, tempValid: false, smartValid: false, freshness: .unavailable)
+    let cachedSmart = makeMenuDisk(key: "CACHED", tempC: 38, tempValid: true, smartValid: true, freshness: .cached)
+    let criticalDisk = makeMenuDisk(
+        key: "CRIT",
+        severity: .critical,
+        tempC: 72,
+        tempValid: true,
+        smartValid: true,
+        freshness: .live,
+        issues: [
+            HealthIssue(code: "TEMP_CRITICAL", severity: .critical, title: "Drive Overheating", detail: "72°C exceeds limit"),
+            HealthIssue(code: "MEDIA_ERRORS", severity: .critical, title: "Media Errors Detected", detail: "4 uncorrectable errors")
+        ]
+    )
+
+    let validSummary = DashboardMenuView.rowSummary(for: validZero)
+    let missingSummary = DashboardMenuView.rowSummary(for: missingTemp)
+    let cachedSummary = DashboardMenuView.rowSummary(for: cachedSmart)
+    let criticalSummary = DashboardMenuView.rowSummary(for: criticalDisk)
+
+    assertTrue(validSummary.contains("0°C"), "Valid 0°C must be rendered in rowSummary: \(validSummary)")
+    assertTrue(validSummary.contains("Healthy") && validSummary.contains("SMART live"),
+               "Valid live disk must include severity text and SMART live: \(validSummary)")
+    assertTrue(!missingSummary.contains("0°C"), "Absent temperature sensor must never display 0°C: \(missingSummary)")
+    assertTrue(missingSummary.contains("SMART unavailable"), "Missing SMART must be labeled: \(missingSummary)")
+    assertTrue(cachedSummary.contains("SMART cached") && !cachedSummary.contains("SMART live"),
+               "Cached SMART must be distinguished from live SMART: \(cachedSummary)")
+    assertTrue(criticalSummary.contains("Critical") && criticalSummary.contains("Drive Overheating") && criticalSummary.contains("+1 more"),
+               "Critical incident must include Critical text, top issue, and multi-alert count: \(criticalSummary)")
+    assertTrue(validZero.displayLabel.contains("日本語テスト"), "Long Unicode drive label must be preserved")
+
+    // Empty fleet and 32-drive fleet row limits
+    let emptyFleet = MultiDiskHealthSnapshot(
+        timestamp: normal.timestamp, formattedTime: "", formattedShortTime: "12:00:00",
+        overallSeverity: .healthy, worstHealthScore: 100, averageHealthScore: 100,
+        totalIssuesCount: 0, disks: []
+    )
+    assertTrue(DashboardMenuView.orderedDisks(for: emptyFleet).isEmpty, "Empty fleet must produce zero rows")
+    assertTrue(DashboardMenuView.visibleRowCount(for: 0) == 0, "Empty fleet must show 0 initial rows")
+    assertTrue(DashboardMenuView.emptyMessage == "No monitored drives", "Empty fleet message must match")
+
+    let disks32 = (0..<32).map { idx in
+        makeMenuDisk(
+            key: String(format: "DISK_%02d", idx),
+            severity: idx == 31 ? .critical : (idx == 30 ? .warning : .healthy),
+            tempC: 30 + (idx % 15)
+        )
+    }
+    let fleet32 = MultiDiskHealthSnapshot(
+        timestamp: normal.timestamp, formattedTime: "", formattedShortTime: "12:00:00",
+        overallSeverity: .critical, worstHealthScore: 30, averageHealthScore: 95,
+        totalIssuesCount: 2, disks: disks32
+    )
+    let ordered32 = DashboardMenuView.orderedDisks(for: fleet32)
+    assertTrue(ordered32.count == 32, "32-drive fleet must retain all 32 disks")
+    assertTrue(ordered32.first?.driveKey == "DISK_31" && ordered32[1].driveKey == "DISK_30",
+               "Menu rows must order Critical then Warning then Healthy")
+    assertTrue(DashboardMenuView.visibleRowCount(for: ordered32.count) == 5,
+               "Menu initial view must cap visible rows at 5")
 }

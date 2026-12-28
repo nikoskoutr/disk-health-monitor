@@ -8,6 +8,12 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ---
 
+### v4.0 work in progress — Phase 5
+
+- `DashboardMenuView` renders the compact menu card (title, fleet severity, Settings button, scrollable per-drive rows capped at 5 initially visible, last checked time, Refresh, and Diagnostics). Clicking a connected row selects the drive and opens Health (`.smart`); confirmed offline rows stay readable and disabled with reconnection guidance.
+- `DashboardMenuView.rowSummary(for:)` is shared by visible rows and VoiceOver accessibility values: conveys severity text without relying on color, distinguishes valid `0°C` from unavailable temperature, separates `SMART live` / `SMART cached` / `SMART unavailable`, and summarizes multi-alert counts.
+- `SettingsComponents` and `SettingsView` adapt borders/pills for increased contrast, preserve reduced-motion scroll behavior, and provide non-color status text in compact `SmartAttributeRow`. `AppDelegate.resizeDashboardHostingView(in:)` sizes the compact card between 160pt and 540pt while preserving advanced menu commands, shortcuts, and warm-menu caching. See `testMenuSummary` in DiagnosticsAndUI.
+
 ### v4.0 work in progress — Phase 4
 
 - Diagnostics owns verification, surface scanning, process I/O sampling/throttling, APFS container and snapshot management, open file blockers/unmount, diagnostic reports/logs, and baseline reset. Automation owns rules, simulation, audit log, notifications, Telegram, webhooks, alert scripts, and OpenMetrics. Settings owns monitoring targets, drive profiles, schedules, thresholds, permissions, Keychain credential storage, LaunchAgent startup, and config import/export.

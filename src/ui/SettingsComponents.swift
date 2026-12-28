@@ -27,6 +27,7 @@ struct MetricStatPill: View {
     let value: String
     let color: Color
     var compact: Bool = false
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -41,7 +42,14 @@ struct MetricStatPill: View {
         .padding(.horizontal, compact ? 10 : 8)
         .padding(.vertical, compact ? 6 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: compact ? 6 : 8).fill(color.opacity(compact ? 0.12 : 0.10)))
+        .background(RoundedRectangle(cornerRadius: compact ? 6 : 8).fill(color.opacity(colorSchemeContrast == .increased ? 0.20 : (compact ? 0.12 : 0.10))))
+        .overlay(
+            RoundedRectangle(cornerRadius: compact ? 6 : 8)
+                .stroke(color.opacity(colorSchemeContrast == .increased ? 0.50 : 0.0), lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
     }
 }
 
@@ -85,6 +93,7 @@ struct SettingsCard<Content: View>: View {
     let icon: String
     let iconColor: Color
     let content: Content
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     init(title: String, icon: String, iconColor: Color = .accentColor, @ViewBuilder content: () -> Content) {
         self.title = title
@@ -100,10 +109,12 @@ struct SettingsCard<Content: View>: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(iconColor)
                     .frame(width: 16)
+                    .accessibilityHidden(true)
                 Text(title.uppercased())
                     .font(.system(size: 10.5, weight: .bold, design: .rounded))
                     .foregroundColor(.secondary)
                     .tracking(0.5)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
             }
 
@@ -121,7 +132,7 @@ struct SettingsCard<Content: View>: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                .stroke(Color.primary.opacity(colorSchemeContrast == .increased ? 0.42 : 0.12), lineWidth: 1)
         )
     }
 }
@@ -234,9 +245,9 @@ struct SmartAttributeRow: View {
                 Text(raw)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(isGood ? .primary : .red)
-                Circle()
-                    .fill(isGood ? Color.green : Color.red)
-                    .frame(width: 6, height: 6)
+                Text(status)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(isGood ? .green : .red)
             } else {
                 Text(raw)
                     .font(.system(size: 11.5, design: .monospaced))

@@ -56,7 +56,7 @@ Full scans now read files as they are discovered. History reuses unchanged chart
 
 ## Dashboard navigation
 
-Choose **Open Dashboard** from the status menu. The first visit opens Overview. Later visits restore the last section until the app quits.
+The status bar menu shows a compact fleet summary with a Settings button, scrollable per-drive rows (up to five initially visible), severity text, valid temperature, short explanation, last check time, Refresh, and Diagnostics. Select a connected drive row to open Health, or choose **Open Dashboard** to restore the last section until the app quits (initially Overview).
 
 Overview lists critical drives first, followed by warnings and healthy drives. Select a connected drive to inspect it in Health. Offline drives remain visible with reconnection guidance. The Time Machine summary describes host backups. Check individual drive coverage separately.
 
