@@ -1,6 +1,6 @@
 # Automated Test Suite (`tests/`)
 
-This directory contains the automated test harness for **Universal Disk Health Monitor (`v4.0.2`)**, comprising **30** low-level C11/IOKit tests (with optional AddressSanitizer + UndefinedBehaviorSanitizer via `--sanitize`), **6** modular Swift domain suites (**1,700 assertions**) under `tests/swift/`, and comprehensive CLI, exporter, code-signing, and `0600` permission integration checks.
+This directory contains the automated test harness for **Universal Disk Health Monitor (`v4.1.0`)**, comprising **30** low-level C11/IOKit tests (with optional AddressSanitizer + UndefinedBehaviorSanitizer via `--sanitize`), **6** modular Swift domain suites (**1,700 assertions**) under `tests/swift/`, and comprehensive CLI, exporter, code-signing, and `0600` permission integration checks.
 
 All tests run inside an isolated temporary sandbox (`.build-cache/test-sandbox`) so user configuration and production logs are never modified.
 

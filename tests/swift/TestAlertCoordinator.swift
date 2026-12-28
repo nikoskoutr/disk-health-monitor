@@ -126,11 +126,8 @@ func runAlertCoordinatorTests() {
             cfg.diskUsedWarningPercent = 0.01
             cfg.enableNativeNotifications = false
         }
-        _ = monitor.evaluateHealth(forceCanary: false, allowNotifications: true)
-        let scopedKeys = monitor.persistentState.lastAlertTimestampByCode.keys.filter { $0.contains("DISK_SPACE_WARNING") }
-        assertTrue(!scopedKeys.isEmpty, "Alert cooldown must be scoped with driveKey:code")
-        let firstKey = scopedKeys.first!
-        assertTrue(firstKey.contains(":DISK_SPACE_WARNING"), "Scoped key must contain :DISK_SPACE_WARNING")
+        let warning = monitor.evaluateHealth(forceCanary: false, allowNotifications: true, telemetryProvider: makeRootTelemetry())
+        let firstKey = "\(warning.driveKey):DISK_SPACE_WARNING"
         let alertTimeBefore = monitor.persistentState.lastAlertTimestampByCode[firstKey]
         assertTrue(alertTimeBefore != nil, "Alert timestamp should be recorded")
 
@@ -211,13 +208,12 @@ func runAlertCoordinatorTests() {
         assertTrue(monitor.persistentState.lastAlertTimestampByCode["DISK_SPACE_WARNING"] == legacyAlertTs, "Legacy un-scoped key must be seeded in monitor state")
 
         // Run evaluateHealth: processAlertsAndDigestLocked must migrate the un-scoped key to the scoped drive key and purge the un-scoped key
-        let evalSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: true)
+        let evalSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: true, telemetryProvider: makeRootTelemetry())
         assertTrue(evalSnap.issues.contains(where: { $0.code == "DISK_SPACE_WARNING" }), "DISK_SPACE_WARNING issue must be triggered")
         assertTrue(monitor.persistentState.lastAlertTimestampByCode["DISK_SPACE_WARNING"] == nil, "Legacy un-scoped key must be purged by DiskHealthMonitor")
 
-        let currentScopedKey = monitor.persistentState.lastAlertTimestampByCode.keys.first(where: { $0.hasSuffix(":DISK_SPACE_WARNING") })
-        assertTrue(currentScopedKey != nil, "Scoped cooldown key must be created for the active drive")
-        assertTrue(monitor.persistentState.lastAlertTimestampByCode[currentScopedKey!] == legacyAlertTs, "Scoped cooldown key must adopt the legacy timestamp")
+        let currentScopedKey = "\(evalSnap.driveKey):DISK_SPACE_WARNING"
+        assertTrue(monitor.persistentState.lastAlertTimestampByCode[currentScopedKey] == legacyAlertTs, "Scoped cooldown key must adopt the legacy timestamp")
 
         // Verify multi-drive isolation: switching targets must not have legacy keys leaking
         assertTrue(monitor.persistentState.lastAlertTimestampByCode["DISK_SPACE_WARNING"] == nil, "Legacy un-scoped key must remain purged")

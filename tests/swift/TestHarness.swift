@@ -313,3 +313,28 @@ struct CoreLogicTestRunner {
         print("✅ All Swift Core Logic Unit Tests Passed! (\(passed) assertions verified)")
     }
 }
+
+// Virtual runners may expose a root disk without a usable serial or media UUID.
+func makeRootTelemetry() -> MockTelemetryProvider {
+    var disk = DiskHardwareMetrics()
+    disk.found = true
+    disk.statsValid = true
+    disk.smartValid = true
+    disk.smartSourceType = 1
+    disk.availableSpare = 100
+    disk.availableSpareThreshold = 10
+    disk.temperatureValid = true
+    disk.temperatureCelsius = 35
+    _ = "disk900".withCString { strlcpy(&disk.bsdName.0, $0, 32) }
+    _ = "TEST-ROOT-900".withCString { strlcpy(&disk.serialNumber.0, $0, 64) }
+    let provider = MockTelemetryProvider()
+    provider.hardwareMetrics = disk
+    provider.allDevices = [disk]
+    provider.mountPointByBsd["disk900"] = "/"
+    provider.filesystemMetrics = FilesystemMountMetrics(
+        isMounted: true, mountPoint: "/", filesystemType: "apfs",
+        totalBytes: 500_000_000_000, freeBytes: 250_000_000_000,
+        usedBytes: 250_000_000_000, usedPercent: 50.0)
+    provider.canaryResultOverride = CanaryProbeResult(ok: true, latencyMs: 1, error: "")
+    return provider
+}

@@ -242,7 +242,7 @@ func runHealthRulesTests() {
 
         // Switch to root '/', which is HEALTHY
         monitor.setMonitoredTarget(volumePath: "/", deviceQuery: nil)
-        let switchedSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false)
+        let switchedSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, telemetryProvider: makeRootTelemetry())
         assertTrue(switchedSnap.overallSeverity == .healthy, "Target switch to '/' must evaluate to HEALTHY without false recovery alert")
         print("  [OK] Per-drive severity scoping on target switch verified")
 
@@ -343,7 +343,11 @@ func runHealthRulesTests() {
         // Verify state preservation across resetBaselines()
         monitor.dailySummaryEnabled = false
         monitor.setMonitoredTarget(volumePath: "/", deviceQuery: nil)
-        let preResetSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false)
+        let root = makeRootTelemetry()
+        root.hardwareMetrics.errorsRead = 2
+        root.hardwareMetrics.errorsWritten = 1
+        root.allDevices = [root.hardwareMetrics]
+        let preResetSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, telemetryProvider: root)
 
         monitor.resetBaselines()
         assertTrue(monitor.dailySummaryEnabled == false, "resetBaselines must preserve dailySummaryEnabled preference")
@@ -351,7 +355,7 @@ func runHealthRulesTests() {
         assertTrue(monitor.persistentState.lastOverallSeverity == HealthSeverity.healthy.rawValue, "resetBaselines must reset lastOverallSeverity to healthy")
         assertTrue(monitor.persistentState.lastAlertTimestampByCode.isEmpty, "resetBaselines must clear lastAlertTimestampByCode cooldown map")
 
-        let currentKey = !preResetSnap.serialNumber.isEmpty ? preResetSnap.serialNumber : (!preResetSnap.bsdName.isEmpty ? preResetSnap.bsdName : (preResetSnap.mountPoint.isEmpty ? "default" : preResetSnap.mountPoint))
+        let currentKey = preResetSnap.driveKey
         let activeDriveState = monitor.persistentState.getDriveState(key: currentKey, bsdName: preResetSnap.bsdName, serial: preResetSnap.serialNumber)
         if preResetSnap.smartValid {
             assertTrue(activeDriveState.baselineMediaErrors == preResetSnap.mediaErrors, "baselineMediaErrors must be anchored to current snapshot when SMART valid")
@@ -577,15 +581,15 @@ func runHealthRulesTests() {
 
         // 30d. Verify poisoned state with -69863 does not trigger VOLUME_VERIFY_FAILED in evaluateHealth
         monitor.setMonitoredTarget(volumePath: "/", deviceQuery: nil)
-        let rootCheckSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false)
-        let rootKey = !rootCheckSnap.serialNumber.isEmpty ? rootCheckSnap.serialNumber : rootCheckSnap.bsdName
+        let rootCheckSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, telemetryProvider: makeRootTelemetry())
+        let rootKey = rootCheckSnap.driveKey
         monitor.mutateStateForTesting { st in
             st.updateDriveState(key: rootKey) { d in
                 d.lastVerifyOk = false
                 d.lastVerifyResult = "Failed (Oct 19, 16:07): Error starting file system verification for disk3s1 (Macintosh HD): Insufficient privileges (-69863)"
             }
         }
-        let healedSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false)
+        let healedSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, telemetryProvider: makeRootTelemetry())
         assertTrue(!healedSnap.issues.contains(where: { $0.code == "VOLUME_VERIFY_FAILED" }), "Poisoned -69863 verify result must NEVER trigger VOLUME_VERIFY_FAILED")
         assertTrue(healedSnap.lastVerifyOk == true, "evaluateHealth must auto-heal poisoned lastVerifyOk to true")
 
@@ -596,10 +600,10 @@ func runHealthRulesTests() {
                 d.lastVerifyResult = "Failed: simulated corruption"
             }
         }
-        let corruptVerifySnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false)
+        let corruptVerifySnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, telemetryProvider: makeRootTelemetry())
         assertTrue(corruptVerifySnap.issues.contains(where: { $0.code == "VOLUME_VERIFY_FAILED" }), "Simulated corruption must trigger VOLUME_VERIFY_FAILED before reset")
         monitor.resetBaselines()
-        let postResetVerifySnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false)
+        let postResetVerifySnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, telemetryProvider: makeRootTelemetry())
         assertTrue(!postResetVerifySnap.issues.contains(where: { $0.code == "VOLUME_VERIFY_FAILED" }), "resetBaselines() must clear VOLUME_VERIFY_FAILED")
         assertTrue(postResetVerifySnap.lastVerifyOk == true, "resetBaselines() must restore lastVerifyOk to true")
 
@@ -671,8 +675,8 @@ func runHealthRulesTests() {
 
         // 31b. IMPROVE-V10-02: Verify that resetBaselines preserves 'Verified OK' timestamps and results for active and secondary drives, and clears them for failures
         monitor.setMonitoredTarget(volumePath: "/", deviceQuery: nil)
-        let activeSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false)
-        let activeKey = !activeSnap.serialNumber.isEmpty ? activeSnap.serialNumber : activeSnap.bsdName
+        let activeSnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, telemetryProvider: makeRootTelemetry())
+        let activeKey = activeSnap.driveKey
 
         monitor.mutateStateForTesting { st in
             st.updateDriveState(key: activeKey) { d in
@@ -778,19 +782,20 @@ func runHealthRulesTests() {
             cfg.targetVolumePath = "/"
             cfg.targetDeviceQuery = nil
         }
-        let snapForTest = monitor.evaluateHealth(forceCanary: false, allowNotifications: false)
-        let testRootKey = !snapForTest.serialNumber.isEmpty ? snapForTest.serialNumber : snapForTest.bsdName
+        let root = makeRootTelemetry()
+        root.hardwareMetrics.unsafeShutdowns = 3
+        root.allDevices = [root.hardwareMetrics]
+        let snapForTest = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, telemetryProvider: root)
+        let testRootKey = snapForTest.driveKey
         monitor.mutateStateForTesting { st in
             st.updateDriveState(key: testRootKey) { d in
                 d.baselineUnsafeShutdowns = 0
             }
         }
-        let snapWithWarning = monitor.evaluateHealth(forceCanary: false, allowNotifications: false)
-        if snapWithWarning.unsafeShutdowns > 0 {
-            assertTrue(snapWithWarning.issues.contains(where: { $0.code == "NEW_UNSAFE_SHUTDOWN" }), "Baseline mismatch must trigger warning issue")
-        }
+        let snapWithWarning = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, telemetryProvider: root)
+        assertTrue(snapWithWarning.issues.contains(where: { $0.code == "NEW_UNSAFE_SHUTDOWN" }), "Baseline mismatch must trigger warning issue")
         monitor.resetBaselines()
-        let snapAfterReset = monitor.evaluateHealth(forceCanary: false, allowNotifications: false)
+        let snapAfterReset = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, telemetryProvider: root)
         assertTrue(!snapAfterReset.issues.contains(where: { $0.code == "NEW_UNSAFE_SHUTDOWN" }), "Resetting baselines and evaluating health must clear NEW_UNSAFE_SHUTDOWN")
         assertTrue(monitor.currentSnapshot?.issues.contains(where: { $0.code == "NEW_UNSAFE_SHUTDOWN" }) == false, "currentSnapshot must reflect cleared issues immediately")
 

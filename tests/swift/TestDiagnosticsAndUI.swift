@@ -119,8 +119,8 @@ func runDiagnosticsAndUITests() {
         assertTrue(!kAppArchitecture.isEmpty, "kAppArchitecture must not be empty")
         assertTrue(!kAppArchShort.isEmpty, "kAppArchShort must not be empty")
         assertTrue(kAppArchShort == "arm64" || kAppArchShort == "x86_64", "kAppArchShort must be either arm64 or x86_64")
-        assertTrue(kAppVersion == "4.0.2", "kAppVersion must match 4.0.2")
-        assertTrue(kAppBuildNumber == "24", "kAppBuildNumber must match 24")
+        assertTrue(kAppVersion == "4.1.0", "kAppVersion must match 4.1.0")
+        assertTrue(kAppBuildNumber == "25", "kAppBuildNumber must match 25")
 
         let diag = DiagnosticExporter.shared.generateDiagnosticReport()
         guard let sys = diag["system"] as? [String: Any] else {
