@@ -23,6 +23,7 @@ private func testLegacyNavigation() {
 
 func runDiagnosticsAndUITests() {
     testLegacyNavigation()
+    testConfirmationScope()
     testOverviewOrdering()
     testHistoricalComparison()
     testHistoryGeneration()
@@ -2638,4 +2639,139 @@ private func testHistoricalComparison() {
     }
     let unsupported = makeSharedDummyHtmlSnap()
     assertTrue(unsupported.effectiveWearForecast.daysRemaining == nil, "Unsupported wear has no lifetime estimate")
+}
+
+private func testConfirmationScope() {
+    let normal = makeSharedNormalSnap()
+    func makeSnap(
+        driveKey: String,
+        mount: String,
+        mounted: Bool = true,
+        quarantined: Bool = false,
+        unresolved: Bool = false,
+        disconnected: Bool = false
+    ) -> DiskHealthSnapshot {
+        var snap = DiskHealthSnapshot(
+            timestamp: normal.timestamp, formattedTime: normal.formattedTime, formattedShortTime: normal.formattedShortTime,
+            overallSeverity: disconnected ? .warning : .healthy, healthScore: disconnected ? 60 : 100,
+            issues: disconnected ? [HealthIssue(code: "HW_DISCONNECTED", severity: .warning, title: "Disconnected", detail: "")] : [],
+            hardwareFound: !disconnected, vendorName: "Vendor", productName: "Drive", productRevision: "1.0",
+            bsdName: "disk4", serialNumber: driveKey, usbSerialNumber: driveKey,
+            interconnectType: "USB", protocolType: "NVMe", isInternal: false, isRemovable: true,
+            linkSpeedBps: 10_000_000_000, linkSpeedFormatted: "10 Gbps",
+            isMounted: mounted, mountPoint: mount, filesystemType: "apfs", isReadOnly: false,
+            totalBytes: 1_000_000, freeBytes: 500_000, usedBytes: 500_000, usedPercent: 50.0,
+            subpathsStatus: [:], canaryOk: true, canaryLatencyMs: 1.0, canaryError: "",
+            smartValid: !disconnected, criticalWarning: 0, temperatureCelsius: 35, temperatureKelvin: 308,
+            peakTemperatureCelsius: 35, availableSpare: 100, availableSpareThreshold: 10,
+            percentageUsed: 1, lifeRemainingPercent: 99, dataUnitsRead: 100, dataUnitsWritten: 100,
+            totalTerabytesRead: 0.1, totalTerabytesWritten: 0.1, hostReadCommands: 100, hostWriteCommands: 100,
+            controllerBusyTime: 0, powerCycles: 10, powerOnHours: 100, unsafeShutdowns: 0,
+            mediaErrors: 0, errorInfoLogEntries: 0, statsValid: true, sessionBytesRead: 0, sessionBytesWritten: 0,
+            operationsRead: 0, operationsWritten: 0, errorsRead: 0, errorsWritten: 0, retriesRead: 0, retriesWritten: 0,
+            avgReadLatencyMs: 0, avgWriteLatencyMs: 0, readThroughputMBps: 0, writeThroughputMBps: 0,
+            lastVerifyResult: "", lastVerifyOk: true, customDriveKey: driveKey, isControllerUnresponsive: quarantined
+        )
+        snap.identityUnresolved = unresolved
+        return snap
+    }
+
+    let driveA = makeSnap(driveKey: "DRIVE_A", mount: "/Volumes/SharedMount")
+    let driveB = makeSnap(driveKey: "DRIVE_B", mount: "/Volumes/SharedMount")
+    let changedMount = makeSnap(driveKey: "DRIVE_A", mount: "/Volumes/OtherMount")
+    let unmounted = makeSnap(driveKey: "DRIVE_A", mount: "/Volumes/SharedMount", mounted: false)
+    let quarantined = makeSnap(driveKey: "DRIVE_A", mount: "/Volumes/SharedMount", quarantined: true)
+    let unresolved = makeSnap(driveKey: "DRIVE_A", mount: "/Volumes/SharedMount", unresolved: true)
+    let disconnected = makeSnap(driveKey: "DRIVE_A", mount: "/Volumes/SharedMount", disconnected: true)
+
+    assertTrue(SettingsViewModel.canAct(on: "DRIVE_A", mount: "/Volumes/SharedMount", current: driveA),
+               "Matching driveKey and mount must be eligible")
+    assertTrue(SettingsViewModel.canAct(on: "DRIVE_A", mount: "/Volumes/SharedMount/", current: driveA),
+               "Canonical mount path normalization must match")
+    assertTrue(!SettingsViewModel.canAct(on: "DRIVE_A", mount: "/Volumes/SharedMount", current: driveB),
+               "Different drive using the same mount must expire confirmation")
+    assertTrue(!SettingsViewModel.canAct(on: "DRIVE_A", mount: "/Volumes/SharedMount", current: changedMount),
+               "Changed mount must expire confirmation")
+    assertTrue(!SettingsViewModel.canAct(on: "DRIVE_A", mount: "/Volumes/SharedMount", current: nil),
+               "Missing target must be rejected")
+    assertTrue(!SettingsViewModel.canAct(on: "DRIVE_A", mount: "/Volumes/SharedMount", current: unmounted),
+               "Unmounted target must be rejected")
+    assertTrue(!SettingsViewModel.canAct(on: "DRIVE_A", mount: "/Volumes/SharedMount", current: quarantined),
+               "Quarantined target must be rejected")
+    assertTrue(!SettingsViewModel.canAct(on: "DRIVE_A", mount: "/Volumes/SharedMount", current: unresolved),
+               "Unresolved identity must be rejected")
+    assertTrue(!SettingsViewModel.canAct(on: "DRIVE_A", mount: "/Volumes/SharedMount", current: disconnected),
+               "Disconnected drive must be rejected")
+
+    // Pending credential edits across section changes and window close/reopen
+    let vm = SettingsViewModel()
+    defer {
+        vm.commitBotTokenNow("")
+        vm.commitWebhookUrlNow("")
+        vm.updateMetricsServerAuthToken("")
+        vm.flushPendingTextFieldCommitsAsync()
+        vm.waitForConfigCommits()
+    }
+    vm.section = .notifications
+    vm.showToken = true
+    vm.showWebhookUrl = true
+    vm.showMetricsAuthToken = true
+    let tok1 = "111111:TOKEN_SECTION_\(UUID().uuidString)"
+    let hook1 = "https://example.invalid/hook/\(UUID().uuidString)"
+    let metrics1 = "metrics_tok_\(UUID().uuidString)"
+    vm.updateBotToken(tok1)
+    vm.updateWebhookUrl(hook1)
+    vm.updateMetricsServerAuthToken(metrics1)
+    vm.section = .general
+    vm.waitForConfigCommits()
+    assertTrue(!vm.showToken && !vm.showWebhookUrl && !vm.showMetricsAuthToken,
+               "Switching sections must mask all three sensitive fields")
+    assertTrue(ConfigManager.shared.resolvedTelegramBotToken == tok1, "Bot token must survive section switch")
+    assertTrue(ConfigManager.shared.resolvedWebhookUrl == hook1, "Webhook URL must survive section switch")
+    assertTrue(ConfigManager.shared.resolvedMetricsServerAuthToken == metrics1, "Metrics auth token must survive section switch")
+
+    // Close and reopen window with pending edits
+    vm.section = .notifications
+    vm.showToken = true
+    vm.showWebhookUrl = true
+    vm.showMetricsAuthToken = true
+    let tok2 = "222222:TOKEN_CLOSE_\(UUID().uuidString)"
+    let hook2 = "https://example.invalid/hook2/\(UUID().uuidString)"
+    let metrics2 = "metrics_tok2_\(UUID().uuidString)"
+    vm.updateBotToken(tok2)
+    vm.updateWebhookUrl(hook2)
+    vm.updateMetricsServerAuthToken(metrics2)
+    vm.flushPendingTextFieldCommitsAsync()
+    vm.resetTransientWindowState()
+    assertTrue(!vm.showToken && !vm.showWebhookUrl && !vm.showMetricsAuthToken,
+               "Closing window must mask all three sensitive fields")
+    vm.syncEditableFieldsFromConfig()
+    vm.waitForConfigCommits()
+    assertTrue(ConfigManager.shared.resolvedTelegramBotToken == tok2, "Bot token must survive close/reopen")
+    assertTrue(ConfigManager.shared.resolvedWebhookUrl == hook2, "Webhook URL must survive close/reopen")
+    assertTrue(ConfigManager.shared.resolvedMetricsServerAuthToken == metrics2, "Metrics auth token must survive close/reopen")
+
+    // Stale asynchronous operation results must be discarded after drive switch or window close
+    let blockerGen = vm.beginBlockerRequest(driveKey: "DRIVE_A", mount: "/Volumes/SharedMount")
+    let snapGen = vm.beginSnapshotRequest(driveKey: "DRIVE_A", mount: "/Volumes/SharedMount")
+    let ioGen = vm.beginProcessIoRequest()
+    vm.resetDriveInspections()
+    let dummyBlocker = OpenFileBlocker(pid: 9999, processName: "mock", filePath: "/Volumes/SharedMount/file", fd: 3)
+    let dummySnap = ApfsSnapshotInfo(snapshotName: "com.apple.TimeMachine.2026-12-28-000000.local", mountPath: "/Volumes/SharedMount", timestampString: "2026-12-28-000000", ageSeconds: 60)
+    vm.publishBlockerResult([dummyBlocker], gen: blockerGen)
+    vm.publishSnapshotResult([dummySnap], gen: snapGen)
+    assertTrue(vm.openFileBlockers.isEmpty && vm.inspectingBlockerDriveKey == nil,
+               "Stale blocker results must be ignored after drive reset")
+    assertTrue(vm.apfsSnapshots.isEmpty && vm.apfsSnapshotsDriveKey == nil,
+               "Stale APFS snapshot results must be ignored after drive reset")
+    vm.resetTransientWindowState()
+    let dummyCulprit = ProcessIoCulprit(pid: 9999, processName: "mock", deltaBytesRead: 100, deltaBytesWritten: 200,
+                                        totalBytesRead: 100, totalBytesWritten: 200, readMBps: 1.0, writeMBps: 2.0)
+    vm.publishProcessIoResult([dummyCulprit], gen: ioGen)
+    assertTrue(vm.topIoCulprits.isEmpty, "Stale process I/O results must be ignored after window close")
+
+    // Continued access to every former feature across the five destinations
+    let requiredSections: [SettingsSection] = [.overview, .smart, .statistics, .advice, .tools, .blockers, .rules, .notifications, .general, .thresholds]
+    assertTrue(Set(SettingsDestination.allCases.flatMap(\.sections)) == Set(requiredSections),
+               "All former feature sections must remain reachable across the five destinations")
 }

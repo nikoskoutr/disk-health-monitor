@@ -40,18 +40,10 @@ struct AutomationRulesTab: View {
                 // 3. Configured Rules List
                 rulesListCard
 
-                // 4. Live Process Disk I/O Culprit Detector
-                processIoCulpritCard
-
-                // 5. Execution & Dry-Run Audit Log
+                // 4. Execution & Dry-Run Audit Log
                 auditLogCard
             }
             .padding(.bottom, 16)
-        }
-        .onAppear {
-            if viewModel.topIoCulprits.isEmpty {
-                sampleIoProcessesNow()
-            }
         }
     }
 
@@ -491,101 +483,7 @@ struct AutomationRulesTab: View {
         }
     }
 
-    // MARK: - 4. Live Process Disk I/O Culprit Detector Card
-
-    @ViewBuilder
-    private var processIoCulpritCard: some View {
-        SettingsCard(title: "Active Process Disk I/O Culprit Detector (Darwin libproc)", icon: "waveform.path.ecg.rectangle.fill", iconColor: .teal) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Top Processes Reading & Writing to Storage")
-                            .font(.system(size: 12.5, weight: .semibold))
-                        Text("Samples per-process kernel rusage_info_v4 disk I/O counters to pinpoint runaway background writers.")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Button(action: sampleIoProcessesNow) {
-                        HStack(spacing: 5) {
-                            if viewModel.isSamplingIoProcesses {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                            }
-                            Text("Sample Active I/O")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                    }
-                    .disabled(viewModel.isSamplingIoProcesses)
-                }
-
-                if viewModel.topIoCulprits.isEmpty {
-                    Text("Click 'Sample Active I/O' to inspect process disk activity.")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.secondary)
-                } else {
-                    Divider()
-                    VStack(spacing: 4) {
-                        HStack {
-                            Text("PID")
-                                .frame(width: 55, alignment: .leading)
-                            Text("PROCESS")
-                                .frame(width: 190, alignment: .leading)
-                            Text("LIVE READ / WRITE")
-                                .frame(width: 170, alignment: .leading)
-                            Spacer()
-                            Text("CUMULATIVE DISK I/O")
-                        }
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(.secondary)
-
-                        ForEach(viewModel.topIoCulprits) { proc in
-                            HStack {
-                                Text("\(proc.pid)")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                                    .frame(width: 55, alignment: .leading)
-                                Text(proc.processName)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .lineLimit(1)
-                                    .frame(width: 190, alignment: .leading)
-                                Text(String(format: "R %.2f / W %.2f MB/s", proc.readMBps, proc.writeMBps))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(proc.combinedMBps >= 1.0 ? .orange : .primary)
-                                    .frame(width: 170, alignment: .leading)
-                                Spacer()
-                                Text("R \(formatBytes(proc.totalBytesRead)) • W \(formatBytes(proc.totalBytesWritten))")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                                if proc.pid > 100 {
-                                    Button("Throttle") {
-                                        viewModel.throttleProcessAction(pid: proc.pid, name: proc.processName)
-                                    }
-                                    .controlSize(.mini)
-                                    .help("Deprioritize background disk I/O / CPU priority for this user-space process")
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                        if let tMsg = viewModel.throttleStatusMessage {
-                            HStack(spacing: 6) {
-                                Image(systemName: viewModel.throttleStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                    .foregroundColor(viewModel.throttleStatusIsError ? .orange : .green)
-                                Text(tMsg)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                Spacer()
-                            }
-                            .padding(6)
-                            .background(RoundedRectangle(cornerRadius: 6).fill((viewModel.throttleStatusIsError ? Color.orange : Color.green).opacity(0.10)))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 5. Execution & Dry-Run Audit Log Card
+    // MARK: - 4. Execution & Dry-Run Audit Log Card
 
     @ViewBuilder
     private var auditLogCard: some View {
@@ -678,19 +576,6 @@ struct AutomationRulesTab: View {
         viewModel.commitConfigAsync { cfg in
             cfg.actionRules.append(copy)
             PowerManagementService.shared.syncSleepListener(config: cfg)
-        }
-    }
-
-    private func sampleIoProcessesNow() {
-        guard !viewModel.isSamplingIoProcesses else { return }
-        viewModel.isSamplingIoProcesses = true
-        let vm = viewModel
-        DispatchQueue.global(qos: .userInitiated).async {
-            let sampled = ProcessIoInspector.shared.sampleActiveCulpritsWindow(durationSec: 0.25, topN: 5)
-            DispatchQueue.main.async {
-                vm.topIoCulprits = sampled
-                vm.isSamplingIoProcesses = false
-            }
         }
     }
 

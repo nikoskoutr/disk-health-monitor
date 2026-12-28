@@ -212,5 +212,8 @@ struct ThresholdsSettingsTab: View {
             }
             .padding(8)
         }
+        .onDisappear {
+            viewModel.flushPendingTextFieldCommitsAsync()
+        }
     }
 }

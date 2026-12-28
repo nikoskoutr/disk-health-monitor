@@ -45,8 +45,6 @@ struct StatisticsAndInsightsTab: View {
                     enduranceComparisonCard
                     thermalProfileCard
                     latencyAndPerformanceCard
-                    apfsContainerCard
-                    apfsSnapshotsCard
                 }
                 .onReceive(monitor.$publishedSnapshot) { incoming in
                     guard let incoming else { viewModel.invalidateHistoryCharts(); return }
@@ -332,108 +330,6 @@ struct StatisticsAndInsightsTab: View {
         }
     }
 
-    // MARK: - 6. APFS Local Snapshots Inventory & Pruning (APFS-02)
-
-    @ViewBuilder
-    private var apfsSnapshotsCard: some View {
-        let activeMount = disk.mountPoint
-        let canManageSnapshots = disk.isMounted && !activeMount.isEmpty &&
-            disk.filesystemType.lowercased() == "apfs"
-
-        SettingsCard(title: "APFS Local Snapshots & Retention (Time Machine)", icon: "camera.metering.matrix", iconColor: .teal) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(canManageSnapshots ? "Local Time Machine Snapshots (\(activeMount))" : "Local Time Machine Snapshots")
-                            .font(.system(size: 13, weight: .semibold))
-                        if !canManageSnapshots {
-                            Text("Selected volume is unmounted or not formatted with APFS.")
-                                .font(.system(size: 11))
-                                .foregroundColor(.secondary)
-                        } else {
-                            let displayedMount = viewModel.apfsSnapshots.isEmpty ? activeMount : viewModel.apfsSnapshotsMount
-                            Text(viewModel.apfsSnapshots.isEmpty ? "No active local snapshots found on '\(activeMount)'." : "\(viewModel.apfsSnapshots.count) local snapshot\(viewModel.apfsSnapshots.count == 1 ? "" : "s") on '\(displayedMount)'.")
-                                .font(.system(size: 11))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    Spacer()
-
-                    HStack(spacing: 8) {
-                        Button(action: {
-                            guard canManageSnapshots else { return }
-                            viewModel.loadApfsSnapshots(mountPath: activeMount)
-                        }) {
-                            HStack(spacing: 4) {
-                                if viewModel.isLoadingSnapshots {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                }
-                                Text("Scan Snapshots")
-                            }
-                            .font(.system(size: 11))
-                        }
-                        .disabled(!canManageSnapshots || viewModel.isLoadingSnapshots)
-
-                        Picker("", selection: $viewModel.snapshotThinningTargetGB) {
-                            Text("5 GB").tag(UInt64(5))
-                            Text("10 GB").tag(UInt64(10))
-                            Text("20 GB").tag(UInt64(20))
-                            Text("50 GB").tag(UInt64(50))
-                            Text("100 GB").tag(UInt64(100))
-                        }
-                        .labelsHidden()
-                        .frame(width: 78)
-                        .disabled(!canManageSnapshots || viewModel.isLoadingSnapshots)
-
-                        Button(action: {
-                            guard canManageSnapshots else { return }
-                            viewModel.thinApfsSnapshots(mountPath: activeMount, targetGB: viewModel.snapshotThinningTargetGB)
-                        }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "trash")
-                                Text("Thin (\(viewModel.snapshotThinningTargetGB) GB)")
-                            }
-                            .font(.system(size: 11))
-                        }
-                        .disabled(!canManageSnapshots || viewModel.isLoadingSnapshots || viewModel.apfsSnapshots.isEmpty || viewModel.apfsSnapshotsMount != activeMount)
-                    }
-                }
-
-                if let status = viewModel.snapshotThinningStatus {
-                    HStack(spacing: 6) {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundColor(.accentColor)
-                        Text(status)
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .padding(6)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.accentColor.opacity(0.1)))
-                }
-
-                if !viewModel.apfsSnapshots.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(viewModel.apfsSnapshots.prefix(5)) { snap in
-                            HStack {
-                                Text(snap.snapshotName)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(snap.formattedAge)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(.secondary)
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-                    .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.04)))
-                }
-            }
-        }
-    }
-
     // MARK: - 5. Historical Telemetry Ring Buffer & Trend Sparklines
 
     @ViewBuilder
@@ -697,90 +593,6 @@ struct StatisticsAndInsightsTab: View {
         case .calibrating: return .secondary
         case .stable: return .green
         case .degrading: return .orange
-        }
-    }
-
-    // MARK: - 8. APFS Container Space-Sharing & Volume Roles (APFS-03)
-
-    @ViewBuilder
-    private var apfsContainerCard: some View {
-        if let container = disk.apfsContainer {
-            SettingsCard(title: "APFS Container Space-Sharing & Volume Roles (APFS-03)", icon: "square.stack.3d.down.right.fill", iconColor: .teal) {
-                VStack(alignment: .leading, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("\(container.containerBsd.isEmpty ? "Container" : container.containerBsd) on \(disk.vendorName) \(disk.productName)")
-                                .font(.system(size: 12, weight: .semibold))
-                            Spacer()
-                            Text("Pool: \(formatBytes(container.totalCapacityBytes)) • Free: \(formatBytes(container.freeSpaceBytes)) (\(String(format: "%.1f%%", container.freePercent)) free)")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(.secondary)
-                        }
-                        // Horizontal Allocation Bar (proportionally scaled within available width so free segment never clips)
-                        GeometryReader { geo in
-                            let segmentCount = container.volumes.count + 1
-                            let spacingTotal = CGFloat(max(0, segmentCount - 1))
-                            let usableWidth = max(1, geo.size.width - spacingTotal)
-                            let usedSum = container.volumes.reduce(UInt64(0)) { $0 &+ $1.usedBytes }
-                            let denom = CGFloat(max(1, max(container.totalCapacityBytes, usedSum &+ container.freeSpaceBytes)))
-                            HStack(spacing: 1) {
-                                ForEach(container.volumes) { vol in
-                                    let width = max(1, CGFloat(vol.usedBytes) / denom * usableWidth)
-                                    Rectangle()
-                                        .fill(roleColor(vol.role))
-                                        .frame(width: width)
-                                }
-                                let freeWidth = max(1, CGFloat(container.freeSpaceBytes) / denom * usableWidth)
-                                Rectangle()
-                                    .fill(Color.secondary.opacity(0.2))
-                                    .frame(width: freeWidth)
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                        }
-                        .frame(height: 12)
-                        // Volume Table
-                        VStack(spacing: 4) {
-                            ForEach(container.volumes) { vol in
-                                HStack {
-                                    Circle()
-                                        .fill(roleColor(vol.role))
-                                        .frame(width: 6, height: 6)
-                                    Text(vol.name.isEmpty ? vol.bsdName : vol.name)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .frame(width: 140, alignment: .leading)
-                                        .lineLimit(1)
-                                    Text("(\(vol.bsdName))")
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundColor(.secondary)
-                                        .frame(width: 65, alignment: .leading)
-                                    Text(vol.role)
-                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                        .foregroundColor(roleColor(vol.role))
-                                        .frame(width: 80, alignment: .leading)
-                                    Spacer()
-                                    Text("\(formatBytes(vol.usedBytes)) (\(String(format: "%.1f%%", vol.percentOfContainer(total: container.totalCapacityBytes))))")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundColor(.secondary)
-                                }
-                                .padding(.vertical, 1)
-                            }
-                        }
-                        .padding(6)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.03)))
-                    }
-                }
-            }
-        }
-    }
-
-    private func roleColor(_ role: String) -> Color {
-        switch role.lowercased() {
-        case "data": return .blue
-        case "system": return .indigo
-        case "vm": return .orange
-        case "recovery": return .purple
-        case "preboot": return .mint
-        default: return .teal
         }
     }
 

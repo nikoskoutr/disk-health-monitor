@@ -294,6 +294,64 @@ struct GeneralSettingsTab: View {
                     }
                 }
 
+                SettingsCard(title: "Credential Storage & Security", icon: "lock.shield.fill", iconColor: .green) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .center) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Active Storage Backend")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text(viewModel.keychainState.statusBadgeText)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+
+                            HStack(spacing: 8) {
+                                if configMgr.config.useKeychainStorage || viewModel.keychainState.isAccessDenied {
+                                    Button(action: { viewModel.switchToLocalStorageOnlyAction() }) {
+                                        Text("Use Local File (.secrets.json)")
+                                            .font(.system(size: 12))
+                                    }
+                                }
+
+                                Button(action: { viewModel.onboardCredentialsToKeychainAction() }) {
+                                    HStack(spacing: 5) {
+                                        if viewModel.isOnboardingKeychain {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                        } else {
+                                            Image(systemName: "key.fill")
+                                        }
+                                        Text(configMgr.config.useKeychainStorage ? "Unlock / Sync Keychain" : "Onboard to macOS Keychain")
+                                            .font(.system(size: 12))
+                                    }
+                                }
+                                .disabled(viewModel.isOnboardingKeychain)
+                            }
+                        }
+
+                        if let statusMsg = viewModel.keychainStatusMessage {
+                            HStack(alignment: .center, spacing: 8) {
+                                Image(systemName: viewModel.keychainStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                    .foregroundColor(viewModel.keychainStatusIsError ? .orange : .green)
+                                Text(statusMsg)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.primary)
+                                Spacer()
+                            }
+                            .padding(8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill((viewModel.keychainStatusIsError ? Color.orange : Color.green).opacity(0.12))
+                            )
+                        }
+
+                        Text("By default, credentials are read from .env and restricted .secrets.json (0600) without prompting macOS Keychain. Click 'Onboard to macOS Keychain' if you prefer system Keychain encryption.")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                    }
+                }
+
                 SettingsCard(title: "System Startup & Background Service", icon: "power.circle.fill", iconColor: .purple) {
                     SettingsRow(
                         title: "macOS LaunchAgent Service",
@@ -313,6 +371,68 @@ struct GeneralSettingsTab: View {
                         }
                     }
                 }
+
+                SettingsCard(title: "Configuration Storage & Import / Export", icon: "folder.fill", iconColor: .blue) {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Configuration File")
+                                .font(.system(size: 13, weight: .medium))
+                            Text(configMgr.configFilePath)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer()
+                        Button(action: {
+                            NSWorkspace.shared.selectFile(configMgr.configFilePath, inFileViewerRootedAtPath: configMgr.configDir)
+                        }) {
+                            Text("Reveal in Finder")
+                                .frame(width: 128)
+                        }
+                    }
+
+                    Divider()
+
+                    SettingsRow(
+                        title: "Export Sanitized Configuration",
+                        subtitle: "Save a shareable copy of config.json with sensitive tokens masked."
+                    ) {
+                        Button(action: {
+                            viewModel.exportConfigAction()
+                        }) {
+                            Text("Export Config...")
+                                .frame(width: 128)
+                        }
+                    }
+
+                    Divider()
+
+                    SettingsRow(
+                        title: "Import Configuration Profile",
+                        subtitle: "Restore configuration settings from an exported JSON profile."
+                    ) {
+                        Button(action: {
+                            viewModel.importConfigAction()
+                        }) {
+                            Text("Import Config...")
+                                .frame(width: 128)
+                        }
+                    }
+
+                    if let msg = viewModel.configStatusMsg {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundColor(.green)
+                            Text(msg)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.primary)
+                            Spacer()
+                        }
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.green.opacity(0.12)))
+                    }
+                }
             }
             .padding(8)
         }
@@ -321,6 +441,10 @@ struct GeneralSettingsTab: View {
                 viewModel.refreshDiskList()
             }
             viewModel.refreshSystemPermissions()
+            viewModel.syncEditableFieldsFromConfig()
+        }
+        .onDisappear {
+            viewModel.flushPendingTextFieldCommitsAsync()
         }
     }
 }

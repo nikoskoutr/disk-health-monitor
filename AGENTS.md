@@ -8,6 +8,12 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ---
 
+### v4.0 work in progress — Phase 4
+
+- Diagnostics owns verification, surface scanning, process I/O sampling/throttling, APFS container and snapshot management, open file blockers/unmount, diagnostic reports/logs, and baseline reset. Automation owns rules, simulation, audit log, notifications, Telegram, webhooks, alert scripts, and OpenMetrics. Settings owns monitoring targets, drive profiles, schedules, thresholds, permissions, Keychain credential storage, LaunchAgent startup, and config import/export.
+- `SettingsViewModel.canAct(on:mount:current:)` enforces view-level `(driveKey, mount)` eligibility (rejecting changed identity, mount mismatch, missing, unmounted, quarantined, disconnected, or unresolved targets). Destructive confirmations capture `(driveKey, mount)` before prompting and revalidate against live `monitor.publishedSnapshot` before dispatch. Service-level validation remains authoritative.
+- `metricsServerAuthToken` commits via debounced `configCommitQueue` alongside `botToken` and `webhookUrl`. Section changes and window closure flush pending edits and mask all three sensitive fields (`showToken`, `showWebhookUrl`, `showMetricsAuthToken`). Request generations guard blocker, APFS snapshot, and process I/O completions. See `testConfirmationScope` in DiagnosticsAndUI.
+
 ### v4.0 work in progress — Phase 3
 
 - HealthView shares the selected drive across SMART, History (⌘S) and Advice. The internal statistics route now displays History. Keep APFS controls there until Phase 4. Only SMART renders the register table.

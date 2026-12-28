@@ -151,13 +151,19 @@ struct NotificationsSettingsTab: View {
 
                             HStack(spacing: 6) {
                                 if viewModel.showMetricsAuthToken {
-                                    TextField("Optional Bearer token", text: $viewModel.metricsServerAuthToken)
-                                        .textFieldStyle(.roundedBorder)
-                                        .font(.system(size: 12, design: .monospaced))
+                                    TextField("Optional Bearer token", text: Binding(
+                                        get: { viewModel.metricsServerAuthToken },
+                                        set: { val in viewModel.updateMetricsServerAuthToken(val) }
+                                    ))
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
                                 } else {
-                                    SecureField("Optional Bearer token", text: $viewModel.metricsServerAuthToken)
-                                        .textFieldStyle(.roundedBorder)
-                                        .font(.system(size: 12, design: .monospaced))
+                                    SecureField("Optional Bearer token", text: Binding(
+                                        get: { viewModel.metricsServerAuthToken },
+                                        set: { val in viewModel.updateMetricsServerAuthToken(val) }
+                                    ))
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
                                 }
                                 Button(action: { viewModel.showMetricsAuthToken.toggle() }) {
                                     Image(systemName: viewModel.showMetricsAuthToken ? "eye.slash.fill" : "eye.fill")
@@ -179,64 +185,6 @@ struct NotificationsSettingsTab: View {
                             .padding(8)
                             .background(RoundedRectangle(cornerRadius: 8).fill(Color.red.opacity(0.12)))
                         }
-                    }
-                }
-
-                SettingsCard(title: "Credential Storage & Security", icon: "lock.shield.fill", iconColor: .green) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .center) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Active Storage Backend")
-                                    .font(.system(size: 13, weight: .medium))
-                                Text(viewModel.keychainState.statusBadgeText)
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-
-                            HStack(spacing: 8) {
-                                if configMgr.config.useKeychainStorage || viewModel.keychainState.isAccessDenied {
-                                    Button(action: { viewModel.switchToLocalStorageOnlyAction() }) {
-                                        Text("Use Local File (.secrets.json)")
-                                            .font(.system(size: 12))
-                                    }
-                                }
-
-                                Button(action: { viewModel.onboardCredentialsToKeychainAction() }) {
-                                    HStack(spacing: 5) {
-                                        if viewModel.isOnboardingKeychain {
-                                            ProgressView()
-                                                .controlSize(.small)
-                                        } else {
-                                            Image(systemName: "key.fill")
-                                        }
-                                        Text(configMgr.config.useKeychainStorage ? "Unlock / Sync Keychain" : "Onboard to macOS Keychain")
-                                            .font(.system(size: 12))
-                                    }
-                                }
-                                .disabled(viewModel.isOnboardingKeychain)
-                            }
-                        }
-
-                        if let statusMsg = viewModel.keychainStatusMessage {
-                            HStack(alignment: .center, spacing: 8) {
-                                Image(systemName: viewModel.keychainStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                    .foregroundColor(viewModel.keychainStatusIsError ? .orange : .green)
-                                Text(statusMsg)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(.primary)
-                                Spacer()
-                            }
-                            .padding(8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill((viewModel.keychainStatusIsError ? Color.orange : Color.green).opacity(0.12))
-                            )
-                        }
-
-                        Text("By default, credentials are read from .env and restricted .secrets.json (0600) without prompting macOS Keychain. Click 'Onboard to macOS Keychain' if you prefer system Keychain encryption.")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
                     }
                 }
 

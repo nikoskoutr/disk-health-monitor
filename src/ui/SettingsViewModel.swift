@@ -58,7 +58,13 @@ struct IncidentTimelineEntry: Identifiable, Equatable, Sendable {
 
 /// Coordinates user settings state, credential changes, and hardware actions.
 final class SettingsViewModel: ObservableObject {
-    @Published var section: SettingsSection = .overview
+    @Published var section: SettingsSection = .overview {
+        didSet {
+            guard oldValue != section else { return }
+            flushPendingTextFieldCommitsAsync()
+            maskSensitiveFields()
+        }
+    }
     @Published private(set) var incidentTimeline: [IncidentTimelineEntry] = []
     @Published private(set) var pendingIncidentCodes: [String: [String]] = [:]
     @Published private(set) var incidentsLoaded = false
@@ -126,6 +132,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var lastSurfaceScanSkippedCount: Int = 0
     @Published var isVerifyingVolumeInSettings: Bool = false
     @Published var diagnosticsStatusMsg: String? = nil
+    @Published var configStatusMsg: String? = nil
     @Published var keychainState: KeychainIntegrationState = SecretStore.shared.keychainState
     @Published var isOnboardingKeychain: Bool = false
     @Published var keychainStatusMessage: String? = nil
@@ -167,12 +174,14 @@ final class SettingsViewModel: ObservableObject {
     // APFS Local Snapshots (APFS-02)
     @Published var apfsSnapshots: [ApfsSnapshotInfo] = []
     @Published var apfsSnapshotsMount: String = "/"
+    @Published var apfsSnapshotsDriveKey: String? = nil
     @Published var isLoadingSnapshots: Bool = false
     @Published var snapshotThinningStatus: String? = nil
 
     // Open File Blocker Inspector (DA-01)
     @Published var openFileBlockers: [OpenFileBlocker] = []
     @Published var inspectingBlockerTarget: String? = nil
+    @Published var inspectingBlockerDriveKey: String? = nil
     @Published var unmountStatusMessage: String? = nil
     @Published var unmountStatusIsError: Bool = false
     @Published var isUnmountingVolume: Bool = false
@@ -180,10 +189,91 @@ final class SettingsViewModel: ObservableObject {
 
     private var snapshotRequestGen: Int = 0
     private var blockerRequestGen: Int = 0
+    private var processIoRequestGen: Int = 0
     private let configCommitQueue = DispatchQueue(label: "io.github.disk-health-monitor.settings-commit", qos: .userInitiated)
-    private enum Edit: CaseIterable { case slider, chatID, script, subpaths, token, webhook }
+    private enum Edit: CaseIterable { case slider, chatID, script, subpaths, token, webhook, metricsToken }
     private let debounceLock = NSLock()
     private var pendingEdits: [Edit: (timer: DispatchWorkItem, save: () -> Void)] = [:]
+
+    /// View-level eligibility guard ensuring a confirmation or inspection action
+    /// still matches the active drive identity and mount path before dispatch.
+    static func canAct(on driveKey: String, mount: String, current: DiskHealthSnapshot?) -> Bool {
+        let trimmedMount = mount.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !driveKey.isEmpty, !trimmedMount.isEmpty, let current else { return false }
+        guard current.driveKey == driveKey,
+              !current.identityUnresolved,
+              current.isMounted,
+              !current.mountPoint.isEmpty,
+              !current.isControllerUnresponsive,
+              !OverviewTab.isOffline(current) else {
+            return false
+        }
+        return PathSafety.canonicalMountKey(current.mountPoint) == PathSafety.canonicalMountKey(trimmedMount)
+    }
+
+    func maskSensitiveFields() {
+        if showToken { showToken = false }
+        if showWebhookUrl { showWebhookUrl = false }
+        if showMetricsAuthToken { showMetricsAuthToken = false }
+    }
+
+    func waitForConfigCommits() {
+        configCommitQueue.sync {}
+    }
+
+    func beginBlockerRequest(driveKey: String, mount: String) -> Int {
+        blockerRequestGen += 1
+        openFileBlockers = []
+        inspectingBlockerDriveKey = driveKey
+        inspectingBlockerTarget = mount
+        isLoadingBlockers = true
+        return blockerRequestGen
+    }
+
+    func publishBlockerResult(_ list: [OpenFileBlocker], gen: Int) {
+        guard blockerRequestGen == gen else { return }
+        openFileBlockers = list
+        isLoadingBlockers = false
+    }
+
+    func beginSnapshotRequest(driveKey: String, mount: String) -> Int {
+        snapshotRequestGen += 1
+        apfsSnapshots = []
+        snapshotThinningStatus = nil
+        apfsSnapshotsDriveKey = driveKey
+        apfsSnapshotsMount = mount
+        isLoadingSnapshots = true
+        return snapshotRequestGen
+    }
+
+    func publishSnapshotResult(_ list: [ApfsSnapshotInfo], gen: Int) {
+        guard snapshotRequestGen == gen else { return }
+        apfsSnapshots = list
+        isLoadingSnapshots = false
+    }
+
+    func beginProcessIoRequest() -> Int {
+        processIoRequestGen += 1
+        isSamplingIoProcesses = true
+        return processIoRequestGen
+    }
+
+    func publishProcessIoResult(_ list: [ProcessIoCulprit], gen: Int) {
+        guard processIoRequestGen == gen else { return }
+        topIoCulprits = list
+        isSamplingIoProcesses = false
+    }
+
+    func sampleIoProcessesNow() {
+        guard !isSamplingIoProcesses else { return }
+        let gen = beginProcessIoRequest()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let sampled = ProcessIoInspector.shared.sampleActiveCulpritsWindow(durationSec: 0.25, topN: 5)
+            DispatchQueue.main.async {
+                self?.publishProcessIoResult(sampled, gen: gen)
+            }
+        }
+    }
 
     init() {
         applyConfigFieldsOnMain()
@@ -378,13 +468,15 @@ final class SettingsViewModel: ObservableObject {
 
     /// Manually throttles a user-space process via ProcessIoInspector (honest PRIO_DARWIN_BG vs nice fallback).
     func throttleProcessAction(pid: Int32, name: String) {
+        let gen = processIoRequestGen
         throttleStatusMessage = "Throttling \(name) (PID \(pid))..."
         throttleStatusIsError = false
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (ok, message) = ProcessIoInspector.shared.throttleProcess(pid: pid, processName: name)
             DispatchQueue.main.async {
-                self?.throttleStatusIsError = !ok
-                self?.throttleStatusMessage = message
+                guard let self, self.processIoRequestGen == gen else { return }
+                self.throttleStatusIsError = !ok
+                self.throttleStatusMessage = message
             }
         }
     }
@@ -393,6 +485,9 @@ final class SettingsViewModel: ObservableObject {
     func resetTransientWindowState() {
         invalidateIncidents()
         invalidateHistoryCharts()
+        processIoRequestGen += 1
+        isSamplingIoProcesses = false
+        topIoCulprits = []
         availableDisks.removeAll()
         surfaceScanProgress = nil
         lastSurfaceScanCoverage = nil
@@ -401,10 +496,9 @@ final class SettingsViewModel: ObservableObject {
         webhookTestResult = nil
         alertScriptTestResult = nil
         diagnosticsStatusMsg = nil
+        configStatusMsg = nil
         keychainStatusMessage = nil
-        showToken = false
-        showWebhookUrl = false
-        showMetricsAuthToken = false
+        maskSensitiveFields()
         simulationBannerText = nil
         throttleStatusMessage = nil
         isEditingAutomationRule = false
@@ -421,7 +515,9 @@ final class SettingsViewModel: ObservableObject {
         snapshotThinningStatus = nil
         openFileBlockers = []
         inspectingBlockerTarget = nil
+        inspectingBlockerDriveKey = nil
         apfsSnapshots = []
+        apfsSnapshotsDriveKey = nil
     }
 
     /// Synchronizes editable text fields after any queued async config commits finish on `configCommitQueue`.
@@ -632,6 +728,13 @@ final class SettingsViewModel: ObservableObject {
         scheduleSave(.webhook) { [weak self] in self?.persistWebhookUrlSerialized(newValue) }
     }
 
+    func updateMetricsServerAuthToken(_ newValue: String) {
+        metricsServerAuthToken = newValue
+        scheduleSave(.metricsToken) {
+            _ = ConfigManager.shared.setMetricsServerAuthToken(newValue)
+        }
+    }
+
     private func persistWebhookUrlSerialized(_ val: String) {
         let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
@@ -657,15 +760,18 @@ final class SettingsViewModel: ObservableObject {
 
         let currentBotToken = self.botToken
         let currentWebhook = self.webhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentMetricsToken = self.metricsServerAuthToken.trimmingCharacters(in: .whitespacesAndNewlines)
 
         configCommitQueue.async {
             self.persistBotTokenSerialized(currentBotToken)
             self.persistWebhookUrlSerialized(currentWebhook)
+            _ = ConfigManager.shared.setMetricsServerAuthToken(currentMetricsToken)
             // Hand off interactive Keychain modal off serial configCommitQueue so other config saves never stall
             DispatchQueue.global(qos: .userInitiated).async {
                 let res = SecretStore.shared.onboardOrUnlockKeychainInteractive(secretsToStore: [
                     "telegramBotToken": currentBotToken,
-                    "webhookUrl": currentWebhook
+                    "webhookUrl": currentWebhook,
+                    "metricsServerAuthToken": currentMetricsToken
                 ])
                 DispatchQueue.main.async {
                     self.isOnboardingKeychain = false
@@ -677,6 +783,7 @@ final class SettingsViewModel: ObservableObject {
                         }
                         self.botToken = ConfigManager.shared.resolvedTelegramBotToken
                         self.webhookUrl = ConfigManager.shared.resolvedWebhookUrl
+                        self.metricsServerAuthToken = ConfigManager.shared.resolvedMetricsServerAuthToken
                         self.keychainStatusIsError = false
                         self.keychainStatusMessage = "macOS Keychain unlocked and credentials synchronized."
                     case .failure(let err):
@@ -717,8 +824,8 @@ final class SettingsViewModel: ObservableObject {
     func runSurfaceScanAction() {
         guard !isRunningSurfaceScan else { return }
         let mode = selectedSurfaceScanMode
-        guard let disk = DiskHealthMonitor.shared.publishedSnapshot, disk.isMounted,
-              !disk.mountPoint.isEmpty, !disk.isControllerUnresponsive else { return }
+        guard let disk = DiskHealthMonitor.shared.publishedSnapshot,
+              Self.canAct(on: disk.driveKey, mount: disk.mountPoint, current: disk) else { return }
         let targetMount = disk.mountPoint
         surfaceScanProgress = nil
         let token = DiskHealthMonitor.SurfaceScanCancellationToken()
@@ -759,6 +866,11 @@ final class SettingsViewModel: ObservableObject {
 
     func runVolumeVerificationAction() {
         guard !isVerifyingVolumeInSettings && !DiskHealthMonitor.shared.isVerifyingVolume else { return }
+        guard let disk = DiskHealthMonitor.shared.publishedSnapshot,
+              Self.canAct(on: disk.driveKey, mount: disk.mountPoint, current: disk) else {
+            diagnosticsStatusMsg = "Selected drive is not eligible for volume verification."
+            return
+        }
         isVerifyingVolumeInSettings = true
         diagnosticsStatusMsg = "Running diskutil verifyVolume on active target..."
         DispatchQueue.global(qos: .userInitiated).async {
@@ -852,7 +964,7 @@ final class SettingsViewModel: ObservableObject {
                     AtomicFileWriter.writeRestricted(data: $0, toPath: url.path, permissions: 0o600)
                 } ?? false
                 DispatchQueue.main.async {
-                    self?.diagnosticsStatusMsg = ok ? "Saved configuration to \(url.lastPathComponent)" : "Failed to save configuration."
+                    self?.configStatusMsg = ok ? "Saved configuration to \(url.lastPathComponent)" : "Failed to save configuration."
                 }
             }
         }
@@ -880,9 +992,9 @@ final class SettingsViewModel: ObservableObject {
                     guard let self else { return }
                     if ok {
                         self.applyConfigFieldsOnMain()
-                        self.diagnosticsStatusMsg = "Imported configuration from \(url.lastPathComponent)"
+                        self.configStatusMsg = "Imported configuration from \(url.lastPathComponent)"
                     } else {
-                        self.diagnosticsStatusMsg = "Failed to decode configuration file."
+                        self.configStatusMsg = "Failed to decode configuration file."
                     }
                 }
             }
@@ -959,7 +1071,9 @@ final class SettingsViewModel: ObservableObject {
         metricsServerEnabled = enabled
         metricsServerPortString = String(safePort)
         metricsServerBindAddress = effectiveBind
+        metricsServerAuthToken = resolvedToken
         metricsServerError = nil
+        cancelSave(.metricsToken)
 
         configCommitQueue.async { [weak self] in
             _ = ConfigManager.shared.setMetricsServerAuthToken(resolvedToken)
@@ -983,36 +1097,40 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    func loadApfsSnapshots(mountPath target: String) {
-        guard !target.isEmpty, !isLoadingSnapshots else { return }
-        apfsSnapshots = []
-        snapshotThinningStatus = nil
-        snapshotRequestGen += 1
-        let gen = snapshotRequestGen
-        apfsSnapshotsMount = target
-        isLoadingSnapshots = true
-        DispatchQueue.global(qos: .userInitiated).async {
+    func loadApfsSnapshots(mountPath target: String, driveKey: String? = nil) {
+        let current = DiskHealthMonitor.shared.publishedSnapshot
+        let resolvedKey = driveKey ?? current?.driveKey ?? ""
+        guard !isLoadingSnapshots, Self.canAct(on: resolvedKey, mount: target, current: current) else { return }
+        let gen = beginSnapshotRequest(driveKey: resolvedKey, mount: target)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let list = ApfsSnapshotService.shared.listSnapshots(mountPath: target)
             DispatchQueue.main.async {
-                guard self.snapshotRequestGen == gen else { return }
-                self.apfsSnapshots = list
-                self.isLoadingSnapshots = false
+                self?.publishSnapshotResult(list, gen: gen)
             }
         }
     }
 
-    func thinApfsSnapshots(mountPath target: String, targetGB: UInt64 = 20) {
-        guard !isLoadingSnapshots, !target.isEmpty, target == apfsSnapshotsMount, !apfsSnapshots.isEmpty else { return }
+    func thinApfsSnapshots(mountPath target: String, targetGB: UInt64 = 20, driveKey: String? = nil) {
+        let current = DiskHealthMonitor.shared.publishedSnapshot
+        let resolvedKey = driveKey ?? apfsSnapshotsDriveKey ?? current?.driveKey ?? ""
+        guard !isLoadingSnapshots,
+              Self.canAct(on: resolvedKey, mount: target, current: current),
+              resolvedKey == apfsSnapshotsDriveKey,
+              PathSafety.canonicalMountKey(target) == PathSafety.canonicalMountKey(apfsSnapshotsMount),
+              !apfsSnapshots.isEmpty else {
+            snapshotThinningStatus = "Target drive changed or is no longer eligible. Rescan snapshots before thinning."
+            return
+        }
         isLoadingSnapshots = true
         snapshotRequestGen += 1
         let gen = snapshotRequestGen
         snapshotThinningStatus = "Thinning snapshots on '\(target)'..."
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let bytes = max(1, min(targetGB, 500)) * 1_000_000_000
             let res = ApfsSnapshotService.shared.thinSnapshots(mountPath: target, targetPurgeBytes: bytes, urgency: 4)
             let updated = ApfsSnapshotService.shared.listSnapshots(mountPath: target)
             DispatchQueue.main.async {
-                guard self.snapshotRequestGen == gen else { return }
+                guard let self, self.snapshotRequestGen == gen else { return }
                 self.isLoadingSnapshots = false
                 self.apfsSnapshots = updated
                 let detail = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1031,31 +1149,35 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    func inspectOpenFileBlockers(mountPath: String) {
+    func inspectOpenFileBlockers(mountPath: String, driveKey: String? = nil) {
         let trimmed = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        let current = DiskHealthMonitor.shared.publishedSnapshot
+        let resolvedKey = driveKey ?? current?.driveKey ?? ""
+        guard Self.canAct(on: resolvedKey, mount: trimmed, current: current) else {
             openFileBlockers = []
             inspectingBlockerTarget = nil
+            inspectingBlockerDriveKey = nil
             return
         }
-        blockerRequestGen += 1
-        let gen = blockerRequestGen
-        openFileBlockers = []
-        inspectingBlockerTarget = trimmed
-        isLoadingBlockers = true
-        DispatchQueue.global(qos: .userInitiated).async {
+        let gen = beginBlockerRequest(driveKey: resolvedKey, mount: trimmed)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let list = OpenFileBlockerInspector.shared.inspectBlockers(mountPath: trimmed)
             DispatchQueue.main.async {
-                guard self.blockerRequestGen == gen else { return }
-                self.openFileBlockers = list
-                self.isLoadingBlockers = false
+                self?.publishBlockerResult(list, gen: gen)
             }
         }
     }
 
-    func unmountVolumeAction(mountPath: String, force: Bool) {
+    func unmountVolumeAction(mountPath: String, force: Bool, driveKey: String? = nil) {
         let trimmed = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let norm = (trimmed as NSString).standardizingPath
+        let current = DiskHealthMonitor.shared.publishedSnapshot
+        let resolvedKey = driveKey ?? current?.driveKey ?? ""
+        guard Self.canAct(on: resolvedKey, mount: trimmed, current: current) else {
+            unmountStatusMessage = "Target drive changed or is no longer eligible for unmount."
+            unmountStatusIsError = true
+            return
+        }
         guard !trimmed.isEmpty, norm != "/", !norm.hasPrefix("/System") else {
             unmountStatusMessage = "Cannot unmount unmounted or protected macOS system volume."
             unmountStatusIsError = true
@@ -1083,15 +1205,24 @@ final class SettingsViewModel: ObservableObject {
                 if res.isSuccess {
                     self.openFileBlockers = []
                 } else {
-                    self.inspectOpenFileBlockers(mountPath: norm)
+                    self.inspectOpenFileBlockers(mountPath: norm, driveKey: resolvedKey)
                 }
             }
         }
     }
 
-    func terminateBlockerAction(_ blocker: OpenFileBlocker, mountPath: String) {
+    func terminateBlockerAction(_ blocker: OpenFileBlocker, mountPath: String, driveKey: String? = nil) {
         let trimmed = mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, inspectingBlockerTarget == trimmed, !isLoadingBlockers, !isUnmountingVolume else { return }
+        let current = DiskHealthMonitor.shared.publishedSnapshot
+        let resolvedKey = driveKey ?? inspectingBlockerDriveKey ?? ""
+        guard Self.canAct(on: resolvedKey, mount: trimmed, current: current),
+              inspectingBlockerDriveKey == resolvedKey,
+              inspectingBlockerTarget == trimmed,
+              !isLoadingBlockers, !isUnmountingVolume else {
+            unmountStatusMessage = "Target drive changed or is no longer eligible. Rescan blockers first."
+            unmountStatusIsError = true
+            return
+        }
         blockerRequestGen += 1
         let gen = blockerRequestGen
         isLoadingBlockers = true

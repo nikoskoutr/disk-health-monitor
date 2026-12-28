@@ -42,24 +42,24 @@ Renders the visual telemetry popover card in the status bar menu:
 The five destinations group the following seven feature views in the native macOS Preferences window (`⌘,`, 820×700 pt) with shared UI components (`SmartAttributeRow`, `SmartAttributesTableView`) and offloaded background actions:
 
 1. **General Tab ([`GeneralSettingsTab.swift`](tabs/GeneralSettingsTab.swift))**:
-   - Monitor All Connected Disks toggle, single-drive selector, multi-disk target checklist, and Pre-Sleep External Drive Shield toggle.
-   - LaunchAgent background service toggle synchronized via `SubprocessRunner` (`launchctl`).
+   - Monitor All Connected Disks toggle, single-drive selector, multi-disk target checklist, per-drive profiles, and Pre-Sleep External Drive Shield toggle.
+   - Permissions & system status, opt-in macOS Keychain / local `.secrets.json` credential storage, LaunchAgent background service toggle (`launchctl`), and configuration file reveal / sanitized import & export.
    - Polling frequency slider (`10s` to `300s`), active canary toggle, and scheduled verification interval.
 2. **Thresholds Tab ([`ThresholdsSettingsTab.swift`](tabs/ThresholdsSettingsTab.swift))**:
    - Temperature warning/critical thresholds (°C).
    - Capacity usage ceiling (%) and minimum free space floors (GB).
-   - Minimum expected USB bus speed selector and alert cooldown duration.
+   - Minimum expected USB bus speed selector and factory default reset.
 3. **Notifications Tab ([`NotificationsSettingsTab.swift`](tabs/NotificationsSettingsTab.swift))**:
-   - Native Notification Center toggle, audible critical beeps, and Prometheus/OpenMetrics loopback server toggle + port (`9102`).
-   - Opt-in macOS Keychain storage onboarding and status indicator.
-   - Telegram Bot API configuration (`SecureField`), Universal Webhook URL, and custom alert script hook.
+   - Native Notification Center toggle, audible critical beeps, alert cooldown, serial redaction, and Prometheus/OpenMetrics loopback server toggle, bind address, port (`9102`), and Bearer token.
+   - Telegram Bot API configuration (`SecureField`), daily fleet digest, Universal Webhook URL, and custom alert script hook.
 4. **S.M.A.R.T. Tab ([`SmartInspectorTab.swift`](tabs/SmartInspectorTab.swift), `⌘I`)**:
    - Dedicated hardware inspector rendering shared `SmartAttributesTableView` / `SmartAttributeRow`, HID die thermal status, kernel I/O driver stats, PHY CRC/reset counters, and bad physical LBA extents.
 5. **History and Advice ([`StatisticsAndInsightsTab.swift`](tabs/StatisticsAndInsightsTab.swift), `⌘S`)**:
-   - Selected drive temperature changes over 1, 7, 30 and 90 days, 7d/30d OLS wear projections, SwiftUI trend sparklines, runaway I/O process throttler, and context-aware APFS snapshot inventory (`apfsSnapshotsMount`).
+   - Selected drive temperature changes over 1, 7, 30 and 90 days, 7d/30d OLS wear projections, SwiftUI trend sparklines, thermal and latency profiles, backup coverage advice, and sustained change trends.
 6. **Diagnostics Tab ([`DiagnosticsAndExportTab.swift`](tabs/DiagnosticsAndExportTab.swift))**:
-   - **Multi-Tier Surface Scan**: `quick`, `standard`, `full` modes with live progress and cancellation.
-   - **Open File Blockers & Volume Verification**: Interactive blocker inspection with fail-closed `isTerminatable` termination, unmount controls, and `diskutil verifyVolume`.
-   - **Profiles & Reports**: Export HTML RMA Report (`⌘H`), Diagnostic JSON, Sanitized Config, and Import Config Profile.
+   - **Volume Verification & Multi-Tier Surface Scan**: `diskutil verifyVolume`, `quick` / `standard` / `full` scans with live progress and cancellation.
+   - **Process I/O & APFS Management**: Runaway I/O process detector/throttler, APFS container space-sharing breakdown, and confirmation-scoped APFS local snapshot thinning (`apfsSnapshotsDriveKey` / `apfsSnapshotsMount`).
+   - **Open File Blockers & Safe Unmount**: Interactive blocker inspection with fail-closed `isTerminatable` termination and confirmation-scoped unmount / force unmount (`canAct(on:mount:current:)`).
+   - **Reports & Maintenance**: Export HTML RMA Report (`⌘H`), Diagnostic JSON, Runtime Logs / Health Log, and Reset Baselines.
 7. **Automation Rules Tab ([`AutomationRulesTab.swift`](tabs/AutomationRulesTab.swift), `⌘A`)**:
    - Declarative `When -> Do` rule builder (including non-numeric `.systemWillSleep` event triggers), preset loader, dry-run simulation, and execution audit log.

@@ -142,7 +142,11 @@ struct SettingsView: View {
         .frame(width: 820, height: 700)
         // Keep selection changes visible even when neither inspection tab is mounted.
         .onReceive(DiskHealthMonitor.shared.$publishedSnapshot.removeDuplicates {
-            $0?.driveKey == $1?.driveKey && $0?.mountPoint == $1?.mountPoint && $0?.isMounted == $1?.isMounted
+            $0?.driveKey == $1?.driveKey &&
+            $0?.mountPoint == $1?.mountPoint &&
+            $0?.isMounted == $1?.isMounted &&
+            $0?.isControllerUnresponsive == $1?.isControllerUnresponsive &&
+            $0?.identityUnresolved == $1?.identityUnresolved
         }.dropFirst()) { _ in
             viewModel.resetDriveInspections()
         }
