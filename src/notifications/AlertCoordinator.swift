@@ -379,6 +379,10 @@ final class AlertCoordinator: @unchecked Sendable {
                 )
             }
             executeAlertScriptAsync(snapshot: snapshot, title: alertTitle, eventType: "health_alert")
+        } else if snapshot.overallSeverity == .healthy,
+                  state.activeIncidentsByDrive[driveKey]?.isEmpty == false {
+            // An absent issue is not recovery evidence while the incident is still unresolved.
+            deferSeverityUpdateForHysteresis = true
         } else if snapshot.overallSeverity == .healthy {
             var driveState = state.getDriveState(key: driveKey)
             driveState.consecutiveHealthyPolls += 1

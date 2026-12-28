@@ -44,3 +44,26 @@ Compared the scanner at `1164092` with the streaming implementation on the M4. E
 | 100,000 | 1,024 | 28,327,936 | 8,994,816 | 14.26 s | 14.95 s |
 
 The larger fixture used 68% less peak memory with streaming. It took about 5% longer in this single comparison. Cache state and concurrent builds were uncontrolled. These results do not establish a throughput trend. Directory fan-out was limited to 100 entries per directory. FTS can retain more traversal state in a wider or deeper tree.
+
+## Phase 5 profile and chart verification
+
+Repeated the Phase 1 workload at `7d26579` with the same five-minute warmup, three 15-minute windows and 50 timed menu callbacks. The harness also sampled peak RSS and process interrupt wakeups. These extra counters had no Phase 1 baseline. This profile preceded the review fixes to deferred recovery and metrics.
+
+| Measure | Phase 1 baseline | Phase 5 |
+| --- | --- | --- |
+| Mean CPU (% of one core) | 0.0797 | 0.0833 |
+| Window median RSS (MB) | 71.6, 69.0, 37.9 | 64.7, 64.9, 64.8 |
+| Observed JSON updates per hour | 252 | 252 |
+| Synchronous menu callback p95 (ms) | 0.0393 | 0.0384 |
+| Peak RSS including warmup (MB) | unavailable | 79.2 |
+| Process interrupt wakeups per window | unavailable | 214, 154, 194 |
+
+Mean CPU met the proposed 0.1% budget. The 50 MB median target was missed in every window. Without an allocation trace the cause is unresolved. The CPU difference is small and does not demonstrate an improvement. State and latest status each changed 90 times and history changed nine times. Process interrupts cannot establish whether an external disk woke.
+
+Settings remained closed for the idle run. The separate deterministic chart test recorded one series reload for 100 unchanged sequential ticks. It also verified expiry, stale range and drive completions, forced refresh, clear and dismissal. Live rates still use each incoming snapshot. Neither benchmark measures time to visible content or physical failure detection.
+
+## Compatibility and release evidence
+
+A temporary harness used Build 19 (`572cc70`) to create synthetic configuration, state, ring history, one hourly archive row and one pending outbox item. The Phase 5 code initialized an empty directory, decoded and re-encoded a separate populated copy, then reloaded it. Build 19 read the rewritten copy and verified the seeded fields. No real credentials, alert delivery or installed data were used. This exercises format compatibility only.
+
+A clean universal build after review produced signed arm64 and x86_64 slices. The Apple command-line toolchain warned that `libswiftCompatibilityPacks.a` lacks an x86_64 slice. An Intel smoke test on this M4 returned `Bad CPU type in executable`. Intel runtime behavior remains unverified. No tag or installation was made.

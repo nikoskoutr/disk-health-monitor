@@ -1667,7 +1667,9 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                 isMounted: fsMetrics.isMounted,
                 isControllerUnresponsive: prepared.isQuarantined,
                 inWakeGrace: inWakeGrace,
-                canaryStatus: prepared.canaryStatus
+                canaryStatus: prepared.canaryStatus,
+                checkedRequiredPaths: !prepared.subpathsStatus.isEmpty,
+                checkedApfs: prepared.apfsContainer != nil
             )
             _ = IncidentTransitionEngine.applyPoll(
                 driveKey: driveKey,

@@ -1008,7 +1008,7 @@ private func testMixedIncident() {
         isMounted: true,
         isControllerUnresponsive: false,
         inWakeGrace: false,
-        canaryStatus: .ok
+        canaryStatus: .ok, checkedRequiredPaths: true, checkedApfs: true
     )
 
     let firstEvents = IncidentTransitionEngine.applyPoll(
@@ -1110,6 +1110,45 @@ private func testMixedIncident() {
     )
     let deferredRes = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: [], evidence: sleepDeferEvidence, nowTs: t0 + 360.0, state: &st)
     assertTrue(deferredRes.isEmpty && st.activeIncidentsByDrive[driveA]?[IncidentCategory.surface.rawValue] != nil, "Canary incident must not resolve when canary was deferred for sleep")
+
+    var deferredState = DiskPersistentState()
+    let pendingIssues = canaryIssues + [
+        HealthIssue(code: "REQUIRED_PATH_MISSING", severity: .critical, title: "Missing", detail: ""),
+        HealthIssue(code: "APFS_SWAP_PRESSURE", severity: .warning, title: "Swap", detail: "")
+    ]
+    let pendingGroups = DriveIncident.group(driveKey: driveA, issues: pendingIssues)
+    _ = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: pendingGroups,
+                                          evidence: liveEvidence, nowTs: t0, state: &deferredState)
+    deferredState.updateDriveState(key: driveA) { $0.lastNotifiedSeverity = HealthSeverity.critical.rawValue }
+    var quiet = DiskHealthConfig()
+    quiet.enableNativeNotifications = false
+    quiet.enableActionRulesEngine = false
+    var healthy = makeSharedNormalSnap()
+    for status in [CanaryStatus.skippedSleep, .disabled] {
+        healthy.canaryStatus = status
+        var missing = sleepDeferEvidence
+        missing.canaryStatus = status
+        missing.checkedRequiredPaths = false
+        missing.checkedApfs = false
+        let changes = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: [], evidence: missing,
+                                                         nowTs: t0 + 30, state: &deferredState)
+        assertTrue(changes.isEmpty, "Deferred probes cannot resolve path or APFS incidents")
+        _ = AlertCoordinator.shared.processAlertsAndDigestLocked(snapshot: healthy, rawMetrics: DiskHardwareMetrics(),
+            driveKey: driveA, state: &deferredState, config: quiet)
+    }
+    assertTrue(deferredState.getDriveState(key: driveA).consecutiveHealthyPolls == 0 &&
+               deferredState.getDriveState(key: driveA).lastNotifiedSeverity == HealthSeverity.critical.rawValue,
+               "Two deferred polls cannot trigger recovery")
+    let resolvedAfterChecks = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: [], evidence: liveEvidence,
+                                                                 nowTs: t0 + 90, state: &deferredState)
+    assertTrue(resolvedAfterChecks.count == 2, "Fresh evidence resolves both pending categories")
+    healthy.canaryStatus = .ok
+    for _ in 0..<2 {
+        _ = AlertCoordinator.shared.processAlertsAndDigestLocked(snapshot: healthy, rawMetrics: DiskHardwareMetrics(),
+            driveKey: driveA, state: &deferredState, config: quiet)
+    }
+    assertTrue(deferredState.getDriveState(key: driveA).lastNotifiedSeverity == HealthSeverity.healthy.rawValue,
+               "Two genuinely healthy polls permit recovery")
 
     let unmountedEvidence = IncidentResolutionEvidence(
         hardwareFound: true,

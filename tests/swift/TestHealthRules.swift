@@ -3191,6 +3191,15 @@ func runHealthRulesTests() {
         assertTrue(metricsKnown.contains("disk_smart_valid{"), "OpenMetrics must keep disk_smart_valid")
         assertTrue(metricsKnown.contains("disk_smart_age_seconds{") && metricsKnown.contains("1.000"), "OpenMetrics must emit disk_smart_age_seconds when known")
 
+        cfgMgr.updateConfig { $0.enableActiveCanary = true }
+        mock.darkWakeActive = true
+        let deferred = monitor.evaluateHealthAt(nowTs: baseTs + 552, telemetryProvider: mock)
+        let asleepMetrics = OpenMetricsServer.shared.generatePrometheusMetrics()
+        assertTrue(deferred.canaryStatus == .skippedSleep && !asleepMetrics.contains("disk_canary_latency_ms{") &&
+                   !asleepMetrics.contains("disk_canary_ok{"), "Deferred canary must omit both gauges")
+        mock.darkWakeActive = false
+        cfgMgr.updateConfig { $0.enableActiveCanary = false }
+
         var unknownAgeCachedHw = liveHw
         unknownAgeCachedHw.smartFromCache = true
         unknownAgeCachedHw.smartReadUptimeNs = 0

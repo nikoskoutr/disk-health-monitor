@@ -855,6 +855,7 @@ public final class OpenMetricsServer: @unchecked Sendable {
         lines.append("# HELP disk_canary_latency_ms Active filesystem canary probe round-trip latency in milliseconds")
         lines.append("# TYPE disk_canary_latency_ms gauge")
         for (i, drive) in drives.enumerated() where drive.isMounted {
+            guard drive.canaryStatus != .skippedSleep else { continue }
             lines.append("disk_canary_latency_ms{\(driveLabels[i])} \(formatPromFloat(drive.canaryLatencyMs, decimals: 2))")
         }
 

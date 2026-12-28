@@ -8,6 +8,11 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ---
 
+### v3.9 branch review
+
+- Recovery requires current path and APFS evidence for their respective incidents. Unresolved active incidents pause healthy-poll counting and severity updates. OpenMetrics omits both canary latency and success during sleep deferral. Regression cases cover disabled canaries and two deferred polls followed by real recovery.
+- See `docs/performance.md` for the Phase 5 profile, Build 19 readback, universal build warning and remaining release evidence.
+
 ### v3.9 work in progress — Phase 5
 
 - `SettingsViewModel.HistoryRequest` loads series and rates off main. `historyRequestGeneration` guards main-thread publication. `StatisticsAndInsightsTab` uses the incoming fleet snapshot, invalidates on range changes, clear and disappearance, and renews requests on selection changes. Window reset invalidates pending work.

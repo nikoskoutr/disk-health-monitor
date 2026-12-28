@@ -1321,11 +1321,15 @@ struct IncidentResolutionEvidence: Sendable {
     var isControllerUnresponsive: Bool
     var inWakeGrace: Bool
     var canaryStatus: CanaryStatus = .ok
+    var checkedRequiredPaths = false
+    var checkedApfs = false
 
     func canResolve(category: IncidentCategory, activeCodes: [String]) -> Bool {
         guard hardwareFound, !isControllerUnresponsive, !inWakeGrace else {
             return false
         }
+        if activeCodes.contains("REQUIRED_PATH_MISSING") && !checkedRequiredPaths { return false }
+        if activeCodes.contains("APFS_SWAP_PRESSURE") && !checkedApfs { return false }
         switch category {
         case .connection:
             let hasDriverIoCode = activeCodes.contains("IO_DRIVER_RETRIES") || activeCodes.contains("IO_DRIVER_ERRORS")

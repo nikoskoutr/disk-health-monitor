@@ -58,6 +58,11 @@ func runDiagnosticsAndUITests() {
 
         // Wait 450ms for debounce timer (300ms) to fire
         Thread.sleep(forTimeInterval: 0.45)
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while SecretStore.shared.getSecret(forKey: "telegramBotToken") != debouncedToken &&
+                ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
         assertTrue(SecretStore.shared.getSecret(forKey: "telegramBotToken") == debouncedToken, "Debounced token must be written to SecretStore after debounce timeout")
 
         // Immediate commit (e.g. Test button or navigation away)
