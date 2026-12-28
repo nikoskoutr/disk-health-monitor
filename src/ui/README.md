@@ -37,7 +37,7 @@ Renders the visual telemetry popover card in the status bar menu:
 ---
 
 ### 3. [`SettingsView.swift`](SettingsView.swift), [`SettingsViewModel.swift`](SettingsViewModel.swift), [`SettingsComponents.swift`](SettingsComponents.swift) & [`tabs/`](tabs/)
-Implements the 7-tab native macOS Preferences window (`⌘,`, 820×700 pt) with shared UI components (`SmartAttributeRow`, `SmartAttributesTableView`) and offloaded background actions:
+The five destinations group the following seven feature views in the native macOS Preferences window (`⌘,`, 820×700 pt) with shared UI components (`SmartAttributeRow`, `SmartAttributesTableView`) and offloaded background actions:
 
 1. **General Tab ([`GeneralSettingsTab.swift`](tabs/GeneralSettingsTab.swift))**:
    - Monitor All Connected Disks toggle, single-drive selector, multi-disk target checklist, and Pre-Sleep External Drive Shield toggle.

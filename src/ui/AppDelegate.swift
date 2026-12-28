@@ -213,6 +213,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Window Menu
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "SMART", action: #selector(openSmartInspector), keyEquivalent: "i").target = self
+        windowMenu.addItem(withTitle: "Statistics", action: #selector(openStatisticsTab), keyEquivalent: "s").target = self
         windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)
@@ -240,6 +242,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(selectDiskMenuItem)
 
         menu.addItem(NSMenuItem.separator())
+
+        let dashboardItem = NSMenuItem(title: "Open Dashboard…", action: #selector(openDashboard), keyEquivalent: "")
+        dashboardItem.target = self
+        menu.addItem(dashboardItem)
 
         let checkNowItem = NSMenuItem(title: "Run Deep Health & Canary Check Now", action: #selector(runCheckNow), keyEquivalent: "r")
         checkNowItem.target = self
@@ -703,24 +709,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func openSettings() {
-        statusItem.menu?.cancelTracking()
-        SettingsWindowController.shared.showSettings()
-    }
+    @objc private func openDashboard() { openWindow() }
+    @objc func openSettings() { openWindow(.general) }
+    @objc func openSmartInspector() { openWindow(.smart) }
+    @objc func openStatisticsTab() { openWindow(.statistics) }
+    @objc func openAutomationTab() { openWindow(.rules) }
 
-    @objc func openSmartInspector() {
+    private func openWindow(_ section: SettingsSection? = nil) {
         statusItem.menu?.cancelTracking()
-        SettingsWindowController.shared.showSettings(tab: 3)
-    }
-
-    @objc func openStatisticsTab() {
-        statusItem.menu?.cancelTracking()
-        SettingsWindowController.shared.showSettings(tab: 4)
-    }
-
-    @objc func openAutomationTab() {
-        statusItem.menu?.cancelTracking()
-        SettingsWindowController.shared.showSettings(tab: 6)
+        SettingsWindowController.shared.showSettings(section: section)
     }
 
     @objc private func exportDiagnosticReportAction() {

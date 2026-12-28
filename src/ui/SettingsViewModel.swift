@@ -16,7 +16,7 @@ import Darwin
 
 /// Coordinates user settings state, credential changes, and hardware actions.
 final class SettingsViewModel: ObservableObject {
-    @Published var selectedTab: Int = 0
+    @Published var section: SettingsSection = .overview
     @Published var availableDisks: [(id: String, name: String)] = []
     @Published var launchAgentInstalled: Bool = false
     @Published var isUpdatingLaunchAgent: Bool = false
@@ -1053,10 +1053,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         return window
     }
 
-    func showSettings(tab: Int? = nil) {
-        if let tab = tab {
-            SettingsWindowController.sharedVM.selectedTab = tab
-        }
+    func showSettings(section: SettingsSection? = nil) {
+        if let section { viewModel.section = section }
         SettingsWindowController.sharedVM.refreshDiskList()
         SettingsWindowController.sharedVM.checkLaunchAgent()
         SettingsWindowController.sharedVM.syncEditableFieldsFromConfig()

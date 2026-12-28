@@ -2,7 +2,27 @@ import Foundation
 import Darwin
 import AppKit
 
+private func testLegacyNavigation() {
+    // Original tag order differed from visual order. No numeric tags were persisted.
+    let formerTabs: [SettingsSection] = [.general, .thresholds, .notifications, .smart, .statistics, .tools, .rules]
+    assertTrue(formerTabs.map(\.destination) == [.settings, .settings, .automation, .health, .health, .diagnostics, .automation],
+               "Every former tab must remain reachable under its destination")
+    assertTrue(SettingsDestination.allCases == [.overview, .health, .diagnostics, .automation, .settings],
+               "Command-number shortcuts must follow toolbar order")
+    assertTrue(SettingsDestination.allCases.map(\.sections) ==
+               [[.overview], [.smart, .statistics], [.tools, .blockers], [.rules, .notifications], [.general, .thresholds]],
+               "Each destination must expose its sections with the default first")
+    let vm = SettingsViewModel()
+    assertTrue(vm.section == .overview, "First dashboard entry must open Overview")
+    vm.section = .statistics
+    vm.inspectingBlockerTarget = "/Volumes/Test"
+    vm.resetTransientWindowState()
+    assertTrue(vm.section == .statistics && vm.inspectingBlockerTarget == nil,
+               "Reopening must preserve navigation but discard stale inspection state")
+}
+
 func runDiagnosticsAndUITests() {
+    testLegacyNavigation()
     testHistoryGeneration()
     testStreamingTraversal()
     testWarmMenu()

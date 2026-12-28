@@ -8,6 +8,10 @@
 
 ---
 
+## v4.0 navigation
+
+The shared Settings view model holds one SettingsSection. Each section belongs to one SettingsDestination. Toolbar order determines ⌘1 through ⌘5. Status menu actions select sections directly. Open Dashboard uses the current section, initially Overview. Closing the window releases its hosting controller and resets transient inspections while preserving the section for this app session.
+
 ## v3.9 implementation notes
 
 The following updates supersede the corresponding Build 19 descriptions below. The menu agent shares one live physical inventory with Phase A. Disk Arbitration invalidates menu identities and mount descriptors by generation. A warm menu open does not enqueue another evaluation. The existing timer adjusts its next firing for eligible idle polls and earlier deadlines. The standalone exporter retains fixed polling.
@@ -147,7 +151,7 @@ flowchart TD
         subgraph ContainerUI["Presentation Container (AppKit & SwiftUI)"]
             AppDelegate["AppDelegate.swift<br/>NSStatusItem & Sleep/Mount Listeners"]
             DashMenu["DashboardMenuView.swift<br/>Popover Telemetry Card & Fleet Selector"]
-            SettingsCtrl["SettingsWindowController & ViewModel<br/>Ephemeral NSWindow & 7 Config Tabs"]
+            SettingsCtrl["SettingsWindowController & ViewModel<br/>Ephemeral NSWindow & 5 Destinations"]
         end
 
         subgraph ContainerEngine["Telemetry & Domain Engine"]
@@ -507,7 +511,7 @@ Every kernel resource allocated in `DiskHealthBridge.c` obeys explicit, determin
 
 ### ADR-007: Ephemeral Settings Window Lifecycle
 - **Context**: Keeping the SwiftUI Settings window and its associated view models alive in the background consumes 15–22 MB of Resident Set Size (RSS), penalizing background daemon efficiency.
-- **Decision**: Implement `SettingsWindowController` with explicit `windowWillClose` deallocation (`OPT2-03`). When the user closes the Settings window (`⌘W`), the window controller, SwiftUI hosting controller, and `SettingsViewModel` are destroyed and reclaimed by ARC.
+- **Decision**: Implement `SettingsWindowController` with explicit `windowWillClose` deallocation (`OPT2-03`). Closing the window (⌘W) releases the hosting controller. The shared window controller and view model remain available for reopening.
 - **Consequences**: Idle daemon memory footprint remains strictly under 25 MB.
 
 ---

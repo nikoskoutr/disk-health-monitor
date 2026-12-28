@@ -1,7 +1,7 @@
 // ============================================================================
 // File: SettingsView.swift
 // Module: Layer 4 (Presentation / Settings UI)
-// Purpose: Multi-tab macOS settings container hosting the 7 modular configuration
+// Purpose: Five destinations hosting the seven modular configuration
 //          and inspection views with custom native toolbar navigation.
 // Concurrency: Main thread (@MainActor / SwiftUI view graph).
 // ============================================================================
@@ -9,39 +9,69 @@
 import SwiftUI
 import AppKit
 
+enum SettingsDestination: String, CaseIterable {
+    case overview = "Overview", health = "Health", diagnostics = "Diagnostics"
+    case automation = "Automation", settings = "Settings"
+
+    var icon: String {
+        switch self {
+        case .overview: return "rectangle.grid.2x2.fill"
+        case .health: return "heart.text.square.fill"
+        case .diagnostics: return "wrench.and.screwdriver.fill"
+        case .automation: return "bolt.shield.fill"
+        case .settings: return "gearshape.fill"
+        }
+    }
+
+    var sections: [SettingsSection] {
+        SettingsSection.allCases.filter { $0.destination == self }
+    }
+}
+
+// The first section in each group is the destination's keyboard default.
+enum SettingsSection: String, CaseIterable {
+    case overview = "Overview"
+    case smart = "SMART", statistics = "Statistics"
+    case tools = "Tools", blockers = "Open File Blockers"
+    case rules = "Rules", notifications = "Notifications"
+    case general = "General", thresholds = "Thresholds"
+
+    var destination: SettingsDestination {
+        switch self {
+        case .overview: return .overview
+        case .smart, .statistics: return .health
+        case .tools, .blockers: return .diagnostics
+        case .rules, .notifications: return .automation
+        case .general, .thresholds: return .settings
+        }
+    }
+}
+
 // MARK: - Native macOS Settings Window Container (Cmd+,)
 
-/// Primary Settings window container hosting 7 modular preference tabs.
+/// Primary Settings window container hosting seven feature views.
 /// Intentionally avoids observing `DiskHealthMonitor.shared` at root so background
 /// telemetry ticks only re-diff telemetry tabs rather than non-telemetry preference tabs.
 struct SettingsView: View {
     @ObservedObject var configMgr = ConfigManager.shared
     @ObservedObject var viewModel: SettingsViewModel
 
-    private let tabs: [(tag: Int, title: String, icon: String)] = [
-        (0, "General", "gearshape.fill"),
-        (1, "Thresholds", "slider.horizontal.3"),
-        (2, "Notifications", "bell.badge.fill"),
-        (6, "Automation", "bolt.shield.fill"),
-        (3, "S.M.A.R.T.", "cpu.fill"),
-        (4, "Statistics", "chart.bar.xaxis"),
-        (5, "Diagnostics", "wrench.and.screwdriver.fill")
-    ]
+    @FocusState private var focusedDestination: SettingsDestination?
 
     var body: some View {
         VStack(spacing: 0) {
             // Custom Native-Style Toolbar Tab Switcher (avoids macOS NSTabView label squishing)
             HStack(spacing: 6) {
-                ForEach(Array(tabs.enumerated()), id: \.element.tag) { index, tab in
-                    let isSelected = (viewModel.selectedTab == tab.tag)
+                ForEach(Array(SettingsDestination.allCases.enumerated()), id: \.element) { index, tab in
+                    let isSelected = (viewModel.section.destination == tab)
                     let shortcutKey = KeyEquivalent(Character("\(index + 1)"))
                     Button(action: {
-                        viewModel.selectedTab = tab.tag
+                        viewModel.section = tab.sections[0]
                     }) {
                         HStack(spacing: 5) {
                             Image(systemName: tab.icon)
                                 .font(.system(size: 12, weight: .semibold))
-                            Text(tab.title)
+                            Text(tab.rawValue)
                                 .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
@@ -57,7 +87,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut(shortcutKey, modifiers: [.command])
-                    .accessibilityLabel("\(tab.title) Tab")
+                    .accessibilityLabel("\(tab.rawValue) Tab")
                     .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
                 }
             }
@@ -67,23 +97,52 @@ struct SettingsView: View {
 
             Divider()
 
+            let destination = viewModel.section.destination
+            if destination != .overview {
+                Picker(destination.rawValue, selection: $viewModel.section) {
+                    ForEach(destination.sections, id: \.self) { section in
+                        Text(section.rawValue).tag(section)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 340)
+                .padding(.top, 10)
+                .focused($focusedDestination, equals: destination)
+                .task(id: viewModel.section) {
+                    await Task.yield()
+                    if !Task.isCancelled { focusedDestination = destination }
+                }
+            }
+
             // Active Tab Content
             Group {
-                switch viewModel.selectedTab {
-                case 0:
+                switch viewModel.section {
+                case .overview:
+                    ScrollView {
+                        DashboardMenuView(monitor: DiskHealthMonitor.shared)
+                        Button("Inspect Health") { viewModel.section = .smart }
+                            .focused($focusedDestination, equals: .overview)
+                            .task {
+                                await Task.yield()
+                                if !Task.isCancelled { focusedDestination = .overview }
+                            }
+                    }
+                case .general:
                     GeneralSettingsTab(configMgr: configMgr, viewModel: viewModel)
-                case 1:
+                case .thresholds:
                     ThresholdsSettingsTab(configMgr: configMgr, viewModel: viewModel)
-                case 2:
+                case .notifications:
                     NotificationsSettingsTab(configMgr: configMgr, viewModel: viewModel, monitor: DiskHealthMonitor.shared)
-                case 6:
+                case .rules:
                     AutomationRulesTab(configMgr: configMgr, viewModel: viewModel, monitor: DiskHealthMonitor.shared)
-                case 3:
+                case .smart:
                     SmartInspectorTab(monitor: DiskHealthMonitor.shared)
-                case 4:
+                case .statistics:
                     StatisticsAndInsightsTab(monitor: DiskHealthMonitor.shared, configMgr: configMgr, viewModel: viewModel)
-                default:
+                case .tools, .blockers:
                     DiagnosticsAndExportTab(configMgr: configMgr, viewModel: viewModel, monitor: DiskHealthMonitor.shared)
+                        .id(viewModel.section)
                 }
             }
             .padding(.horizontal, 12)

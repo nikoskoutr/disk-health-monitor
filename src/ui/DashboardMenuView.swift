@@ -328,7 +328,7 @@ struct DashboardMenuView: View {
                             Button(action: {
                                 AppDelegate.dismissStatusMenu()
                                 monitor.selectDashboardDrive(key: snap.driveKey)
-                                SettingsWindowController.shared.showSettings(tab: 5)
+                                SettingsWindowController.shared.showSettings(section: .blockers)
                                 SettingsWindowController.sharedVM.inspectOpenFileBlockers(mountPath: snap.mountPoint)
                             }) {
                                 HStack(spacing: 3) {

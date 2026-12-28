@@ -54,6 +54,12 @@ Full scans now read files as they are discovered. Statistics reuses unchanged hi
 
 ---
 
+## Dashboard navigation
+
+Choose **Open Dashboard** from the status menu. The first visit opens Overview. Later visits restore the last section until the app quits.
+
+Use ⌘1 for Overview, ⌘2 for Health, ⌘3 for Diagnostics, ⌘4 for Automation and ⌘5 for Settings. Select a section below the toolbar. ⌘I opens SMART, ⌘S opens Statistics and ⌘, opens General. In the status menu, ⌘A opens Rules. In text fields, ⌘A selects all text.
+
 ## System Architecture
 
 See the [v3.7–v4.0 implementation roadmap](docs/superpowers/roadmap.md) for proposed releases and verification criteria.
@@ -80,7 +86,7 @@ disk-health-monitor/
     ├── network/                  # Dual-stack loopback OpenMetrics HTTP server with Bearer auth & fail-closed LAN guard
     ├── diagnostics/              # Redactable JSON/HTML report exporters, OpenFileBlockerInspector & ProcessIoInspector
     ├── engine/                   # 16 per-drive rules + fleet rules, DiskArbitrationMonitor, TimeMachineMonitorService, PersistentStateStore, ParallelDriveProber, ActionRuleEngine, ApfsSnapshotService, canary & scanner
-    └── ui/                       # Menu bar controller, dashboard card (Snooze/Ack), shared components, and 7-tab Settings window (⌘1–⌘7)
+    └── ui/                       # Menu bar controller, dashboard card (Snooze/Ack), shared components, and five-destination Settings window (⌘1–⌘5)
 ```
 
 ```mermaid
@@ -127,7 +133,7 @@ flowchart TD
 | [`src/diagnostics/`](src/diagnostics/README.md) | Sanitized JSON diagnostic exporter, HTML RMA report generator, `OpenFileBlockerInspector`, and `ProcessIoInspector` |
 | [`src/network/`](src/network/OpenMetricsServer.swift) | Native loopback OpenMetrics / Prometheus HTTP server (`127.0.0.1:<port>`) |
 | [`src/engine/`](src/engine/README.md) | 15-rule lock-split evaluation engine, `PersistentStateStore`, `ParallelDriveProber`, `ActionRuleEngine`, `ApfsSnapshotService`, `PowerManagementService`, canary I/O probe, surface scanner |
-| [`src/ui/`](src/ui/README.md) | Menu bar status controller, telemetry card, and 7-tab Settings window (`⌘,`, `⌘A`, `⌘I`, `⌘S`) |
+| [`src/ui/`](src/ui/README.md) | Menu bar status controller, telemetry card, and five-destination Settings window (`⌘,`, `⌘A`, `⌘I`, `⌘S`) |
 | [`tests/`](tests/README.md) | 29 C11/IOKit unit tests (ASan/UBSan), 6 modular Swift suites (`tests/swift/`, 912 assertions), and 5 CLI/bundle test stages |
 | [`scripts/`](scripts/generate_app_icon.swift) | CoreGraphics vector application icon generator |
 | [`assets/`](assets/README.md) | Application branding and icon assets |

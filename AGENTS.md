@@ -8,6 +8,11 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ---
 
+### v4.0 work in progress — Phase 1
+
+- SettingsSection determines the active SettingsDestination. ⌘1–⌘5 follow Overview, Health, Diagnostics, Automation and Settings. Open Dashboard restores the last section in memory. Overview reuses DashboardMenuView until Phase 2.
+- Use typed sections for explicit shortcuts and blocker inspection. Keep ⌘A scoped to Rules in the status menu and Select All in editors. See testLegacyNavigation in DiagnosticsAndUI.
+
 ### v3.9 branch review
 
 - Recovery requires current path and APFS evidence for their respective incidents. Unresolved active incidents pause healthy-poll counting and severity updates. OpenMetrics omits both canary latency and success during sleep deferral. Regression cases cover disabled canaries and two deferred polls followed by real recovery.
@@ -59,7 +64,7 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 - **Zero External Dependencies**: Compiled directly via `build_and_install.sh` using `clang` (`-std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration -Wshadow -fstack-protector-strong`) and `swiftc` (`-O -whole-module-optimization -strict-concurrency=targeted -Xlinker -dead_strip`). Links only native Apple frameworks (`Cocoa`, `SwiftUI`, `IOKit`, `CoreFoundation`, `DiskArbitration`, `Network`, `UserNotifications`, `Security`, `LocalAuthentication`, `UniformTypeIdentifiers`) and Darwin/POSIX libc. No SwiftPM, no CocoaPods, no Swift 5.9+ macro plugins (`@Observable` and `@State` prohibited in standalone `swiftc` builds; use `ObservableObject` / `@Published`).
 - **Dual-Mode Single Binary**:
   - **Headless CLI / LaunchAgent**: Synchronous execution with deterministic exit codes (`0` = `HEALTHY`, `1` = `WARNING` / CLI error, `2` = `CRITICAL` / scan failure, `64` = unknown CLI flag).
-  - **Menu Bar Agent (`LSUIElement = true`)**: Detaches from controlling TTY via `posix_spawn` (`POSIX_SPAWN_SETSID`), acquires non-blocking `flock` on `~/.config/disk-health-monitor/menubar.lock`, runs `NSApplication` status bar item + popover + 7-tab Settings window (`820x700`).
+  - **Menu Bar Agent (`LSUIElement = true`)**: Detaches from controlling TTY via `posix_spawn` (`POSIX_SPAWN_SETSID`), acquires non-blocking `flock` on `~/.config/disk-health-monitor/menubar.lock`, runs `NSApplication` status bar item + popover + five-destination Settings window (`820x700`).
 
 ---
 
@@ -184,7 +189,7 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 - **`src/ui/AppDelegate.swift` & `src/ui/DashboardMenuView.swift`**:
   - Uses `snap.hasTemperature` for menu bar title & UI thermal display (exposing Apple Silicon HID die temp even when full NVMe SMART is unavailable), displays `effectiveWearForecast.formattedEstimate` in `DashboardMenuView`, coalesces concurrent refreshes, calls `AlertCoordinator.shared.scheduleOutboxDrain(now:)` after awake background refreshes (no second timer), and clears mount quarantine/stale probe generation strictly on `NSWorkspace.didMountNotification` remount.
 - **`src/ui/SettingsView.swift`, `SettingsViewModel.swift`, `SettingsComponents.swift` & `src/ui/tabs/*.swift`**:
-  - 7 tabs (`820x700`), ephemeral `NSWindowDelegate`, shared `SmartAttributeRow` and `SmartAttributesTableView` (reused across `SmartInspectorTab` and `StatisticsAndInsightsTab`), qualified `WearForecast` estimate/evidence/confidence + separate 7d/30d TBW burn pills in `SmartInspectorTab` (branching `.unavailable` caption on unsupported bus vs unavailable SMART/unresponsive controller), `enduranceComparisonCard`, `rollingForecastCard` (`effectiveWearForecast.formattedEstimate` + `evidenceSummary`), `backupAndAdviceCard` (`formattedAdvice(for:backup:staleThresholdHours:)`, `smartAvailabilityBadgeText(for:)`, separate severity vs `SMART unavailable` pills, backup evidence + timestamp + uncertainty, ordered read-only `DriveAdvice` cards), and advisory `sustainedTrendsCard` (with `.help(result.detail)` tooltips and trimmed `driveDisplayName(_:)`) in `StatisticsAndInsightsTab`, `apfsSnapshotsMount` context tracking, `SubprocessRunner`-based `toggleLaunchAgent`, offloaded unmount/blocker actions, fail-closed `blocker.isTerminatable`, `.onReceive` drive selection reset in `DiagnosticsAndExportTab`, and `.systemWillSleep` condition UI in `AutomationRulesTab`.
+  - Five destinations (`820x700`), ephemeral `NSWindowDelegate`, shared `SmartAttributeRow` and `SmartAttributesTableView` (reused across `SmartInspectorTab` and `StatisticsAndInsightsTab`), qualified `WearForecast` estimate/evidence/confidence + separate 7d/30d TBW burn pills in `SmartInspectorTab` (branching `.unavailable` caption on unsupported bus vs unavailable SMART/unresponsive controller), `enduranceComparisonCard`, `rollingForecastCard` (`effectiveWearForecast.formattedEstimate` + `evidenceSummary`), `backupAndAdviceCard` (`formattedAdvice(for:backup:staleThresholdHours:)`, `smartAvailabilityBadgeText(for:)`, separate severity vs `SMART unavailable` pills, backup evidence + timestamp + uncertainty, ordered read-only `DriveAdvice` cards), and advisory `sustainedTrendsCard` (with `.help(result.detail)` tooltips and trimmed `driveDisplayName(_:)`) in `StatisticsAndInsightsTab`, `apfsSnapshotsMount` context tracking, `SubprocessRunner`-based `toggleLaunchAgent`, offloaded unmount/blocker actions, fail-closed `blocker.isTerminatable`, `.onReceive` drive selection reset in `SettingsView`, and `.systemWillSleep` condition UI in `AutomationRulesTab`.
 
 ---
 

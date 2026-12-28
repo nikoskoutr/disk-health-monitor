@@ -52,7 +52,7 @@ flowchart TD
 | [`network/`](network/OpenMetricsServer.swift) | `OpenMetricsServer.swift` | Loopback `NWListener` HTTP server (`127.0.0.1:9102`) exposing `/metrics`, `/status.json`, and `/healthz` |
 | [`diagnostics/`](diagnostics/README.md) | `DiagnosticExporter.swift`, `OpenFileBlockerInspector.swift`, `ProcessIoInspector.swift` | Sanitized JSON/HTML RMA reports, open file blocker inspector, and `<libproc.h>` runaway I/O throttler |
 | [`engine/`](engine/README.md) | `DiskHealthMonitor.swift`, `PersistentStateStore.swift`, `ParallelDriveProber.swift`, `HealthRules.swift`, `ActionRuleEngine.swift`, `TelemetryProvider.swift`, `TelemetryHistoryStore.swift`, `PowerManagementService.swift`, `ApfsSnapshotService.swift`, `CanaryProbeService.swift`, `SurfaceScannerService.swift`, `VolumeVerifierService.swift` | Lock-split 15-rule evaluation engine, 4-worker parallel prober, automation rules, 90d telemetry archive, power management, canary probe, surface scanner, volume verification |
-| [`ui/`](ui/README.md) | `AppDelegate.swift`, `DashboardMenuView.swift`, `SettingsView.swift`, `SettingsViewModel.swift`, `SettingsComponents.swift`, `tabs/*.swift` | Menu bar `NSStatusItem`, live dashboard card, shared components, and 7-tab Settings window (`⌘,`, `⌘I`, `⌘S`, `⌘A`) |
+| [`ui/`](ui/README.md) | `AppDelegate.swift`, `DashboardMenuView.swift`, `SettingsView.swift`, `SettingsViewModel.swift`, `SettingsComponents.swift`, `tabs/*.swift` | Menu bar `NSStatusItem`, live dashboard card, shared components, and five-destination Settings window (`⌘,`, `⌘I`, `⌘S`, `⌘A`) |
 
 ---
 
