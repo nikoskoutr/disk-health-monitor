@@ -2297,11 +2297,32 @@ func runDiagnosticsAndUITests() {
                 $0.enableActiveCanary = false
                 $0.timeMachineStaleWarningHours = 72
             }
-            _ = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false, persistState: false, telemetryProvider: serialFleetProvider)
+            let fleet = monitor.evaluateAllMonitoredDisks(forceCanary: false, allowNotifications: false,
+                                                          persistState: false, telemetryProvider: serialFleetProvider)
+            if let disk = fleet.disks.first(where: { $0.bsdName == "disk78" }),
+               let advice = disk.advice, !advice.isEmpty {
+                let serial = "SECRET_ADV_SERIAL_99"
+                assertTrue(disk.serialNumber == serial && disk.driveKey == serial,
+                           "Mock disk78 must use its serial as the drive key")
+                // Omitting the snapshot would poll the host and replace the simulated fleet.
+                let json = DiagnosticExporter.shared.exportDiagnosticReportJSON(snapshot: disk, redact: true)
+                assertTrue(!json.contains(serial), "Redacted fleet diagnostic JSON must not leak the raw serial")
+                let report = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+                let rows = report?["monitoredFleet"] as? [[String: Any]]
+                let row = rows?.first { $0["bsdName"] as? String == "disk78" }
+                assertTrue(row?["serialNumber"] as? String == "[REDACTED_SERIAL]",
+                           "monitoredFleet must contain disk78 with its serial masked")
+                let items = row?["advice"] as? [[String: Any]] ?? []
+                let ids = items.map { $0["id"] as? String ?? "" }
+                let expected = advice.map { $0.id.replacingOccurrences(of: serial, with: "[REDACTED_SERIAL]") }
+                assertTrue(ids == expected && ids.allSatisfy { $0.hasPrefix("[REDACTED_SERIAL]:") },
+                           "disk78 must retain all advice IDs in order with the serial prefix masked")
+            } else {
+                assertTrue(false, "Simulated fleet must include disk78 with nonempty advice")
+            }
+        } catch {
+            assertTrue(false, "Failed to parse redacted fleet JSON: \(error)")
         }
-        let fleetRedactedJSON = DiagnosticExporter.shared.exportDiagnosticReportJSON(redact: true)
-        assertTrue(!fleetRedactedJSON.contains("SECRET_ADV_SERIAL_99"), "Redacted fleet diagnostic JSON must not leak serial in monitoredFleet[].advice[].id")
-        assertTrue(fleetRedactedJSON.contains("[REDACTED_SERIAL]:"), "Redacted fleet advice[].id must replace serial prefix with [REDACTED_SERIAL]")
 
         let diagHTML = DiagnosticExporter.shared.exportDiagnosticReportHTML(snapshot: surfaceSnap, redact: true)
         assertTrue(!diagHTML.contains("SECRET_ADV_SERIAL_99"), "Redacted HTML must not leak serial")

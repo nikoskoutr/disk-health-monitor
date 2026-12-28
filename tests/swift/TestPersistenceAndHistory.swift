@@ -199,7 +199,9 @@ func runPersistenceAndHistoryTests() {
             print("=== Swift Unit Test 63: 90-Day Rolling Forecast & OLS Linear Regression (HIST-01) ===")
             let store = TelemetryHistoryStore.shared
 
-            var dummySnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false, persistState: false)
+            var dummySnap = monitor.evaluateHealth(forceCanary: false, allowNotifications: false,
+                                                  persistState: false, telemetryProvider: makeRootTelemetry())
+            assertTrue(dummySnap.driveKey == "TEST-ROOT-900", "Archive fixture must resolve to its stable serial")
             dummySnap.rolling7dTerabytesWrittenPerDay = 0.05
             dummySnap.rolling30dTerabytesWrittenPerDay = 0.05
             dummySnap.p95WriteLatencyMs = 1.8
@@ -207,9 +209,16 @@ func runPersistenceAndHistoryTests() {
 
             // Test 90-day archive append
             store.appendArchiveRecord(snapshot: dummySnap)
-            let sanitizedKey = dummySnap.driveKey.components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-")).inverted).joined(separator: "_")
-            let archivePath = "\(ConfigManager.shared.configDir)/history/\(sanitizedKey).jsonl"
+            let archivePath = "\(ConfigManager.shared.configDir)/history/TEST-ROOT-900.jsonl"
             assertTrue(FileManager.default.fileExists(atPath: archivePath), "\(archivePath) must exist after appendArchiveRecord")
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: archivePath))
+                let lastLine = data.split(separator: 0x0A).last ?? Data()
+                let point = try JSONDecoder().decode(TelemetryHistoryPoint.self, from: lastLine)
+                assertTrue(point.timestamp == dummySnap.timestamp, "Archive must contain the newly appended sample")
+            } catch {
+                assertTrue(false, "Cannot read or decode \(archivePath): \(error)")
+            }
 
             // Test rolling forecast calculation
             let forecasts = store.computeRollingForecasts(for: dummySnap)

@@ -10,6 +10,8 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ### v4.1.1 (Build 26) patch release
 
+- Archive tests use a stable fixture serial and decode the appended JSONL sample. Altered archive keys receive a collision-prevention hash suffix. For simulated fleet exports, pass the evaluated disk to the exporter before restoring configuration. Omitting the snapshot polls live hardware and replaces the fleet.
+
 - Keep the README’s dark-mode screenshots and brief setting descriptions aligned with Health, Settings, Automation and Diagnostics. Maintain CLI options and configuration in `docs/reference.md`. Use sample data for the SwiftUI screenshots listed in `assets/README.md`.
 
 ### v4.1.0 (Build 25) minor release
