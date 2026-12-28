@@ -329,3 +329,16 @@ struct SmartAttributesTableView: View {
         SmartAttributeRow(id: id, name: name, raw: raw, status: status, isGood: isGood, compact: compact)
     }
 }
+
+struct MonitoringBadge: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 9, weight: .bold))
+            .foregroundColor(.accentColor)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+    }
+}

@@ -28,10 +28,6 @@ struct DashboardMenuView: View {
         return OverviewTab.orderedDisks(fleet)
     }
 
-    static func monitoringBadge(for disk: DiskHealthSnapshot) -> String? {
-        OverviewTab.isOffline(disk) ? nil : "Monitored"
-    }
-
     static func visibleRowCount(for diskCount: Int) -> Int {
         min(max(0, diskCount), maxInitialVisibleRows)
     }
@@ -223,7 +219,7 @@ struct DashboardMenuView: View {
     }
 
     private func driveRow(_ disk: DiskHealthSnapshot) -> some View {
-        let badge = Self.monitoringBadge(for: disk)
+        let badge = OverviewTab.monitoringBadge(for: disk)
         let offline = OverviewTab.isOffline(disk)
         let summary = Self.rowSummary(for: disk)
         let sevText = Self.severityDisplayText(disk.overallSeverity)
@@ -248,12 +244,7 @@ struct DashboardMenuView: View {
                         .truncationMode(.tail)
 
                     if let badge {
-                        Text(badge)
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundColor(.accentColor)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+                        MonitoringBadge(title: badge)
                     }
 
                     Spacer(minLength: 4)

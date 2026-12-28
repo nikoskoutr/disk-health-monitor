@@ -119,8 +119,8 @@ func runDiagnosticsAndUITests() {
         assertTrue(!kAppArchitecture.isEmpty, "kAppArchitecture must not be empty")
         assertTrue(!kAppArchShort.isEmpty, "kAppArchShort must not be empty")
         assertTrue(kAppArchShort == "arm64" || kAppArchShort == "x86_64", "kAppArchShort must be either arm64 or x86_64")
-        assertTrue(kAppVersion == "4.1.1", "kAppVersion must match 4.1.1")
-        assertTrue(kAppBuildNumber == "26", "kAppBuildNumber must match 26")
+        assertTrue(kAppVersion == "4.1.2", "kAppVersion must match 4.1.2")
+        assertTrue(kAppBuildNumber == "27", "kAppBuildNumber must match 27")
 
         let diag = DiagnosticExporter.shared.generateDiagnosticReport()
         guard let sys = diag["system"] as? [String: Any] else {
@@ -2575,6 +2575,9 @@ private func testOverviewOrdering() {
     assertTrue(sorted.map { $0.overallSeverity.rank } == [2, 1, 0], "Urgent drives must come first")
     var peer = healthy
     peer.customDriveKey = "AAA"
+    assertTrue([healthy, peer].allSatisfy { OverviewTab.monitoringBadge(for: $0) == "Monitored" },
+               "Both connected drives must show Monitored regardless of the drive open in Health")
+    assertTrue(OverviewTab.monitoringBadge(for: offline) == nil, "Offline rows must retain reconnection guidance only")
     assertTrue(OverviewTab.orderedDisks(fleet([healthy, peer])).map(\.driveKey) == ["AAA", healthy.driveKey],
                "Equal severity must use ascending drive keys")
     assertTrue(OverviewTab.orderedDisks(fleet([])).isEmpty && OverviewTab.emptyMessage == "No monitored drives",
@@ -2864,7 +2867,7 @@ private func testMenuSummary() {
     )
 
     for disk in [normal, validZero, criticalDisk] {
-        assertTrue(DashboardMenuView.monitoringBadge(for: disk) == "Monitored",
+        assertTrue(OverviewTab.monitoringBadge(for: disk) == "Monitored",
                    "All connected drives must show Monitored regardless of dashboard focus or severity")
     }
     let validSummary = DashboardMenuView.rowSummary(for: validZero)

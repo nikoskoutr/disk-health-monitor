@@ -20,9 +20,13 @@ struct OverviewTab: View {
         disk.issues.contains { $0.code == "HW_DISCONNECTED" }
     }
 
+    static func monitoringBadge(for disk: DiskHealthSnapshot) -> String? {
+        isOffline(disk) ? nil : "Monitored"
+    }
+
     private var monitoringMode: String {
         if configMgr.config.monitorAllDisks { return "All connected drives" }
-        return configMgr.config.monitoredTargets.count > 1 ? "Selected drives" : "Single target"
+        return configMgr.config.monitoredTargets.count > 1 ? "Custom drive list" : "Single target"
     }
 
     var body: some View {
@@ -111,7 +115,6 @@ struct OverviewTab: View {
     }
 
     private func driveRow(_ disk: DiskHealthSnapshot, backup: TimeMachineStatus?) -> some View {
-        let selected = monitor.selectedDashboardDriveKey == disk.driveKey
         let offline = Self.isOffline(disk)
         let incidents = disk.incidents ?? DriveIncident.group(driveKey: disk.driveKey, issues: disk.issues)
         return Button {
@@ -123,7 +126,7 @@ struct OverviewTab: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(disk.displayLabel).font(.headline)
-                    if selected { Label("Selected", systemImage: "checkmark.circle.fill").foregroundColor(.accentColor) }
+                    if let badge = Self.monitoringBadge(for: disk) { MonitoringBadge(title: badge) }
                     Spacer()
                     Text(disk.overallSeverity.rawValue).bold().foregroundColor(disk.overallSeverity.statusColor)
                     if !offline { Image(systemName: "chevron.right").accessibilityHidden(true) }
@@ -150,14 +153,13 @@ struct OverviewTab: View {
                 }
             }
             .padding(10)
-            .background(RoundedRectangle(cornerRadius: 8).fill(selected ? Color.accentColor.opacity(0.1) : Color.primary.opacity(0.04)))
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
             .contentShape(Rectangle())
         }
         .buttonStyle(DriveRowStyle())
         .focused($focusedKey, equals: disk.driveKey)
         .disabled(offline)
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityHint(offline ? "Reconnect this drive to open Health." : "Opens Health for this drive.")
     }
 

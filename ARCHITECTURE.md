@@ -2,7 +2,7 @@
 
 **Standard:** arc42 Architecture Template (v8.2) & C4 Model-as-Code (Mermaid)  
 **System:** Universal macOS Disk Health Monitor & Telemetry Agent  
-**Version:** `v4.1.1` (Build 26)
+**Version:** `v4.1.2` (Build 27)
 **Target Architectures:** Universal Binary (`arm64` Apple Silicon & `x86_64` Intel)  
 **Target Platform:** macOS 13.0 (Ventura) through macOS 15+ (Sequoia)  
 
