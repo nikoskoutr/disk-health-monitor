@@ -37,6 +37,8 @@ Renders the visual telemetry popover card in the status bar menu:
 ---
 
 ### 3. [`SettingsView.swift`](SettingsView.swift), [`SettingsViewModel.swift`](SettingsViewModel.swift), [`SettingsComponents.swift`](SettingsComponents.swift) & [`tabs/`](tabs/)
+[Overview](tabs/OverviewTab.swift) shows the fleet summary, host backup evidence and a read-only incident timeline. Drive buttons open Health after selecting a connected drive.
+
 The five destinations group the following seven feature views in the native macOS Preferences window (`⌘,`, 820×700 pt) with shared UI components (`SmartAttributeRow`, `SmartAttributesTableView`) and offloaded background actions:
 
 1. **General Tab ([`GeneralSettingsTab.swift`](tabs/GeneralSettingsTab.swift))**:
@@ -54,7 +56,7 @@ The five destinations group the following seven feature views in the native macO
 4. **S.M.A.R.T. Tab ([`SmartInspectorTab.swift`](tabs/SmartInspectorTab.swift), `⌘I`)**:
    - Dedicated hardware inspector rendering shared `SmartAttributesTableView` / `SmartAttributeRow`, HID die thermal status, kernel I/O driver stats, PHY CRC/reset counters, and bad physical LBA extents.
 5. **Statistics & Insights Tab ([`StatisticsAndInsightsTab.swift`](tabs/StatisticsAndInsightsTab.swift), `⌘S`)**:
-   - Multi-disk fleet cards, 7d/30d OLS wear projections, SwiftUI trend sparklines, runaway I/O process throttler, and context-aware APFS snapshot inventory (`apfsSnapshotsMount`).
+   - Per-drive comparisons, 7d/30d OLS wear projections, SwiftUI trend sparklines, runaway I/O process throttler, and context-aware APFS snapshot inventory (`apfsSnapshotsMount`).
 6. **Diagnostics Tab ([`DiagnosticsAndExportTab.swift`](tabs/DiagnosticsAndExportTab.swift))**:
    - **Multi-Tier Surface Scan**: `quick`, `standard`, `full` modes with live progress and cancellation.
    - **Open File Blockers & Volume Verification**: Interactive blocker inspection with fail-closed `isTerminatable` termination, unmount controls, and `diskutil verifyVolume`.

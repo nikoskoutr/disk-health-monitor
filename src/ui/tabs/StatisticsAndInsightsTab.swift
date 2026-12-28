@@ -51,13 +51,10 @@ struct StatisticsAndInsightsTab: View {
                         .padding(.horizontal, 4)
                 }
 
-                // 1. Fleet Health Summary Header Card
-                fleetSummaryCard
-
-                // 2. Backup Coverage & Recommended Actions (v3.8)
+                // 1. Backup Coverage & Recommended Actions (v3.8)
                 backupAndAdviceCard
 
-                // 3. Drive Lifetime & Endurance Comparison
+                // 2. Drive Lifetime & Endurance Comparison
                 enduranceComparisonCard
 
                 // 3. Operating Thermal Profile Comparison
@@ -107,73 +104,7 @@ struct StatisticsAndInsightsTab: View {
         }
     }
 
-    // MARK: - 1. Fleet Summary Card
-
-    @ViewBuilder
-    private var fleetSummaryCard: some View {
-        SettingsCard(title: "Storage Fleet Health Overview", icon: "square.grid.2x2.fill", iconColor: .blue) {
-            let disks = activeDisks
-            let worstSeverity = currentMulti?.overallSeverity ?? (disks.first?.overallSeverity ?? .healthy)
-            let worstScore = currentMulti?.worstHealthScore ?? (disks.first?.healthScore ?? 100)
-            let avgScore = currentMulti?.averageHealthScore ?? (disks.first?.healthScore ?? 100)
-            let totalTBW = disks.reduce(0.0) { $0 + $1.totalTerabytesWritten }
-            let thermalDisks = disks.filter(\.hasTemperature)
-            let maxTemp = thermalDisks.map(\.temperatureCelsius).max()
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("\(disks.count) Storage Device\(disks.count == 1 ? "" : "s") Monitored")
-                            .font(.system(size: 14, weight: .bold))
-                        Text(configMgr.config.monitorAllDisks
-                             ? "Mode: Automatic Full-Fleet Monitoring (All Connected Disks)"
-                             : (configMgr.config.monitoredTargets.count > 1 ? "Mode: Selective Multi-Disk Target List" : "Mode: Single Target"))
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Button(action: {
-                        DispatchQueue.global(qos: .userInitiated).async {
-                            _ = monitor.evaluateAllMonitoredDisks(forceCanary: true, allowNotifications: false)
-                        }
-                    }) {
-                        Label("Refresh Fleet", systemImage: "arrow.clockwise")
-                    }
-                }
-
-                Divider()
-
-                HStack(spacing: 10) {
-                    MetricStatPill(
-                        title: "FLEET STATUS",
-                        value: "\(worstSeverity.rawValue) (\(worstScore)%)",
-                        color: worstSeverity.statusColor,
-                        compact: true
-                    )
-                    MetricStatPill(
-                        title: "AVERAGE HEALTH",
-                        value: "\(avgScore) / 100",
-                        color: avgScore >= 90 ? .green : (avgScore >= 75 ? .orange : .red),
-                        compact: true
-                    )
-                    MetricStatPill(
-                        title: "COMBINED TBW",
-                        value: String(format: "%.2f TB", totalTBW),
-                        color: .purple,
-                        compact: true
-                    )
-                    MetricStatPill(
-                        title: "PEAK FLEET TEMP",
-                        value: maxTemp != nil ? "\(maxTemp!) °C" : "N/A",
-                        color: (maxTemp ?? 0) >= configMgr.config.tempCriticalCelsius ? .red : ((maxTemp ?? 0) >= configMgr.config.tempWarningCelsius ? .orange : .teal),
-                        compact: true
-                    )
-                }
-            }
-        }
-    }
-
-    // MARK: - 2. Backup Coverage & Recommended Actions (v3.8)
+    // MARK: - 1. Backup Coverage & Recommended Actions (v3.8)
 
     @ViewBuilder
     private var backupAndAdviceCard: some View {
@@ -269,7 +200,7 @@ struct StatisticsAndInsightsTab: View {
         return "\(vendor) \(product)"
     }
 
-    // MARK: - 3. Drive Endurance Comparison Card
+    // MARK: - 2. Drive Endurance Comparison Card
 
     @ViewBuilder
     private var enduranceComparisonCard: some View {

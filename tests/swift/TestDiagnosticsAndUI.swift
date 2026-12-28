@@ -23,6 +23,7 @@ private func testLegacyNavigation() {
 
 func runDiagnosticsAndUITests() {
     testLegacyNavigation()
+    testOverviewOrdering()
     testHistoryGeneration()
     testStreamingTraversal()
     testWarmMenu()
@@ -2514,4 +2515,59 @@ private func testHistoryGeneration() {
     store.clearAll(persistToDisk: false)
     finish(request(b))
     assertTrue(vm.historySeriesByDriveKey["B"]?.isEmpty == true, "Clear invalidates chart data")
+}
+
+private func testOverviewOrdering() {
+    let healthy = makeSharedNormalSnap()
+    let now = healthy.timestamp
+    func fleet(_ disks: [DiskHealthSnapshot]) -> MultiDiskHealthSnapshot {
+        MultiDiskHealthSnapshot(timestamp: now, formattedTime: "", formattedShortTime: "",
+            overallSeverity: .critical, worstHealthScore: 40, averageHealthScore: 70,
+            totalIssuesCount: 2, disks: disks)
+    }
+    let record = KnownDriveRecord(driveKey: "offline", productName: "Archive", serialNumber: "archive",
+        lastMountPoint: "/Volumes/Archive", lastBsdName: "disk8", lastSeenTimestamp: now - 400)
+    guard let offline = DiskHealthMonitor.synthesizeMissingDriveSnapshot(record: record, profile: DriveProfile(),
+            nowTs: now, observedCleanUnmount: true) else {
+        assertTrue(false, "Expected a missing drive past its grace period")
+        return
+    }
+    let critical = makeSharedDummyHtmlSnap(severity: .critical)
+    let monitor = DiskHealthMonitor.shared
+    let previous = monitor.selectedDashboardDriveKey
+    defer { monitor.selectDashboardDrive(key: previous) }
+    monitor.selectDashboardDrive(key: healthy.driveKey)
+    let sorted = OverviewTab.orderedDisks(fleet([healthy, offline, critical]))
+    assertTrue(sorted.map { $0.overallSeverity.rank } == [2, 1, 0], "Urgent drives must come first")
+    var peer = healthy
+    peer.customDriveKey = "AAA"
+    assertTrue(OverviewTab.orderedDisks(fleet([healthy, peer])).map(\.driveKey) == ["AAA", healthy.driveKey],
+               "Equal severity must use ascending drive keys")
+    assertTrue(OverviewTab.orderedDisks(fleet([])).isEmpty && OverviewTab.emptyMessage == "No monitored drives",
+               "Empty fleet must not imply healthy drives")
+    assertTrue(OverviewTab.isOffline(offline) && !OverviewTab.isOffline(healthy), "Disconnected drive must stay visible but unavailable")
+    let opened = IncidentEvent(timestamp: now - 60, category: .thermal, codes: ["TEMP_WARNING"], transition: .opened, severity: .warning)
+    let resolved = IncidentEvent(timestamp: now, category: .thermal, codes: ["TEMP_WARNING"], transition: .resolved, severity: .healthy)
+    let events = IncidentTimelineEntry.load(for: sorted, events: [
+        healthy.driveKey: [opened, resolved], offline.driveKey: [opened], "unrelated": [resolved]
+    ], now: now)
+    assertTrue(events.count == 3 && events.first?.label == "Recovered" && Set(events.map(\.id)).count == 3,
+               "Timeline scopes events to monitored drives and distinguishes same-time incidents")
+    let vm = SettingsViewModel()
+    let unresolved = ActiveIncidentState(category: .surface, codes: ["CANARY_IO_FAILED"], severity: .critical,
+                                         openedAt: now - 30, lastChangedAt: now - 30)
+    let pending = IncidentTimelineEntry.pendingCodes(for: sorted, active: [
+        healthy.driveKey: ["surface": unresolved], "unrelated": ["surface": unresolved]
+    ])
+    assertTrue(pending == [healthy.driveKey: ["CANARY_IO_FAILED"]],
+               "An unmeasured incident remains visible until explicit recovery")
+    let first = vm.beginIncidentRequest()
+    let second = vm.beginIncidentRequest()
+    vm.publishIncidents(events, pending: pending, generation: second)
+    vm.publishIncidents([], pending: [:], generation: first)
+    assertTrue(vm.incidentTimeline == events && vm.pendingIncidentCodes == pending, "Late history cannot replace newer events")
+    vm.resetTransientWindowState()
+    vm.publishIncidents(events, pending: pending, generation: second)
+    assertTrue(vm.incidentTimeline.isEmpty && vm.pendingIncidentCodes.isEmpty && !vm.incidentsLoaded, "Closing the window must discard outstanding history")
+    assertTrue(monitor.selectedDashboardDriveKey == healthy.driveKey, "Reordering and history must preserve selection")
 }

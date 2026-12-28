@@ -8,9 +8,14 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ---
 
+### v4.0 work in progress — Phase 2
+
+- OverviewTab owns the fleet summary, affected count, host backup evidence and severity-ordered drive buttons. A confirmed HW_DISCONNECTED row stays readable with Health navigation disabled. Selection uses the shared drive key.
+- IncidentTimelineEntry scopes retained events and unresolved codes to current drives. SettingsViewModel reads monitor state on a utility queue. Leaving Overview or closing the window invalidates pending publication. Disclosure is read-only. See testOverviewOrdering in DiagnosticsAndUI.
+
 ### v4.0 work in progress — Phase 1
 
-- SettingsSection determines the active SettingsDestination. ⌘1–⌘5 follow Overview, Health, Diagnostics, Automation and Settings. Open Dashboard restores the last section in memory. Overview reuses DashboardMenuView until Phase 2.
+- SettingsSection determines the active SettingsDestination. ⌘1–⌘5 follow Overview, Health, Diagnostics, Automation and Settings. Open Dashboard restores the last section in memory.
 - Use typed sections for explicit shortcuts and blocker inspection. Keep ⌘A scoped to Rules in the status menu and Select All in editors. See testLegacyNavigation in DiagnosticsAndUI.
 
 ### v3.9 branch review

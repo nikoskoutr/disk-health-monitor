@@ -58,6 +58,10 @@ Full scans now read files as they are discovered. Statistics reuses unchanged hi
 
 Choose **Open Dashboard** from the status menu. The first visit opens Overview. Later visits restore the last section until the app quits.
 
+Overview lists critical drives first, followed by warnings and healthy drives. Select a connected drive to inspect it in Health. Offline drives remain visible with reconnection guidance. The Time Machine summary describes host backups. Check individual drive coverage separately.
+
+Expand an event in the 90-day incident timeline to see its codes without switching drives. “Recovery unconfirmed” means a previous fault still needs a successful check.
+
 Use ⌘1 for Overview, ⌘2 for Health, ⌘3 for Diagnostics, ⌘4 for Automation and ⌘5 for Settings. Select a section below the toolbar. ⌘I opens SMART, ⌘S opens Statistics and ⌘, opens General. In the status menu, ⌘A opens Rules. In text fields, ⌘A selects all text.
 
 ## System Architecture

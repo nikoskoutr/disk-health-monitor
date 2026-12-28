@@ -14,9 +14,89 @@ import Darwin
 
 // MARK: - Native macOS Settings Window Controller & ViewModel (Cmd+,)
 
+struct IncidentTimelineEntry: Identifiable, Equatable, Sendable {
+    let driveKey: String
+    let name: String
+    let event: IncidentEvent
+
+    // An event ID is unique only within a drive.
+    var id: [String] { [driveKey, event.id] }
+
+    var label: String {
+        switch event.transition {
+        case .opened: return "Opened"
+        case .severityChanged: return "Severity changed"
+        case .resolved: return "Recovered"
+        }
+    }
+
+    // The last poll can omit a signal without resolving its previous incident.
+    static func pendingCodes(for disks: [DiskHealthSnapshot],
+                             active: [String: [String: ActiveIncidentState]]) -> [String: [String]] {
+        var pending: [String: [String]] = [:]
+        for disk in disks {
+            guard let incidents = active[disk.driveKey] else { continue }
+            let missing = Set(incidents.values.flatMap(\.codes)).subtracting(disk.issues.map(\.code))
+            if !missing.isEmpty { pending[disk.driveKey] = missing.sorted() }
+        }
+        return pending
+    }
+
+    static func load(for disks: [DiskHealthSnapshot], events: [String: [IncidentEvent]],
+                     now: TimeInterval) -> [Self] {
+        disks.flatMap { disk in
+            IncidentEvent.pruneAndCap(events[disk.driveKey] ?? [], nowTs: now).map {
+                Self(driveKey: disk.driveKey, name: disk.displayLabel, event: $0)
+            }
+        }.sorted {
+            if $0.event.timestamp != $1.event.timestamp { return $0.event.timestamp > $1.event.timestamp }
+            if $0.driveKey != $1.driveKey { return $0.driveKey < $1.driveKey }
+            return $0.event.id < $1.event.id
+        }
+    }
+}
+
 /// Coordinates user settings state, credential changes, and hardware actions.
 final class SettingsViewModel: ObservableObject {
     @Published var section: SettingsSection = .overview
+    @Published private(set) var incidentTimeline: [IncidentTimelineEntry] = []
+    @Published private(set) var pendingIncidentCodes: [String: [String]] = [:]
+    @Published private(set) var incidentsLoaded = false
+    private var incidentGeneration: UInt64 = 0
+
+    func beginIncidentRequest() -> UInt64 {
+        incidentGeneration &+= 1
+        return incidentGeneration
+    }
+
+    func refreshIncidents(for disks: [DiskHealthSnapshot], monitor: DiskHealthMonitor) {
+        guard !disks.isEmpty else { invalidateIncidents(); return }
+        let generation = beginIncidentRequest()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let state = monitor.persistentState
+            let pending = IncidentTimelineEntry.pendingCodes(for: disks, active: state.activeIncidentsByDrive)
+            let entries = IncidentTimelineEntry.load(for: disks, events: state.incidentEventsByDrive,
+                                                     now: Date().timeIntervalSince1970)
+            DispatchQueue.main.async { [weak self] in
+                self?.publishIncidents(entries, pending: pending, generation: generation)
+            }
+        }
+    }
+
+    func publishIncidents(_ entries: [IncidentTimelineEntry], pending: [String: [String]], generation: UInt64) {
+        guard generation == incidentGeneration else { return }
+        if entries != incidentTimeline { incidentTimeline = entries }
+        if pending != pendingIncidentCodes { pendingIncidentCodes = pending }
+        if !incidentsLoaded { incidentsLoaded = true }
+    }
+
+    func invalidateIncidents() {
+        incidentGeneration &+= 1
+        if !incidentTimeline.isEmpty { incidentTimeline = [] }
+        if !pendingIncidentCodes.isEmpty { pendingIncidentCodes = [:] }
+        if incidentsLoaded { incidentsLoaded = false }
+    }
+
     @Published var availableDisks: [(id: String, name: String)] = []
     @Published var launchAgentInstalled: Bool = false
     @Published var isUpdatingLaunchAgent: Bool = false
@@ -306,6 +386,7 @@ final class SettingsViewModel: ObservableObject {
 
     /// Clears all transient UI banners, progress indicators, and modal editor state when the Settings window closes.
     func resetTransientWindowState() {
+        invalidateIncidents()
         invalidateHistoryCharts()
         availableDisks.removeAll()
         surfaceScanProgress = nil

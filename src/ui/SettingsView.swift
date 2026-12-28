@@ -119,15 +119,7 @@ struct SettingsView: View {
             Group {
                 switch viewModel.section {
                 case .overview:
-                    ScrollView {
-                        DashboardMenuView(monitor: DiskHealthMonitor.shared)
-                        Button("Inspect Health") { viewModel.section = .smart }
-                            .focused($focusedDestination, equals: .overview)
-                            .task {
-                                await Task.yield()
-                                if !Task.isCancelled { focusedDestination = .overview }
-                            }
-                    }
+                    OverviewTab(monitor: DiskHealthMonitor.shared, configMgr: configMgr, viewModel: viewModel)
                 case .general:
                     GeneralSettingsTab(configMgr: configMgr, viewModel: viewModel)
                 case .thresholds:

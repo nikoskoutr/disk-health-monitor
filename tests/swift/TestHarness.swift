@@ -214,15 +214,15 @@ func makeSharedNormalSnap() -> DiskHealthSnapshot {
     )
 }
 
-func makeSharedDummyHtmlSnap(from base: DiskHealthSnapshot = makeSharedNormalSnap()) -> DiskHealthSnapshot {
+func makeSharedDummyHtmlSnap(from base: DiskHealthSnapshot = makeSharedNormalSnap(), severity: HealthSeverity = .warning) -> DiskHealthSnapshot {
     return DiskHealthSnapshot(
         timestamp: base.timestamp,
         formattedTime: base.formattedTime,
         formattedShortTime: base.formattedShortTime,
-        overallSeverity: .warning,
+        overallSeverity: severity,
         healthScore: 85,
         issues: [
-            HealthIssue(code: "TEST_HTML", severity: .warning, title: "Issue <Title>", detail: "Detail & <More>")
+            HealthIssue(code: "TEST_HTML", severity: severity, title: "Issue <Title>", detail: "Detail & <More>")
         ],
         hardwareFound: true,
         vendorName: "Vendor & Co",
