@@ -89,11 +89,21 @@ struct StatisticsAndInsightsTab: View {
         .onAppear {
             viewModel.refreshHistoryCharts(for: activeDisks)
         }
+        .onDisappear { viewModel.invalidateHistoryCharts() }
         .onReceive(viewModel.$selectedHistoryRange.dropFirst()) { newRange in
+            viewModel.invalidateHistoryCharts()
             viewModel.refreshHistoryCharts(for: activeDisks, range: newRange)
         }
-        .onReceive(monitor.$publishedMultiSnapshot.dropFirst()) { _ in
+        .onReceive(monitor.$publishedMultiSnapshot.dropFirst()) { incoming in
+            viewModel.refreshHistoryCharts(for: incoming?.disks ?? [])
+        }
+        .onReceive(monitor.$selectedDashboardDriveKey.removeDuplicates().dropFirst()) { _ in
             viewModel.refreshHistoryCharts(for: activeDisks)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: TelemetryHistoryStore.didClear)
+            .receive(on: DispatchQueue.main)) { _ in
+            viewModel.invalidateHistoryCharts()
+            viewModel.refreshHistoryCharts(for: activeDisks, force: true)
         }
     }
 

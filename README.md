@@ -11,6 +11,12 @@ A zero-dependency, high-performance macOS hardware telemetry daemon, menu bar mo
 
 Directly built on **IOKit**, **DiskArbitration**, **CoreFoundation**, and **Security.framework**, the engine queries hardware S.M.A.R.T. registers, physical link speeds, APFS purgeable space, kernel I/O error counters, and filesystem integrity in real time—requiring no third-party daemons, drivers, or kernel extensions.
 
+### Efficiency changes in development (v3.9)
+
+The menu displays the latest snapshot immediately. Use the deep check for an immediate refresh. With the default automation rules, polling stays at the configured interval. Eligible healthy, idle drives can use longer intervals when no poll-dependent rules or other scheduled work require the base cadence. Deferred checks during sleep leave some data unavailable. Raw free space can be lower than the usual estimate including purgeable space.
+
+Full scans now read files as they are discovered. Statistics reuses unchanged history while keeping current rates and alerts live. See [measurements and limitations](docs/performance.md).
+
 <p align="center">
   <img src="assets/MainWindow.png" alt="Universal Disk Health Monitor Telemetry View" width="380">
 </p>
@@ -259,7 +265,7 @@ Parameters resolve in descending priority:
 | `useKeychainStorage` | — | `Bool` | `false` | Opt-in flag enabling macOS Keychain storage for interactive desktop sessions |
 | `requiredSubpaths` | `DISK_HEALTH_REQUIRED_SUBPATHS` | `[String]` | `[]` | Comma-separated relative paths that must exist on mounted target |
 | `enableActiveCanary` | `ENABLE_ACTIVE_CANARY` | `Bool` | `true` | Periodic write, `fsync()`, read-back, and unlink probe |
-| `pollIntervalSeconds` | `POLL_INTERVAL_SECONDS` | `Double` | `30.0` | Background polling interval in seconds (`10`–`3600`) |
+| `pollIntervalSeconds` | `POLL_INTERVAL_SECONDS` | `Double` | `30.0` | Base polling interval in seconds (`5`–`86400`) |
 | `alertCooldownSeconds` | `ALERT_COOLDOWN_SECONDS` | `Double` | `3600.0` | Cooldown window (seconds) before repeating an identical alert |
 | `tempWarningCelsius` | `TEMP_WARNING_CELSIUS` | `Int` | `58` | Temperature warning threshold (`°C`) |
 | `tempCriticalCelsius` | `TEMP_CRITICAL_CELSIUS` | `Int` | `68` | Temperature critical threshold (`°C`) |

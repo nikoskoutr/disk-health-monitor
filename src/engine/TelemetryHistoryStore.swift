@@ -553,7 +553,19 @@ final class TelemetryHistoryStore: @unchecked Sendable {
 
     private let lock = NSLock()
     private let archivePruneQueue = DispatchQueue(label: "io.github.disk-health.history.prune", qos: .utility)
+    static let didClear = Notification.Name("DiskHealthMonitor.historyCleared")
     private var container: TelemetryHistoryContainer
+    private var revisions: [String: UInt64] = [:]
+
+    func latestTimestamp(forDriveKey key: String) -> TimeInterval? {
+        lock.withLock { container.pointsByDriveKey[key]?.last?.timestamp }
+    }
+
+    // Forced backfills and same-timestamp severity transitions can leave the latest timestamp unchanged.
+    func revision(forDriveKey key: String) -> UInt64 {
+        lock.withLock { revisions[key] ?? 0 }
+    }
+
     private var archiveHourlyByDriveKey: [String: [TelemetryHistoryPoint]] = [:]
     private var forecastCacheByDriveKey: [String: (lastPointTs: TimeInterval, metrics: RollingForecastMetrics)] = [:]
     private var lastPruneAttemptByKey: [String: TimeInterval] = [:]
@@ -638,6 +650,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             series.removeFirst(series.count - Self.maxPointsPerDrive)
         }
         container.pointsByDriveKey[key] = series
+        revisions[key, default: 0] &+= 1
         let bucketPoint = updateArchiveBucketLocked(forKey: key, point: point, nowTs: snapshot.timestamp) ?? point
         forecastCacheByDriveKey.removeValue(forKey: key)
 
@@ -750,7 +763,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         let cutoff = nowTs - range.windowSeconds
         lock.lock()
         let inMem = container.pointsByDriveKey[key] ?? []
-        let archive = loadArchiveHistoryLocked(for: key, nowTs: nowTs)
+        let archive = range == .oneHour ? [] : loadArchiveHistoryLocked(for: key, nowTs: nowTs)
         lock.unlock()
 
         if range == .oneHour {
@@ -780,8 +793,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         // 1. Free Space Drop Rate (GB / hour) over the most recent 1m..60m window (never diluted across 6h)
         var freeSpaceDropGBPerHour = 0.0
         if snapshot.isMounted {
-            let sixtyMinCandidates = inMem.filter { (nowTs - $0.timestamp) <= 3600.0 && (nowTs - $0.timestamp) >= 60.0 }
-            if let baselinePoint = sixtyMinCandidates.first {
+            if let baselinePoint = inMem.first(where: { (60...3600).contains(nowTs - $0.timestamp) }) {
                 let dtHours = (nowTs - baselinePoint.timestamp) / 3600.0
                 if dtHours >= (1.0 / 60.0) && baselinePoint.freeBytes > snapshot.freeBytes {
                     let droppedBytes = Double(baselinePoint.freeBytes - snapshot.freeBytes)
@@ -795,9 +807,11 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         var tbw24h = 0.0
         if snapshot.smartValid {
             let earliestInMem = inMem.first?.timestamp ?? Double.greatestFiniteMagnitude
-            let merged24h = archive.filter { (nowTs - $0.timestamp) <= 24 * 3600 && $0.timestamp < earliestInMem }
-                + inMem.filter { (nowTs - $0.timestamp) <= 24 * 3600 }
-            if let oldestIn24h = merged24h.first(where: { (nowTs - $0.timestamp) <= 24 * 3600 && (nowTs - $0.timestamp) >= 3600 && $0.totalTerabytesWritten > 0 }) {
+            func eligible(_ point: TelemetryHistoryPoint) -> Bool {
+                (3600...86400).contains(nowTs - point.timestamp) && point.totalTerabytesWritten > 0
+            }
+            let archived = archive.first { $0.timestamp < earliestInMem && eligible($0) }
+            if let oldestIn24h = archived ?? inMem.first(where: eligible) {
                 let dtDays = (nowTs - oldestIn24h.timestamp) / 86400.0
                 if dtDays > 0 && snapshot.totalTerabytesWritten >= oldestIn24h.totalTerabytesWritten {
                     let deltaTB = snapshot.totalTerabytesWritten - oldestIn24h.totalTerabytesWritten
@@ -1003,6 +1017,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let bucketPoint = updateArchiveBucketLocked(forKey: snapshot.driveKey, point: point, nowTs: snapshot.timestamp) ?? point
+        revisions[snapshot.driveKey, default: 0] &+= 1
         forecastCacheByDriveKey.removeValue(forKey: snapshot.driveKey)
         appendArchiveRecordLocked(snapshot: snapshot, point: bucketPoint)
     }
@@ -1126,7 +1141,11 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             archivePruneQueue.sync {}
         }
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            lock.unlock()
+            NotificationCenter.default.post(name: Self.didClear, object: self)
+        }
+        revisions.removeAll()
         container = TelemetryHistoryContainer()
         archiveHourlyByDriveKey.removeAll()
         forecastCacheByDriveKey.removeAll()
@@ -1204,7 +1223,10 @@ final class TelemetryHistoryStore: @unchecked Sendable {
                         merged = Array(merged.suffix(Self.maxPointsPerDrive))
                     }
                 }
-                container.pointsByDriveKey[driveKey] = merged
+                if container.pointsByDriveKey[driveKey] != merged {
+                    revisions[driveKey, default: 0] &+= 1
+                    container.pointsByDriveKey[driveKey] = merged
+                }
             }
         }
 

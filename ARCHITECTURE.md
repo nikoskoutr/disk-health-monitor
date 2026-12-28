@@ -8,6 +8,14 @@
 
 ---
 
+## v3.9 implementation notes
+
+The following updates supersede the corresponding Build 19 descriptions below. The menu agent shares one live physical inventory with Phase A. Disk Arbitration invalidates menu identities and mount descriptors by generation. A warm menu open does not enqueue another evaluation. The existing timer adjusts its next firing for eligible idle polls and earlier deadlines. The standalone exporter retains fixed polling.
+
+Full surface scans visit candidates directly during FTS traversal. The descriptor must match the enumerated device, inode and size. Sampled scans use bounded pools. Existing monitor-level validation controls damage retention.
+
+The Statistics tab owns the lifetime of an asynchronous history request. Each request snapshots the selected range and disk set. The worker reuses series until the stored timestamp, revision or visible time window changes. Rates are evaluated independently against live snapshots. Main-thread publication requires the latest generation. Tab exit and window closure discard cached data. Live dashboard publication remains independent of chart work.
+
 ## Table of Contents
 1. [Introduction and Goals](#1-introduction-and-goals)
 2. [Architecture Constraints](#2-architecture-constraints)

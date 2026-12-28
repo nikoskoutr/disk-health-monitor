@@ -71,8 +71,8 @@ final class SettingsViewModel: ObservableObject {
 
     // Multi-range History Charts (loaded off-main to keep SwiftUI body lock-free)
     @Published var selectedHistoryRange: HistoryTimeRange = .twentyFourHours
-    @Published var historySeriesByDriveKey: [String: [TelemetryHistoryPoint]] = [:]
-    @Published var historyRatesByDriveKey: [String: HistoryRateMetrics] = [:]
+    @Published private(set) var historySeriesByDriveKey: [String: [TelemetryHistoryPoint]] = [:]
+    @Published private(set) var historyRatesByDriveKey: [String: HistoryRateMetrics] = [:]
 
     // General / Diagnostics Controls (v3.6.0)
     @Published var requiredSubpathsText: String = ConfigManager.shared.currentConfig.requiredSubpaths.joined(separator: ", ")
@@ -200,22 +200,95 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    /// Loads time-series history and rate metrics off the main thread for the selected HistoryTimeRange.
-    func refreshHistoryCharts(for disks: [DiskHealthSnapshot], range: HistoryTimeRange? = nil) {
-        let targetRange = range ?? self.selectedHistoryRange
-        let nowTs = Date().timeIntervalSince1970
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            var seriesMap: [String: [TelemetryHistoryPoint]] = [:]
-            var ratesMap: [String: HistoryRateMetrics] = [:]
-            for d in disks {
-                seriesMap[d.driveKey] = TelemetryHistoryStore.shared.series(forDriveKey: d.driveKey, range: targetRange, nowTs: nowTs)
-                ratesMap[d.driveKey] = TelemetryHistoryStore.shared.computeRateMetrics(for: d)
+    private(set) var historyRequestGeneration: UInt64 = 0
+    private var historyWork: DispatchWorkItem?
+    private var previousHistory: HistoryData?
+    #if TESTING
+    private(set) var chartReloadCount = 0
+    #endif
+
+    struct HistoryData: Sendable {
+        let range: HistoryTimeRange
+        let loadedAt: TimeInterval
+        var series: [String: [TelemetryHistoryPoint]] = [:]
+        var rates: [String: HistoryRateMetrics] = [:]
+        var revisions: [String: UInt64] = [:]
+        var latest: [String: TimeInterval] = [:]
+        var reloaded = false
+    }
+
+    struct HistoryRequest: Sendable {
+        let generation: UInt64
+        let disks: [DiskHealthSnapshot]
+        let range: HistoryTimeRange
+        let now: TimeInterval
+        let previous: HistoryData?
+
+        func load(from store: TelemetryHistoryStore) -> HistoryData {
+            var result = HistoryData(range: range, loadedAt: now)
+            for disk in disks {
+                let key = disk.driveKey
+                let revision = store.revision(forDriveKey: key)
+                let latest = store.latestTimestamp(forDriveKey: key)
+                result.revisions[key] = revision
+                result.latest[key] = latest
+                if let previous, previous.range == range, previous.loadedAt <= now,
+                   previous.revisions[key] == revision, previous.latest[key] == latest,
+                   let points = previous.series[key],
+                   (points.first?.timestamp ?? .infinity) >= now - range.windowSeconds,
+                   (latest ?? 0) <= previous.loadedAt + 60 {
+                    result.series[key] = points
+                } else {
+                    result.series[key] = store.series(forDriveKey: key, range: range, nowTs: now)
+                    result.reloaded = true
+                }
+                // Rates depend on the live counters and the age of the baseline, even between samples.
+                result.rates[key] = store.computeRateMetrics(for: disk)
             }
-            DispatchQueue.main.async {
-                self?.historySeriesByDriveKey = seriesMap
-                self?.historyRatesByDriveKey = ratesMap
+            return result
+        }
+    }
+
+    func makeHistoryRequest(for disks: [DiskHealthSnapshot], range: HistoryTimeRange,
+                            now: TimeInterval, force: Bool) -> HistoryRequest {
+        historyWork?.cancel()
+        historyRequestGeneration &+= 1
+        return HistoryRequest(generation: historyRequestGeneration, disks: disks, range: range,
+                              now: now, previous: force ? nil : previousHistory)
+    }
+
+    func publishHistory(_ data: HistoryData, generation: UInt64) {
+        guard generation == historyRequestGeneration else { return }
+        historyWork = nil
+        previousHistory = data
+        #if TESTING
+        if data.reloaded { chartReloadCount += 1 }
+        #endif
+        if historySeriesByDriveKey != data.series { historySeriesByDriveKey = data.series }
+        if historyRatesByDriveKey != data.rates { historyRatesByDriveKey = data.rates }
+    }
+
+    func invalidateHistoryCharts() {
+        historyRequestGeneration &+= 1
+        historyWork?.cancel()
+        historyWork = nil
+        previousHistory = nil
+        if !historySeriesByDriveKey.isEmpty { historySeriesByDriveKey = [:] }
+        if !historyRatesByDriveKey.isEmpty { historyRatesByDriveKey = [:] }
+    }
+
+    /// Loads time-series history and rate metrics off the main thread for the selected HistoryTimeRange.
+    func refreshHistoryCharts(for disks: [DiskHealthSnapshot], range: HistoryTimeRange? = nil, force: Bool = false) {
+        let request = makeHistoryRequest(for: disks, range: range ?? selectedHistoryRange,
+                                         now: Date().timeIntervalSince1970, force: force)
+        let work = DispatchWorkItem { [weak self] in
+            let data = request.load(from: .shared)
+            DispatchQueue.main.async { [weak self] in
+                self?.publishHistory(data, generation: request.generation)
             }
         }
+        historyWork = work
+        DispatchQueue.global(qos: .utility).async(execute: work)
     }
 
     /// Manually throttles a user-space process via ProcessIoInspector (honest PRIO_DARWIN_BG vs nice fallback).
@@ -233,6 +306,7 @@ final class SettingsViewModel: ObservableObject {
 
     /// Clears all transient UI banners, progress indicators, and modal editor state when the Settings window closes.
     func resetTransientWindowState() {
+        invalidateHistoryCharts()
         availableDisks.removeAll()
         surfaceScanProgress = nil
         lastSurfaceScanCoverage = nil

@@ -3,6 +3,7 @@ import Darwin
 import AppKit
 
 func runDiagnosticsAndUITests() {
+    testHistoryGeneration()
     testStreamingTraversal()
     testWarmMenu()
     let cfgMgr = ConfigManager.shared
@@ -2442,4 +2443,50 @@ private func testStreamingTraversal() {
     } catch {
         assertTrue(false, "Streaming fixture failed: \(error)")
     }
+}
+
+private func testHistoryGeneration() {
+    let vm = SettingsViewModel()
+    let store = TelemetryHistoryStore(customFilePath: ConfigManager.shared.configDir + "/chart-test.json")
+    var a = makeSharedNormalSnap()
+    a.customDriveKey = "A"
+    var b = a
+    b.customDriveKey = "B"
+    let now = a.timestamp
+    for disk in [a, b] { store.recordSnapshot(disk, persistToDisk: false) }
+    func request(_ disk: DiskHealthSnapshot, _ range: HistoryTimeRange = .oneHour,
+                 at time: TimeInterval? = nil, force: Bool = false) -> SettingsViewModel.HistoryRequest {
+        vm.makeHistoryRequest(for: [disk], range: range, now: time ?? now, force: force)
+    }
+    func finish(_ request: SettingsViewModel.HistoryRequest) {
+        let data = request.load(from: store)
+        vm.publishHistory(data, generation: request.generation)
+    }
+    let old = request(a)
+    let new = request(b)
+    finish(new)
+    finish(old)
+    assertTrue(Array(vm.historySeriesByDriveKey.keys) == ["B"], "Late A cannot replace B")
+    let short = request(b, .oneHour, at: now + 3601)
+    let long = request(b, .sevenDays, at: now + 3601)
+    finish(long)
+    finish(short)
+    assertTrue(vm.historySeriesByDriveKey["B"]?.count == 1, "Stale range must not replace the selected range")
+    vm.invalidateHistoryCharts()
+    let start = vm.chartReloadCount
+    for tick in 0..<100 { finish(request(b, at: now + Double(tick))) }
+    assertTrue(vm.chartReloadCount == start + 1, "100 unchanged ticks require one chart load")
+    finish(request(b, at: now + 3601))
+    assertTrue(vm.historySeriesByDriveKey["B"]?.isEmpty == true, "Range expiry removes old points")
+    finish(request(b, force: true))
+    assertTrue(vm.chartReloadCount == start + 3, "Explicit refresh bypasses reuse")
+    let pending = request(a)
+    vm.invalidateHistoryCharts()
+    finish(pending)
+    assertTrue(vm.historySeriesByDriveKey.isEmpty && vm.historyRatesByDriveKey.isEmpty,
+               "Closing the tab invalidates outstanding history requests")
+    finish(request(b))
+    store.clearAll(persistToDisk: false)
+    finish(request(b))
+    assertTrue(vm.historySeriesByDriveKey["B"]?.isEmpty == true, "Clear invalidates chart data")
 }
