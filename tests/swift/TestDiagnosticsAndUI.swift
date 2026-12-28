@@ -10,7 +10,7 @@ private func testLegacyNavigation() {
     assertTrue(SettingsDestination.allCases == [.overview, .health, .diagnostics, .automation, .settings],
                "Command-number shortcuts must follow toolbar order")
     assertTrue(SettingsDestination.allCases.map(\.sections) ==
-               [[.overview], [.smart, .statistics], [.tools, .blockers], [.rules, .notifications], [.general, .thresholds]],
+               [[.overview], [.smart, .statistics, .advice], [.tools, .blockers], [.rules, .notifications], [.general, .thresholds]],
                "Each destination must expose its sections with the default first")
     let vm = SettingsViewModel()
     assertTrue(vm.section == .overview, "First dashboard entry must open Overview")
@@ -24,6 +24,7 @@ private func testLegacyNavigation() {
 func runDiagnosticsAndUITests() {
     testLegacyNavigation()
     testOverviewOrdering()
+    testHistoricalComparison()
     testHistoryGeneration()
     testStreamingTraversal()
     testWarmMenu()
@@ -2570,4 +2571,71 @@ private func testOverviewOrdering() {
     vm.publishIncidents(events, pending: pending, generation: second)
     assertTrue(vm.incidentTimeline.isEmpty && vm.pendingIncidentCodes.isEmpty && !vm.incidentsLoaded, "Closing the window must discard outstanding history")
     assertTrue(monitor.selectedDashboardDriveKey == healthy.driveKey, "Reordering and history must preserve selection")
+}
+
+private func testHistoricalComparison() {
+    let now = 1_800_000_000.0
+    func point(_ age: Double, _ c: Int) -> TelemetryHistoryPoint {
+        TelemetryHistoryPoint(timestamp: now - age, overallSeverity: .healthy, healthScore: 100,
+            temperatureCelsius: c, freeBytes: 0, usedPercent: 0, totalTerabytesWritten: 0,
+            avgReadLatencyMs: 0, avgWriteLatencyMs: 0, smartFreshness: .live, temperatureValid: true)
+    }
+    let latest = point(60, 40)
+    for days in [1, 7, 30, 90] {
+        let age = Double(days) * 86400
+        let start = point(age, 35)
+        let samples = [point(-1, 90), point(age + 1, 99), point(age - 7200, 30), start, latest, point(300, 38)]
+        let result = HealthComparison.make(points: samples, now: now, days: days)
+        assertTrue(result?.delta == 5 && result?.startTime == start.timestamp && result?.endTime == latest.timestamp,
+                   "\(days)d must use the first and last eligible readings with actual times")
+        assertTrue(HealthComparison.make(points: [latest, latest], now: now, days: days) == nil,
+                   "Duplicate timestamps cannot fill a missing baseline")
+        assertTrue(HealthComparison.make(points: [start, point(3601, 40)], now: now, days: days) == nil,
+                   "A stale last reading cannot stand in for current data")
+    }
+    var cached = point(86400, 0)
+    cached.smartFreshness = .cached
+    assertTrue(HealthComparison.make(points: [cached, latest], now: now, days: 1) == nil,
+               "Cached SMART readings cannot establish temperature changes")
+    cached.temperatureFromHid = true
+    assertTrue(HealthComparison.make(points: [cached, latest], now: now, days: 1)?.delta == 40,
+               "A valid zero from the independent sensor must remain measurable")
+    var invalid = point(10, 0)
+    invalid.temperatureValid = false
+    let merged = TelemetryHistoryPoint.mergeHourlyBucket(existing: latest, incoming: invalid)
+    assertTrue(HealthComparison.make(points: [cached, merged], now: now, days: 1)?.endTime == latest.timestamp,
+               "Merging a newer invalid sample must not change the temperature acquisition time")
+    let folder = URL(fileURLWithPath: ConfigManager.shared.configDir).appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    do {
+        let archive = folder.appendingPathComponent("history.json.archive")
+        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
+        let rows = [point(7 * 86400, 35), merged]
+        let lines = try rows.map { try JSONEncoder().encode($0) }
+        try Data(lines.joined(separator: [10])).write(to: archive.appendingPathComponent("A.jsonl"))
+        let store = TelemetryHistoryStore(customFilePath: folder.appendingPathComponent("history.json").path)
+        var a = makeSharedNormalSnap()
+        a.customDriveKey = "A"
+        var b = a
+        b.customDriveKey = "B"
+        let vm = SettingsViewModel()
+        let request = vm.makeHistoryRequest(for: [a], range: .oneHour, now: now, force: false)
+        let data = request.load(from: store)
+        assertTrue(data.archive["A"]?.p95Temperature == 35 && data.archive["A"]?.p95WriteLatency == nil,
+                   "Percentiles require eligible measured samples")
+        assertTrue(data.archive["A"]?.comparisons[7]?.delta == 5 && data.archive["A"]?.comparisons[7]?.endTime == latest.timestamp,
+                   "Archive comparisons are independent of the chart range and preserve merged reading time")
+        assertTrue(data.archive["A"]?.comparisons[30] == nil, "Sparse archives must leave gaps")
+        let newer = vm.makeHistoryRequest(for: [b], range: .ninetyDays, now: now, force: false)
+        vm.publishHistory(newer.load(from: store), generation: newer.generation)
+        vm.publishHistory(data, generation: request.generation)
+        assertTrue(vm.archiveByDriveKey["A"] == nil && vm.archiveByDriveKey["B"]?.comparisons.isEmpty == true,
+                   "Late comparisons must never appear for a different drive or range")
+        vm.invalidateHistoryCharts()
+        assertTrue(vm.archiveByDriveKey.isEmpty, "Leaving History must invalidate comparisons")
+    } catch {
+        assertTrue(false, "Temperature archive fixture failed: \(error)")
+    }
+    let unsupported = makeSharedDummyHtmlSnap()
+    assertTrue(unsupported.effectiveWearForecast.daysRemaining == nil, "Unsupported wear has no lifetime estimate")
 }

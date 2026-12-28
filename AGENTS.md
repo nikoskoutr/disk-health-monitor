@@ -8,6 +8,12 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ---
 
+### v4.0 work in progress — Phase 3
+
+- HealthView shares the selected drive across SMART, History (⌘S) and Advice. The internal statistics route now displays History. Keep APFS controls there until Phase 4. Only SMART renders the register table.
+- SettingsViewModel.HistoryRequest publishes the selected drive’s HealthArchiveSummary alongside charts and rates. Re-read monitor.publishedSnapshot for range changes and clear events. Never capture a previous drive when requesting data.
+- HealthComparison uses eligible hourly temperature samples for 1, 7, 30 and 90 days. Keep the optional temperatureSampleTime across hourly merges. See testHistoricalComparison, testHistoryGeneration and ARCHITECTURE.md.
+
 ### v4.0 work in progress — Phase 2
 
 - OverviewTab owns the fleet summary, affected count, host backup evidence and severity-ordered drive buttons. A confirmed HW_DISCONNECTED row stays readable with Health navigation disabled. Selection uses the shared drive key.
@@ -25,7 +31,7 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ### v3.9 work in progress — Phase 5
 
-- `SettingsViewModel.HistoryRequest` loads series and rates off main. `historyRequestGeneration` guards main-thread publication. `StatisticsAndInsightsTab` uses the incoming fleet snapshot, invalidates on range changes, clear and disappearance, and renews requests on selection changes. Window reset invalidates pending work.
+- `SettingsViewModel.HistoryRequest` loads series and rates off main. `historyRequestGeneration` guards main-thread publication. `StatisticsAndInsightsTab` uses the incoming selected snapshot, invalidates on range changes, clear and disappearance, and renews requests on selection changes. Window reset invalidates pending work.
 - Reuse requires the same drive key, range, store revision and latest timestamp, with no expired or newly visible points or backward clock jump. Recompute live rates using first matching baselines without intermediate arrays and publish only changed maps. `testHistoryGeneration` exercises out-of-order results, expiry, forced refresh and 100 unchanged ticks.
 - Implementation details and user behavior are documented in `ARCHITECTURE.md` and `README.md`. Release version stays at 3.8.0 Build 21 pending release preparation.
 
@@ -194,7 +200,7 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 - **`src/ui/AppDelegate.swift` & `src/ui/DashboardMenuView.swift`**:
   - Uses `snap.hasTemperature` for menu bar title & UI thermal display (exposing Apple Silicon HID die temp even when full NVMe SMART is unavailable), displays `effectiveWearForecast.formattedEstimate` in `DashboardMenuView`, coalesces concurrent refreshes, calls `AlertCoordinator.shared.scheduleOutboxDrain(now:)` after awake background refreshes (no second timer), and clears mount quarantine/stale probe generation strictly on `NSWorkspace.didMountNotification` remount.
 - **`src/ui/SettingsView.swift`, `SettingsViewModel.swift`, `SettingsComponents.swift` & `src/ui/tabs/*.swift`**:
-  - Five destinations (`820x700`), ephemeral `NSWindowDelegate`, shared `SmartAttributeRow` and `SmartAttributesTableView` (reused across `SmartInspectorTab` and `StatisticsAndInsightsTab`), qualified `WearForecast` estimate/evidence/confidence + separate 7d/30d TBW burn pills in `SmartInspectorTab` (branching `.unavailable` caption on unsupported bus vs unavailable SMART/unresponsive controller), `enduranceComparisonCard`, `rollingForecastCard` (`effectiveWearForecast.formattedEstimate` + `evidenceSummary`), `backupAndAdviceCard` (`formattedAdvice(for:backup:staleThresholdHours:)`, `smartAvailabilityBadgeText(for:)`, separate severity vs `SMART unavailable` pills, backup evidence + timestamp + uncertainty, ordered read-only `DriveAdvice` cards), and advisory `sustainedTrendsCard` (with `.help(result.detail)` tooltips and trimmed `driveDisplayName(_:)`) in `StatisticsAndInsightsTab`, `apfsSnapshotsMount` context tracking, `SubprocessRunner`-based `toggleLaunchAgent`, offloaded unmount/blocker actions, fail-closed `blocker.isTerminatable`, `.onReceive` drive selection reset in `SettingsView`, and `.systemWillSleep` condition UI in `AutomationRulesTab`.
+  - Five destinations (`820x700`), ephemeral `NSWindowDelegate`, shared `SmartAttributeRow` and `SmartAttributesTableView` (shown in `SmartInspectorTab`), qualified `WearForecast` estimate/evidence/confidence + separate 7d/30d TBW burn pills in `SmartInspectorTab` (branching `.unavailable` caption on unsupported bus vs unavailable SMART/unresponsive controller), `enduranceComparisonCard`, `rollingForecastCard` (`effectiveWearForecast.formattedEstimate` + `evidenceSummary`), `backupAndAdviceCard` (`formattedAdvice(for:backup:staleThresholdHours:)`, `smartAvailabilityBadgeText(for:)`, separate severity vs `SMART unavailable` pills, backup evidence + timestamp + uncertainty, ordered read-only `DriveAdvice` cards), and advisory `sustainedTrendsCard` (with `.help(result.detail)` tooltips and trimmed `driveDisplayName(_:)`) in `StatisticsAndInsightsTab`, `apfsSnapshotsMount` context tracking, `SubprocessRunner`-based `toggleLaunchAgent`, offloaded unmount/blocker actions, fail-closed `blocker.isTerminatable`, `.onReceive` drive selection reset in `SettingsView`, and `.systemWillSleep` condition UI in `AutomationRulesTab`.
 
 ---
 

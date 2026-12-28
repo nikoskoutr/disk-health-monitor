@@ -55,8 +55,8 @@ The five destinations group the following seven feature views in the native macO
    - Telegram Bot API configuration (`SecureField`), Universal Webhook URL, and custom alert script hook.
 4. **S.M.A.R.T. Tab ([`SmartInspectorTab.swift`](tabs/SmartInspectorTab.swift), `⌘I`)**:
    - Dedicated hardware inspector rendering shared `SmartAttributesTableView` / `SmartAttributeRow`, HID die thermal status, kernel I/O driver stats, PHY CRC/reset counters, and bad physical LBA extents.
-5. **Statistics & Insights Tab ([`StatisticsAndInsightsTab.swift`](tabs/StatisticsAndInsightsTab.swift), `⌘S`)**:
-   - Per-drive comparisons, 7d/30d OLS wear projections, SwiftUI trend sparklines, runaway I/O process throttler, and context-aware APFS snapshot inventory (`apfsSnapshotsMount`).
+5. **History and Advice ([`StatisticsAndInsightsTab.swift`](tabs/StatisticsAndInsightsTab.swift), `⌘S`)**:
+   - Selected drive temperature changes over 1, 7, 30 and 90 days, 7d/30d OLS wear projections, SwiftUI trend sparklines, runaway I/O process throttler, and context-aware APFS snapshot inventory (`apfsSnapshotsMount`).
 6. **Diagnostics Tab ([`DiagnosticsAndExportTab.swift`](tabs/DiagnosticsAndExportTab.swift))**:
    - **Multi-Tier Surface Scan**: `quick`, `standard`, `full` modes with live progress and cancellation.
    - **Open File Blockers & Volume Verification**: Interactive blocker inspection with fail-closed `isTerminatable` termination, unmount controls, and `diskutil verifyVolume`.

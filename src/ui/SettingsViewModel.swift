@@ -151,6 +151,7 @@ final class SettingsViewModel: ObservableObject {
 
     // Multi-range History Charts (loaded off-main to keep SwiftUI body lock-free)
     @Published var selectedHistoryRange: HistoryTimeRange = .twentyFourHours
+    @Published private(set) var archiveByDriveKey: [String: HealthArchiveSummary] = [:]
     @Published private(set) var historySeriesByDriveKey: [String: [TelemetryHistoryPoint]] = [:]
     @Published private(set) var historyRatesByDriveKey: [String: HistoryRateMetrics] = [:]
 
@@ -291,6 +292,7 @@ final class SettingsViewModel: ObservableObject {
         let range: HistoryTimeRange
         let loadedAt: TimeInterval
         var series: [String: [TelemetryHistoryPoint]] = [:]
+        var archive: [String: HealthArchiveSummary] = [:]
         var rates: [String: HistoryRateMetrics] = [:]
         var revisions: [String: UInt64] = [:]
         var latest: [String: TimeInterval] = [:]
@@ -324,6 +326,7 @@ final class SettingsViewModel: ObservableObject {
                 }
                 // Rates depend on the live counters and the age of the baseline, even between samples.
                 result.rates[key] = store.computeRateMetrics(for: disk)
+                result.archive[key] = store.healthArchive(for: key, now: now)
             }
             return result
         }
@@ -344,6 +347,7 @@ final class SettingsViewModel: ObservableObject {
         #if TESTING
         if data.reloaded { chartReloadCount += 1 }
         #endif
+        if archiveByDriveKey != data.archive { archiveByDriveKey = data.archive }
         if historySeriesByDriveKey != data.series { historySeriesByDriveKey = data.series }
         if historyRatesByDriveKey != data.rates { historyRatesByDriveKey = data.rates }
     }
@@ -353,6 +357,7 @@ final class SettingsViewModel: ObservableObject {
         historyWork?.cancel()
         historyWork = nil
         previousHistory = nil
+        if !archiveByDriveKey.isEmpty { archiveByDriveKey = [:] }
         if !historySeriesByDriveKey.isEmpty { historySeriesByDriveKey = [:] }
         if !historyRatesByDriveKey.isEmpty { historyRatesByDriveKey = [:] }
     }

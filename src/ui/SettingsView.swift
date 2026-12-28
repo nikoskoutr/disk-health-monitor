@@ -31,7 +31,7 @@ enum SettingsDestination: String, CaseIterable {
 // The first section in each group is the destination's keyboard default.
 enum SettingsSection: String, CaseIterable {
     case overview = "Overview"
-    case smart = "SMART", statistics = "Statistics"
+    case smart = "SMART", statistics = "History", advice = "Advice"
     case tools = "Tools", blockers = "Open File Blockers"
     case rules = "Rules", notifications = "Notifications"
     case general = "General", thresholds = "Thresholds"
@@ -39,7 +39,7 @@ enum SettingsSection: String, CaseIterable {
     var destination: SettingsDestination {
         switch self {
         case .overview: return .overview
-        case .smart, .statistics: return .health
+        case .smart, .statistics, .advice: return .health
         case .tools, .blockers: return .diagnostics
         case .rules, .notifications: return .automation
         case .general, .thresholds: return .settings
@@ -128,10 +128,8 @@ struct SettingsView: View {
                     NotificationsSettingsTab(configMgr: configMgr, viewModel: viewModel, monitor: DiskHealthMonitor.shared)
                 case .rules:
                     AutomationRulesTab(configMgr: configMgr, viewModel: viewModel, monitor: DiskHealthMonitor.shared)
-                case .smart:
-                    SmartInspectorTab(monitor: DiskHealthMonitor.shared)
-                case .statistics:
-                    StatisticsAndInsightsTab(monitor: DiskHealthMonitor.shared, configMgr: configMgr, viewModel: viewModel)
+                case .smart, .statistics, .advice:
+                    HealthView(monitor: DiskHealthMonitor.shared, viewModel: viewModel)
                 case .tools, .blockers:
                     DiagnosticsAndExportTab(configMgr: configMgr, viewModel: viewModel, monitor: DiskHealthMonitor.shared)
                         .id(viewModel.section)
@@ -148,5 +146,29 @@ struct SettingsView: View {
         }.dropFirst()) { _ in
             viewModel.resetDriveInspections()
         }
+    }
+}
+
+/// All Health sections follow the same selection, including changes made from the status menu.
+private struct HealthView: View {
+    @ObservedObject var monitor: DiskHealthMonitor
+    @ObservedObject var viewModel: SettingsViewModel
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let fleet = monitor.publishedMultiSnapshot, fleet.disks.count > 1 {
+                DriveSelectorPicker(label: "Drive", disks: fleet.disks, monitor: monitor)
+            }
+            if let disk = monitor.publishedSnapshot {
+                if viewModel.section == .smart {
+                    SmartInspectorTab(snap: disk)
+                } else {
+                    StatisticsAndInsightsTab(monitor: monitor, viewModel: viewModel, disk: disk)
+                }
+            } else {
+                Text(monitor.publishedMultiSnapshot == nil ? "Waiting for telemetry…" : "No monitored drives")
+            }
+        }
+        .padding(.horizontal, 4)
     }
 }

@@ -214,7 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "Window")
         windowMenu.addItem(withTitle: "SMART", action: #selector(openSmartInspector), keyEquivalent: "i").target = self
-        windowMenu.addItem(withTitle: "Statistics", action: #selector(openStatisticsTab), keyEquivalent: "s").target = self
+        windowMenu.addItem(withTitle: "History", action: #selector(openStatisticsTab), keyEquivalent: "s").target = self
         windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)
@@ -259,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         smartInspectorItem.target = self
         menu.addItem(smartInspectorItem)
 
-        let statsItem = NSMenuItem(title: "Health Statistics & Insights...", action: #selector(openStatisticsTab), keyEquivalent: "s")
+        let statsItem = NSMenuItem(title: "Health History...", action: #selector(openStatisticsTab), keyEquivalent: "s")
         statsItem.target = self
         menu.addItem(statsItem)
 

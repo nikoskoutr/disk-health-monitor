@@ -1,7 +1,7 @@
 // ============================================================================
 // File: StatisticsAndInsightsTab.swift
 // Module: Layer 4 (Presentation / Settings Tabs)
-// Purpose: Fleet analytics tab rendering multi-disk health cards, throughput gauges,
+// Purpose: Selected drive history and advice, including telemetry trends,
 //          endurance summaries, and detailed hardware comparison tables.
 // Concurrency: Main thread (@MainActor / SwiftUI view graph).
 // ============================================================================
@@ -11,11 +11,12 @@ import AppKit
 
 // MARK: - Native macOS Multi-Disk Statistics & Comparative Insights Tab
 
-/// Fleet insights tab comparing health, throughput, endurance, and bus speeds across all drives.
+/// Shows history or advice for the selected drive.
 struct StatisticsAndInsightsTab: View {
     @ObservedObject var monitor: DiskHealthMonitor
     @ObservedObject var configMgr: ConfigManager = ConfigManager.shared
     @ObservedObject var viewModel: SettingsViewModel
+    let disk: DiskHealthSnapshot
 
     static func formattedAdvice(
         for disk: DiskHealthSnapshot,
@@ -29,78 +30,75 @@ struct StatisticsAndInsightsTab: View {
         disk.smartAvailabilityLabel
     }
 
-    private var currentMulti: MultiDiskHealthSnapshot? {
-        monitor.publishedMultiSnapshot
-    }
-
-    private var activeDisks: [DiskHealthSnapshot] {
-        if let multi = currentMulti, !multi.disks.isEmpty {
-            return multi.disks
-        }
-        if let single = monitor.publishedSnapshot {
-            return [single]
-        }
-        return []
-    }
-
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
-                if activeDisks.count > 1 {
-                    DriveSelectorPicker(label: "Active Drive Focus:", disks: activeDisks, monitor: monitor)
-                        .padding(.horizontal, 4)
+        ScrollView {
+            if viewModel.section == .advice {
+                VStack(spacing: 14) {
+                    backupAndAdviceCard
+                    sustainedTrendsCard
                 }
-
-                // 1. Backup Coverage & Recommended Actions (v3.8)
-                backupAndAdviceCard
-
-                // 2. Drive Lifetime & Endurance Comparison
-                enduranceComparisonCard
-
-                // 3. Operating Thermal Profile Comparison
-                thermalProfileCard
-
-                // 4. Kernel Driver Latency & Canary Performance
-                latencyAndPerformanceCard
-
-                // 5. Historical Telemetry Ring Buffer & Sparklines
-                historicalTrendSparklinesCard
-
-                // 6. 90-Day Rolling Forecasts & Long-Term Trend Model (HIST-01)
-                rollingForecastCard
-
-                // 7. Advisory Sustained Change Detection (v3.8)
-                sustainedTrendsCard
-
-                // 8. APFS Container Space-Sharing & Volume Roles (APFS-03)
-                apfsContainerCard
-
-                // 9. APFS Local Snapshots (APFS-02)
-                apfsSnapshotsCard
-
-                // 10. Per-Drive Raw S.M.A.R.T. Register Breakdown
-                smartRegisterBreakdownCard
+            } else {
+                VStack(alignment: .leading, spacing: 14) {
+                    comparisonCard
+                    historicalTrendSparklinesCard
+                    rollingForecastCard
+                    enduranceComparisonCard
+                    thermalProfileCard
+                    latencyAndPerformanceCard
+                    apfsContainerCard
+                    apfsSnapshotsCard
+                }
+                .onReceive(monitor.$publishedSnapshot) { incoming in
+                    guard let incoming else { viewModel.invalidateHistoryCharts(); return }
+                    viewModel.refreshHistoryCharts(for: [incoming])
+                }
+                .onReceive(viewModel.$selectedHistoryRange.dropFirst()) { range in
+                    viewModel.invalidateHistoryCharts()
+                    // A picker change can arrive before SwiftUI rebuilds this view for the new drive.
+                    if let current = monitor.publishedSnapshot {
+                        viewModel.refreshHistoryCharts(for: [current], range: range)
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: TelemetryHistoryStore.didClear)
+                    .receive(on: DispatchQueue.main)) { _ in
+                    viewModel.invalidateHistoryCharts()
+                    if let current = monitor.publishedSnapshot {
+                        viewModel.refreshHistoryCharts(for: [current], force: true)
+                    }
+                }
+                .onDisappear { viewModel.invalidateHistoryCharts() }
             }
-            .padding(.bottom, 16)
         }
-        .onAppear {
-            viewModel.refreshHistoryCharts(for: activeDisks)
+    }
+
+    private var comparisonCard: some View {
+        SettingsCard(title: "Temperature changes · \(disk.displayLabel)", icon: "thermometer.medium") {
+            let comparisons = viewModel.archiveByDriveKey[disk.driveKey]?.comparisons
+            ForEach(HealthComparison.windows, id: \.self) { days in
+                HStack {
+                    Text(days == 1 ? "1 day" : "\(days) days").frame(width: 64, alignment: .leading)
+                    if let change = comparisons?[days] {
+                        reading(change.startTemperature, at: change.startTime)
+                        Spacer()
+                        reading(change.endTemperature, at: change.endTime)
+                        Spacer()
+                        Text(String(format: "%+d °C", change.delta)).bold()
+                    } else {
+                        Text(comparisons == nil ? "Loading…" : "Insufficient history").foregroundColor(.secondary)
+                    }
+                }
+                .monospacedDigit()
+            }
+            Text("The first reading within 24 hours of the start is compared with the latest reading in the last hour.")
+                .font(.caption).foregroundColor(.secondary)
         }
-        .onDisappear { viewModel.invalidateHistoryCharts() }
-        .onReceive(viewModel.$selectedHistoryRange.dropFirst()) { newRange in
-            viewModel.invalidateHistoryCharts()
-            viewModel.refreshHistoryCharts(for: activeDisks, range: newRange)
-        }
-        .onReceive(monitor.$publishedMultiSnapshot.dropFirst()) { incoming in
-            viewModel.refreshHistoryCharts(for: incoming?.disks ?? [])
-        }
-        .onReceive(monitor.$selectedDashboardDriveKey.removeDuplicates().dropFirst()) { _ in
-            viewModel.refreshHistoryCharts(for: activeDisks)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: TelemetryHistoryStore.didClear)
-            .receive(on: DispatchQueue.main)) { _ in
-            viewModel.invalidateHistoryCharts()
-            viewModel.refreshHistoryCharts(for: activeDisks, force: true)
+    }
+
+    private func reading(_ temperature: Int, at time: TimeInterval) -> some View {
+        HStack {
+            Text("\(temperature) °C")
+            Text(Date(timeIntervalSince1970: time), format: .dateTime.year().month().day().hour().minute())
+                .font(.callout).foregroundColor(.secondary)
         }
     }
 
@@ -108,74 +106,66 @@ struct StatisticsAndInsightsTab: View {
 
     @ViewBuilder
     private var backupAndAdviceCard: some View {
-        let backup = currentMulti?.timeMachineStatus
+        let backup = monitor.publishedMultiSnapshot?.timeMachineStatus
         let thresholdHours = configMgr.config.timeMachineStaleWarningHours
         SettingsCard(title: "Backup Coverage & Recommended Actions", icon: "checkmark.shield.fill", iconColor: .blue) {
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(activeDisks) { disk in
-                    let items = Self.formattedAdvice(for: disk, backup: backup, staleThresholdHours: thresholdHours)
-                    let smartLabel = Self.smartAvailabilityBadgeText(for: disk)
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName.isEmpty ? "offline" : disk.bsdName))")
-                                .font(.system(size: 12, weight: .semibold))
-                            Spacer()
-                            Text(disk.overallSeverity.rawValue)
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundColor(disk.overallSeverity.statusColor)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(disk.overallSeverity.statusColor.opacity(0.14)))
-                            Text(smartLabel)
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundColor(disk.smartValid && disk.smartFreshness != .unavailable ? .secondary : .orange)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.secondary.opacity(0.14)))
-                        }
-
-                        if let be = items.first?.backupEvidence {
-                            Text("Backup: \(be.summary) [\(be.coverage.displayLabel)]")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(.secondary)
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(items) { item in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(item.priority.displayLabel.uppercased())
-                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                            .foregroundColor(advicePriorityColor(item.priority))
-                                        Text(item.action.displayLabel)
-                                            .font(.system(size: 11, weight: .semibold))
-                                        Spacer()
-                                        Text("Confidence: \(item.confidence.displayLabel)")
-                                            .font(.system(size: 9.5))
-                                            .foregroundColor(.secondary)
-                                    }
-                                    Text(item.title)
-                                        .font(.system(size: 10.5, weight: .medium))
-                                    if !item.sourceCodes.isEmpty {
-                                        Text("Codes: \(item.sourceCodes.joined(separator: ", "))")
-                                            .font(.system(size: 9.5, design: .monospaced))
-                                            .foregroundColor(.secondary)
-                                    }
-                                    Text("Evidence: \(item.evidence)")
-                                        .font(.system(size: 9.5))
-                                        .foregroundColor(.secondary)
-                                    Text("Uncertainty: \(item.uncertainty)")
+                let items = Self.formattedAdvice(for: disk, backup: backup, staleThresholdHours: thresholdHours)
+                let smartLabel = Self.smartAvailabilityBadgeText(for: disk)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName.isEmpty ? "offline" : disk.bsdName))")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                        Text(disk.overallSeverity.rawValue)
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(disk.overallSeverity.statusColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(disk.overallSeverity.statusColor.opacity(0.14)))
+                        Text(smartLabel)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(disk.smartValid && disk.smartFreshness != .unavailable ? .secondary : .orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                    }
+                    if let be = items.first?.backupEvidence {
+                        Text("Backup: \(be.summary) [\(be.coverage.displayLabel)]")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(items) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(item.priority.displayLabel.uppercased())
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .foregroundColor(advicePriorityColor(item.priority))
+                                    Text(item.action.displayLabel)
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Spacer()
+                                    Text("Confidence: \(item.confidence.displayLabel)")
                                         .font(.system(size: 9.5))
                                         .foregroundColor(.secondary)
                                 }
-                                .padding(6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.03)))
+                                Text(item.title)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                if !item.sourceCodes.isEmpty {
+                                    Text("Codes: \(item.sourceCodes.joined(separator: ", "))")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
+                                Text("Evidence: \(item.evidence)")
+                                    .font(.system(size: 9.5))
+                                    .foregroundColor(.secondary)
+                                Text("Uncertainty: \(item.uncertainty)")
+                                    .font(.system(size: 9.5))
+                                    .foregroundColor(.secondary)
                             }
-                        }
-
-                        if disk.id != activeDisks.last?.id {
-                            Divider().padding(.top, 4)
+                            .padding(6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.03)))
                         }
                     }
                 }
@@ -206,54 +196,46 @@ struct StatisticsAndInsightsTab: View {
     private var enduranceComparisonCard: some View {
         SettingsCard(title: "SSD Lifetime & Endurance Projections", icon: "hourglass.badge.plus", iconColor: .green) {
             VStack(spacing: 12) {
-                ForEach(activeDisks) { disk in
-                    let wf = disk.effectiveWearForecast
-                    VStack(alignment: .leading, spacing: 6) {
+                let wf = disk.effectiveWearForecast
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(driveDisplayName(disk))
+                            .font(.system(size: 12, weight: .semibold))
+                        if !disk.bsdName.isEmpty {
+                            Text(disk.bsdName)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.secondary.opacity(0.18))
+                                .cornerRadius(4)
+                        }
+                        Spacer()
+                        Text(wf.formattedEstimate)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(wf.status == .depleted ? .red : (wf.status == .estimated ? .blue : .secondary))
+                    }
+                    if disk.isWearForecastSupported {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(Color.secondary.opacity(0.18))
+                                    .frame(height: 6)
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(wearColor(disk.percentageUsed))
+                                    .frame(width: max(4, geo.size.width * CGFloat(min(100, disk.percentageUsed)) / 100.0), height: 6)
+                            }
+                        }
+                        .frame(height: 6)
                         HStack {
-                            Text(driveDisplayName(disk))
-                                .font(.system(size: 12, weight: .semibold))
-                            if !disk.bsdName.isEmpty {
-                                Text(disk.bsdName)
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.secondary.opacity(0.18))
-                                    .cornerRadius(4)
-                            }
+                            Text("Wear: \(disk.percentageUsed)% (\(disk.lifeRemainingPercent)% Left)")
                             Spacer()
-                            Text(wf.formattedEstimate)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(wf.status == .depleted ? .red : (wf.status == .estimated ? .blue : .secondary))
+                            Text(String(format: "Burn: %.2f GB/day • Written: %.2f TB (POH: %lluh)",
+                                        disk.dailyTerabytesWritten * 1000.0,
+                                        disk.totalTerabytesWritten,
+                                        disk.powerOnHours))
                         }
-
-                        if disk.smartValid {
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    RoundedRectangle(cornerRadius: 3)
-                                        .fill(Color.secondary.opacity(0.18))
-                                        .frame(height: 6)
-                                    RoundedRectangle(cornerRadius: 3)
-                                        .fill(wearColor(disk.percentageUsed))
-                                        .frame(width: max(4, geo.size.width * CGFloat(min(100, disk.percentageUsed)) / 100.0), height: 6)
-                                }
-                            }
-                            .frame(height: 6)
-
-                            HStack {
-                                Text("Wear: \(disk.percentageUsed)% (\(disk.lifeRemainingPercent)% Left)")
-                                Spacer()
-                                Text(String(format: "Burn: %.2f GB/day • Written: %.2f TB (POH: %lluh)",
-                                            disk.dailyTerabytesWritten * 1000.0,
-                                            disk.totalTerabytesWritten,
-                                            disk.powerOnHours))
-                            }
-                            .font(.system(size: 10))
-                            .foregroundColor(.secondary)
-                        }
-
-                        if disk.id != activeDisks.last?.id {
-                            Divider().padding(.top, 4)
-                        }
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
                     }
                 }
             }
@@ -269,43 +251,36 @@ struct StatisticsAndInsightsTab: View {
 
         SettingsCard(title: "Operating Thermal Profile Comparison", icon: "thermometer.medium", iconColor: .orange) {
             VStack(spacing: 10) {
-                ForEach(activeDisks) { disk in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
-                                .font(.system(size: 12, weight: .medium))
-                            Spacer()
-                            if disk.hasTemperature {
-                                Text("\(disk.temperatureCelsius) °C")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundColor(tempColor(disk.temperatureCelsius, warn: warnTemp, crit: critTemp))
-                                Text(disk.smartValid ? "(Peak: \(disk.peakTemperatureCelsius) °C)" : "(Die Sensor)")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(.secondary)
-                            } else {
-                                Text("No Temp Sensor")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer()
                         if disk.hasTemperature {
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    RoundedRectangle(cornerRadius: 3)
-                                        .fill(Color.secondary.opacity(0.18))
-                                        .frame(height: 6)
-                                    RoundedRectangle(cornerRadius: 3)
-                                        .fill(tempColor(disk.temperatureCelsius, warn: warnTemp, crit: critTemp))
-                                        .frame(width: max(4, geo.size.width * CGFloat(min(100, max(0, disk.temperatureCelsius))) / 100.0), height: 6)
-                                }
+                            Text("\(disk.temperatureCelsius) °C")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(tempColor(disk.temperatureCelsius, warn: warnTemp, crit: critTemp))
+                            Text(disk.smartValid ? "(Peak: \(disk.peakTemperatureCelsius) °C)" : "(Die Sensor)")
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                        } else {
+                            Text("No Temp Sensor")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    if disk.hasTemperature {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(Color.secondary.opacity(0.18))
+                                    .frame(height: 6)
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(tempColor(disk.temperatureCelsius, warn: warnTemp, crit: critTemp))
+                                    .frame(width: max(4, geo.size.width * CGFloat(min(100, max(0, disk.temperatureCelsius))) / 100.0), height: 6)
                             }
-                            .frame(height: 6)
                         }
-
-                        if disk.id != activeDisks.last?.id {
-                            Divider().padding(.top, 4)
-                        }
+                        .frame(height: 6)
                     }
                 }
             }
@@ -318,47 +293,40 @@ struct StatisticsAndInsightsTab: View {
     private var latencyAndPerformanceCard: some View {
         SettingsCard(title: "Kernel I/O Latency & Canary Filesystem Probe", icon: "waveform.path.ecg", iconColor: .teal) {
             VStack(spacing: 10) {
-                ForEach(activeDisks) { disk in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
-                                .font(.system(size: 12, weight: .semibold))
-                            Spacer()
-                            if disk.canaryStatus == .skippedSleep {
-                                Text(disk.canaryStatus.displayLabel)
-                                    .foregroundColor(.secondary)
-                            } else if disk.canaryOk {
-                                Text(String(format: "Canary: %.2f ms", disk.canaryLatencyMs))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(.green)
-                            } else if disk.isMounted {
-                                Text("Canary: \(disk.canaryError)")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundColor(.orange)
-                            }
-                        }
-
-                        HStack(spacing: 16) {
-                            if disk.statsValid {
-                                Text(String(format: "Kernel Latency: %.2f ms Read / %.2f ms Write", disk.avgReadLatencyMs, disk.avgWriteLatencyMs))
-                                Text(String(format: "Errors: %llu R / %llu W", disk.errorsRead, disk.errorsWritten))
-                                Text("Retries: \(disk.retriesRead + disk.retriesWritten)")
-                            } else {
-                                Text("Kernel driver statistics unavailable")
-                            }
-                            Spacer()
-                            if disk.smartValid {
-                                Text("Unsafe: \(disk.unsafeShutdowns)")
-                                Text("Media: \(disk.mediaErrors)")
-                            }
-                        }
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-
-                        if disk.id != activeDisks.last?.id {
-                            Divider().padding(.top, 4)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                        if disk.canaryStatus == .skippedSleep {
+                            Text(disk.canaryStatus.displayLabel)
+                                .foregroundColor(.secondary)
+                        } else if disk.canaryOk {
+                            Text(String(format: "Canary: %.2f ms", disk.canaryLatencyMs))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.green)
+                        } else if disk.isMounted {
+                            Text("Canary: \(disk.canaryError)")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(.orange)
                         }
                     }
+                    HStack(spacing: 16) {
+                        if disk.statsValid {
+                            Text("Kernel latency · \(disk.latencySummary)")
+                            Text(String(format: "Errors: %llu R / %llu W", disk.errorsRead, disk.errorsWritten))
+                            Text("Retries: \(disk.retriesRead + disk.retriesWritten)")
+                        } else {
+                            Text("Kernel driver statistics unavailable")
+                        }
+                        Spacer()
+                        if disk.smartValid {
+                            Text("Unsafe: \(disk.unsafeShutdowns)")
+                            if disk.smartSourceType == 1 { Text("Media: \(disk.mediaErrors)") }
+                        }
+                    }
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
                 }
             }
         }
@@ -368,10 +336,9 @@ struct StatisticsAndInsightsTab: View {
 
     @ViewBuilder
     private var apfsSnapshotsCard: some View {
-        let selectedDisk = monitor.publishedSnapshot
-        let activeMount = selectedDisk?.mountPoint ?? ""
-        let canManageSnapshots = selectedDisk?.isMounted == true && !activeMount.isEmpty &&
-            selectedDisk?.filesystemType.lowercased() == "apfs"
+        let activeMount = disk.mountPoint
+        let canManageSnapshots = disk.isMounted && !activeMount.isEmpty &&
+            disk.filesystemType.lowercased() == "apfs"
 
         SettingsCard(title: "APFS Local Snapshots & Retention (Time Machine)", icon: "camera.metering.matrix", iconColor: .teal) {
             VStack(alignment: .leading, spacing: 10) {
@@ -488,62 +455,64 @@ struct StatisticsAndInsightsTab: View {
                     Spacer()
                 }
 
-                ForEach(activeDisks) { disk in
-                    let points = viewModel.historySeriesByDriveKey[disk.driveKey] ?? []
-                    let rates = viewModel.historyRatesByDriveKey[disk.driveKey] ?? .zero
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
-                                .font(.system(size: 12, weight: .semibold))
-                            Spacer()
-                            Text("\(points.count) samples (\(viewModel.selectedHistoryRange.displayLabel)) • 24h Burn: \(String(format: "%.2f TB/day", rates.terabytesWrittenLast24h)) • 1h Drop: \(String(format: "%.2f GB/hr", rates.freeSpaceDropGBPerHour))")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(.secondary)
+                let points = viewModel.historySeriesByDriveKey[disk.driveKey] ?? []
+                let rates = viewModel.historyRatesByDriveKey[disk.driveKey] ?? .zero
+                let burn = rates.hasWriteBaseline ? String(format: "%.2f TB/day", rates.terabytesWrittenLast24h) : "N/A"
+                let drop = rates.hasSpaceBaseline ? String(format: "%.2f GB/hr", rates.freeSpaceDropGBPerHour) : "N/A"
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                        Text("\(points.count) samples (\(viewModel.selectedHistoryRange.displayLabel)) • 24h Burn: \(burn) • 1h Drop: \(drop)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    if let last = points.last {
+                        let read = last.isReadThroughputEligible ? String(format: "%.2f MB/s", last.readThroughputMBps ?? 0) : "N/A"
+                        let write = last.isWriteThroughputEligible ? String(format: "%.2f MB/s", last.writeThroughputMBps ?? 0) : "N/A"
+                        Text("Latest sampled throughput · Read \(read) · Write \(write)")
+                            .font(.callout)
+                    }
+                    if points.count >= 2 {
+                        let recent = Array(points.suffix(36))
+                        HStack(spacing: 12) {
+                            sparklineStrip(
+                                title: "TEMP (°C)",
+                                values: recent.map { $0.isTemperatureEligible ? Double($0.temperatureCelsius) : nil },
+                                minBound: 20.0,
+                                maxBound: 85.0,
+                                tint: .orange
+                            )
+                            sparklineStrip(
+                                title: "HEALTH SCORE",
+                                values: recent.map { Double($0.healthScore) },
+                                minBound: 0.0,
+                                maxBound: 100.0,
+                                tint: .green
+                            )
+                            sparklineStrip(
+                                title: "USED SPACE (%)",
+                                values: recent.map(\.usedPercent),
+                                minBound: 0.0,
+                                maxBound: 100.0,
+                                tint: .blue
+                            )
                         }
-
-                        if points.count >= 2 {
-                            let recent = Array(points.suffix(36))
-                            HStack(spacing: 12) {
-                                sparklineStrip(
-                                    title: "TEMP (°C)",
-                                    values: recent.map { Double($0.temperatureCelsius) },
-                                    minBound: 20.0,
-                                    maxBound: 85.0,
-                                    tint: .orange
-                                )
-                                sparklineStrip(
-                                    title: "HEALTH SCORE",
-                                    values: recent.map { Double($0.healthScore) },
-                                    minBound: 0.0,
-                                    maxBound: 100.0,
-                                    tint: .green
-                                )
-                                sparklineStrip(
-                                    title: "USED SPACE (%)",
-                                    values: recent.map(\.usedPercent),
-                                    minBound: 0.0,
-                                    maxBound: 100.0,
-                                    tint: .blue
-                                )
-                            }
-                        } else {
-                            Text("Collecting time-series points (sampled every 5 minutes or on severity change)...")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(.secondary)
-                        }
-
-                        if disk.id != activeDisks.last?.id {
-                            Divider().padding(.top, 4)
-                        }
+                    } else {
+                        Text("Collecting time-series points (sampled every 5 minutes or on severity change)...")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
                     }
                 }
             }
         }
     }
 
-    private func sparklineStrip(title: String, values: [Double], minBound: Double, maxBound: Double, tint: Color) -> some View {
-        let minVal = values.min() ?? minBound
-        let maxVal = values.max() ?? maxBound
+    private func sparklineStrip(title: String, values: [Double?], minBound: Double, maxBound: Double, tint: Color) -> some View {
+        let measured = values.compactMap { $0 }
+        let minVal = measured.min() ?? minBound
+        let maxVal = measured.max() ?? maxBound
         let lo = min(minBound, minVal)
         let hi = max(maxBound, maxVal, lo + 1.0)
         return VStack(alignment: .leading, spacing: 3) {
@@ -552,15 +521,15 @@ struct StatisticsAndInsightsTab: View {
                     .font(.system(size: 9, weight: .bold))
                     .foregroundColor(.secondary)
                 Spacer()
-                Text(String(format: "min %.0f / max %.0f", minVal, maxVal))
+                Text(measured.isEmpty ? "N/A" : String(format: "min %.0f / max %.0f", minVal, maxVal))
                     .font(.system(size: 8.5, design: .monospaced))
                     .foregroundColor(.secondary)
             }
             HStack(alignment: .bottom, spacing: 2) {
                 ForEach(Array(values.enumerated()), id: \.offset) { _, val in
-                    let norm = max(0.12, min(1.0, (val - lo) / (hi - lo)))
+                    let norm = max(0.12, min(1.0, ((val ?? lo) - lo) / (hi - lo)))
                     RoundedRectangle(cornerRadius: 1.5)
-                        .fill(tint.opacity(0.8))
+                        .fill(val == nil ? Color.clear : tint.opacity(0.8))
                         .frame(width: 4, height: CGFloat(norm * 24.0))
                 }
                 Spacer(minLength: 0)
@@ -578,55 +547,49 @@ struct StatisticsAndInsightsTab: View {
     private var rollingForecastCard: some View {
         SettingsCard(title: "90-Day Rolling Forecasts & Wear Regression (HIST-01)", icon: "chart.line.uptrend.xyaxis", iconColor: .blue) {
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(activeDisks) { disk in
-                    let sampleCount = (viewModel.historySeriesByDriveKey[disk.driveKey] ?? []).count
-                    let wf = disk.effectiveWearForecast
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("\(driveDisplayName(disk)) (\(disk.bsdName))")
-                                .font(.system(size: 12, weight: .semibold))
-                            Spacer()
-                            Text("Ring Buffer: \(sampleCount) samples")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(.secondary)
-                        }
-
-                        HStack(spacing: 8) {
-                            forecastMetricPill(
-                                title: "7-DAY BURN",
-                                value: String(format: "%.2f GB/d", disk.rolling7dTerabytesWrittenPerDay * 1000.0),
-                                sub: "Short-term rate",
-                                color: .purple
-                            )
-                            forecastMetricPill(
-                                title: "30-DAY REGRESSION",
-                                value: String(format: "%.2f GB/d", disk.rolling30dTerabytesWrittenPerDay * 1000.0),
-                                sub: "OLS trend slope",
-                                color: .blue
-                            )
-                            forecastMetricPill(
-                                title: "P95 LATENCY",
-                                value: String(format: "%.1f ms", disk.p95WriteLatencyMs),
-                                sub: "Tail latency",
-                                color: disk.p95WriteLatencyMs > 50.0 ? .orange : .green
-                            )
-                            forecastMetricPill(
-                                title: "P95 THERMAL",
-                                value: "\(disk.p95TemperatureCelsius) °C",
-                                sub: "Peak operating",
-                                color: disk.p95TemperatureCelsius >= configMgr.config.tempWarningCelsius ? .orange : .teal
-                            )
-                            forecastMetricPill(
-                                title: "ESTIMATED LIFE",
-                                value: wf.formattedEstimate,
-                                sub: wf.evidenceSummary,
-                                color: wf.status == .depleted ? .red : (wf.status == .estimated ? .indigo : .secondary)
-                            )
-                        }
-
-                        if disk.id != activeDisks.last?.id {
-                            Divider().padding(.top, 4)
-                        }
+                let archive = viewModel.archiveByDriveKey[disk.driveKey]
+                let sampleCount = (viewModel.historySeriesByDriveKey[disk.driveKey] ?? []).count
+                let wf = disk.effectiveWearForecast
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("\(driveDisplayName(disk)) (\(disk.bsdName))")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                        Text("Selected range: \(sampleCount) samples")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        forecastMetricPill(
+                            title: "7-DAY BURN",
+                            value: disk.isWearForecastSupported && disk.powerOnHours > 0 ? String(format: "%.2f GB/d", disk.rolling7dTerabytesWrittenPerDay * 1000.0) : "N/A",
+                            sub: "Short-term rate",
+                            color: .purple
+                        )
+                        forecastMetricPill(
+                            title: "30-DAY REGRESSION",
+                            value: disk.isWearForecastSupported && disk.powerOnHours > 0 ? String(format: "%.2f GB/d", disk.rolling30dTerabytesWrittenPerDay * 1000.0) : "N/A",
+                            sub: "OLS trend slope",
+                            color: .blue
+                        )
+                        forecastMetricPill(
+                            title: "P95 LATENCY",
+                            value: archive?.p95WriteLatency.map { String(format: "%.1f ms", $0) } ?? "N/A",
+                            sub: "Hourly writes",
+                            color: archive?.p95WriteLatency.map { $0 > 50 ? Color.orange : .green } ?? .secondary
+                        )
+                        forecastMetricPill(
+                            title: "P95 THERMAL",
+                            value: archive?.p95Temperature.map { "\($0) °C" } ?? "N/A",
+                            sub: "Hourly readings",
+                            color: archive?.p95Temperature.map { $0 >= configMgr.config.tempWarningCelsius ? Color.orange : .teal } ?? .secondary
+                        )
+                        forecastMetricPill(
+                            title: "ESTIMATED LIFE",
+                            value: wf.formattedEstimate,
+                            sub: wf.evidenceSummary,
+                            color: wf.status == .depleted ? .red : (wf.status == .estimated ? .indigo : .secondary)
+                        )
                     }
                 }
             }
@@ -661,65 +624,58 @@ struct StatisticsAndInsightsTab: View {
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
 
-                ForEach(activeDisks) { disk in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("\(driveDisplayName(disk)) (\(disk.bsdName))")
-                                .font(.system(size: 12, weight: .semibold))
-                            Spacer()
-                            if let assessment = disk.trendAssessment {
-                                trendStatusBadge(
-                                    status: assessment.overallStatus,
-                                    confidence: assessment.overallConfidence
-                                )
-                            } else {
-                                trendStatusBadge(status: .calibrating, confidence: .calibrating)
-                            }
-                        }
-
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("\(driveDisplayName(disk)) (\(disk.bsdName))")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
                         if let assessment = disk.trendAssessment {
-                            VStack(spacing: 4) {
-                                ForEach(assessment.allMetrics) { result in
-                                    HStack(spacing: 8) {
-                                        Text(result.metric.displayLabel)
-                                            .font(.system(size: 11, weight: .medium))
-                                            .frame(width: 110, alignment: .leading)
-                                        if let band = result.workloadBand {
-                                            Text(band)
-                                                .font(.system(size: 9.5, design: .monospaced))
-                                                .foregroundColor(.secondary)
-                                                .padding(.horizontal, 4)
-                                                .padding(.vertical, 1)
-                                                .background(Color.secondary.opacity(0.14))
-                                                .cornerRadius(4)
-                                        }
-                                        Text(result.status.displayLabel)
-                                            .font(.system(size: 10, weight: .bold))
-                                            .foregroundColor(trendColor(result.status))
-                                        Text("• \(result.confidence.displayLabel)")
-                                            .font(.system(size: 10))
-                                            .foregroundColor(.secondary)
-                                        Spacer()
-                                        Text(result.detail)
+                            trendStatusBadge(
+                                status: assessment.overallStatus,
+                                confidence: assessment.overallConfidence
+                            )
+                        } else {
+                            trendStatusBadge(status: .calibrating, confidence: .calibrating)
+                        }
+                    }
+                    if let assessment = disk.trendAssessment {
+                        VStack(spacing: 4) {
+                            ForEach(assessment.allMetrics) { result in
+                                HStack(spacing: 8) {
+                                    Text(result.metric.displayLabel)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .frame(width: 110, alignment: .leading)
+                                    if let band = result.workloadBand {
+                                        Text(band)
                                             .font(.system(size: 9.5, design: .monospaced))
                                             .foregroundColor(.secondary)
-                                            .lineLimit(1)
-                                            .help(result.detail)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(Color.secondary.opacity(0.14))
+                                            .cornerRadius(4)
                                     }
-                                    .padding(.vertical, 2)
+                                    Text(result.status.displayLabel)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundColor(trendColor(result.status))
+                                    Text("• \(result.confidence.displayLabel)")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Text(result.detail)
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                        .help(result.detail)
                                 }
+                                .padding(.vertical, 2)
                             }
-                            .padding(6)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.03)))
-                        } else {
-                            Text("Calibrating — awaiting baseline history.")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(.secondary)
                         }
-
-                        if disk.id != activeDisks.last?.id {
-                            Divider().padding(.top, 4)
-                        }
+                        .padding(6)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.03)))
+                    } else {
+                        Text("Calibrating — awaiting baseline history.")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
                     }
                 }
             }
@@ -748,82 +704,69 @@ struct StatisticsAndInsightsTab: View {
 
     @ViewBuilder
     private var apfsContainerCard: some View {
-        let containers = activeDisks.compactMap { disk -> (DiskHealthSnapshot, ApfsContainerFleetMetrics)? in
-            guard let cont = disk.apfsContainer else { return nil }
-            return (disk, cont)
-        }
-
-        if !containers.isEmpty {
+        if let container = disk.apfsContainer {
             SettingsCard(title: "APFS Container Space-Sharing & Volume Roles (APFS-03)", icon: "square.stack.3d.down.right.fill", iconColor: .teal) {
                 VStack(alignment: .leading, spacing: 12) {
-                    ForEach(containers, id: \.0.id) { disk, container in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("\(container.containerBsd.isEmpty ? "Container" : container.containerBsd) on \(disk.vendorName) \(disk.productName)")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Spacer()
-                                Text("Pool: \(formatBytes(container.totalCapacityBytes)) • Free: \(formatBytes(container.freeSpaceBytes)) (\(String(format: "%.1f%%", container.freePercent)) free)")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            }
-
-                            // Horizontal Allocation Bar (proportionally scaled within available width so free segment never clips)
-                            GeometryReader { geo in
-                                let segmentCount = container.volumes.count + 1
-                                let spacingTotal = CGFloat(max(0, segmentCount - 1))
-                                let usableWidth = max(1, geo.size.width - spacingTotal)
-                                let usedSum = container.volumes.reduce(UInt64(0)) { $0 &+ $1.usedBytes }
-                                let denom = CGFloat(max(1, max(container.totalCapacityBytes, usedSum &+ container.freeSpaceBytes)))
-                                HStack(spacing: 1) {
-                                    ForEach(container.volumes) { vol in
-                                        let width = max(1, CGFloat(vol.usedBytes) / denom * usableWidth)
-                                        Rectangle()
-                                            .fill(roleColor(vol.role))
-                                            .frame(width: width)
-                                    }
-                                    let freeWidth = max(1, CGFloat(container.freeSpaceBytes) / denom * usableWidth)
-                                    Rectangle()
-                                        .fill(Color.secondary.opacity(0.2))
-                                        .frame(width: freeWidth)
-                                }
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                            }
-                            .frame(height: 12)
-
-                            // Volume Table
-                            VStack(spacing: 4) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("\(container.containerBsd.isEmpty ? "Container" : container.containerBsd) on \(disk.vendorName) \(disk.productName)")
+                                .font(.system(size: 12, weight: .semibold))
+                            Spacer()
+                            Text("Pool: \(formatBytes(container.totalCapacityBytes)) • Free: \(formatBytes(container.freeSpaceBytes)) (\(String(format: "%.1f%%", container.freePercent)) free)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                        // Horizontal Allocation Bar (proportionally scaled within available width so free segment never clips)
+                        GeometryReader { geo in
+                            let segmentCount = container.volumes.count + 1
+                            let spacingTotal = CGFloat(max(0, segmentCount - 1))
+                            let usableWidth = max(1, geo.size.width - spacingTotal)
+                            let usedSum = container.volumes.reduce(UInt64(0)) { $0 &+ $1.usedBytes }
+                            let denom = CGFloat(max(1, max(container.totalCapacityBytes, usedSum &+ container.freeSpaceBytes)))
+                            HStack(spacing: 1) {
                                 ForEach(container.volumes) { vol in
-                                    HStack {
-                                        Circle()
-                                            .fill(roleColor(vol.role))
-                                            .frame(width: 6, height: 6)
-                                        Text(vol.name.isEmpty ? vol.bsdName : vol.name)
-                                            .font(.system(size: 11, weight: .medium))
-                                            .frame(width: 140, alignment: .leading)
-                                            .lineLimit(1)
-                                        Text("(\(vol.bsdName))")
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundColor(.secondary)
-                                            .frame(width: 65, alignment: .leading)
-                                        Text(vol.role)
-                                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                            .foregroundColor(roleColor(vol.role))
-                                            .frame(width: 80, alignment: .leading)
-                                        Spacer()
-                                        Text("\(formatBytes(vol.usedBytes)) (\(String(format: "%.1f%%", vol.percentOfContainer(total: container.totalCapacityBytes))))")
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundColor(.secondary)
-                                    }
-                                    .padding(.vertical, 1)
+                                    let width = max(1, CGFloat(vol.usedBytes) / denom * usableWidth)
+                                    Rectangle()
+                                        .fill(roleColor(vol.role))
+                                        .frame(width: width)
                                 }
+                                let freeWidth = max(1, CGFloat(container.freeSpaceBytes) / denom * usableWidth)
+                                Rectangle()
+                                    .fill(Color.secondary.opacity(0.2))
+                                    .frame(width: freeWidth)
                             }
-                            .padding(6)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.03)))
-
-                            if disk.id != containers.last?.0.id {
-                                Divider().padding(.top, 4)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .frame(height: 12)
+                        // Volume Table
+                        VStack(spacing: 4) {
+                            ForEach(container.volumes) { vol in
+                                HStack {
+                                    Circle()
+                                        .fill(roleColor(vol.role))
+                                        .frame(width: 6, height: 6)
+                                    Text(vol.name.isEmpty ? vol.bsdName : vol.name)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .frame(width: 140, alignment: .leading)
+                                        .lineLimit(1)
+                                    Text("(\(vol.bsdName))")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                        .frame(width: 65, alignment: .leading)
+                                    Text(vol.role)
+                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(roleColor(vol.role))
+                                        .frame(width: 80, alignment: .leading)
+                                    Spacer()
+                                    Text("\(formatBytes(vol.usedBytes)) (\(String(format: "%.1f%%", vol.percentOfContainer(total: container.totalCapacityBytes))))")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(.vertical, 1)
                             }
                         }
+                        .padding(6)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.03)))
                     }
                 }
             }
@@ -838,34 +781,6 @@ struct StatisticsAndInsightsTab: View {
         case "recovery": return .purple
         case "preboot": return .mint
         default: return .teal
-        }
-    }
-
-    // MARK: - 5. Per-Drive Raw S.M.A.R.T. Register Breakdown
-
-    @ViewBuilder
-    private var smartRegisterBreakdownCard: some View {
-        SettingsCard(title: "Per-Drive Hardware Register Inspection", icon: "cpu.fill", iconColor: .purple) {
-            VStack(alignment: .leading, spacing: 8) {
-                if activeDisks.count > 1 {
-                    DriveSelectorPicker(label: "Select Monitored Drive:", disks: activeDisks, monitor: monitor)
-                    Divider()
-                }
-
-                let targetDisk = activeDisks.first(where: { $0.driveKey == monitor.selectedDashboardDriveKey }) ?? activeDisks.first
-                if let disk = targetDisk {
-                    SmartAttributesTableView(
-                        disk: disk,
-                        warningTempC: configMgr.config.tempWarningCelsius,
-                        compact: true
-                    )
-                } else {
-                    Text("Hardware S.M.A.R.T. telemetry is not supported on this bus/device.")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .padding(.vertical, 4)
-                }
-            }
         }
     }
 

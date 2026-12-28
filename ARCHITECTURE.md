@@ -14,13 +14,17 @@ The shared Settings view model holds one SettingsSection. Each section belongs t
 
 Overview reads the published fleet and sorts a copy by severity, then drive key. Only an explicit drive action updates the shared selection. A utility task reads the monitor’s persistent state for the current fleet. Event identity includes both drive key and event ID. Active codes absent from the latest sample remain visible pending recovery evidence. The main queue accepts only the latest generation and discards results after exit.
 
+HealthView owns drive selection across SMART, History and Advice. History requests use the incoming published snapshot. Range and clear callbacks read the current selection because SwiftUI may still hold the previous drive. Generation checks cover charts, rates and archive results. Leaving History invalidates all three.
+
+HealthArchiveSummary uses the selected drive’s hourly buckets on the history worker. Temperature comparisons require two distinct eligible times, one within the first 24 hours and one in the last hour. A merged bucket carrying an earlier temperature records the optional temperatureSampleTime. Older records use their bucket timestamp because the original time cannot be recovered. History computes its 95th percentiles from eligible hourly temperatures and write latencies. Missing evidence stays unavailable.
+
 ## v3.9 implementation notes
 
 The following updates supersede the corresponding Build 19 descriptions below. The menu agent shares one live physical inventory with Phase A. Disk Arbitration invalidates menu identities and mount descriptors by generation. A warm menu open does not enqueue another evaluation. The existing timer adjusts its next firing for eligible idle polls and earlier deadlines. The standalone exporter retains fixed polling.
 
 Full surface scans visit candidates directly during FTS traversal. The descriptor must match the enumerated device, inode and size. Sampled scans use bounded pools. Existing monitor-level validation controls damage retention.
 
-The Statistics tab owns the lifetime of an asynchronous history request. Each request snapshots the selected range and disk set. The worker reuses series until the stored timestamp, revision or visible time window changes. Rates are evaluated independently against live snapshots. Main-thread publication requires the latest generation. Tab exit and window closure discard cached data. Live dashboard publication remains independent of chart work.
+The History section owns the lifetime of an asynchronous history request. Each request snapshots the selected range and disk set. The worker reuses series until the stored timestamp, revision or visible time window changes. Rates are evaluated independently against live snapshots. Main-thread publication requires the latest generation. Tab exit and window closure discard cached data. Live dashboard publication remains independent of chart work.
 
 ## Table of Contents
 1. [Introduction and Goals](#1-introduction-and-goals)

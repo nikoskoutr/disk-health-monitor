@@ -255,7 +255,15 @@ struct SmartAttributeRow: View {
     }
 }
 
-/// Shared NVMe / S.M.A.R.T. register table reused across SmartInspectorTab and StatisticsAndInsightsTab.
+extension DiskHealthSnapshot {
+    var latencySummary: String {
+        let read = statsValid && operationsRead > 0 ? String(format: "%.2f ms", avgReadLatencyMs) : "N/A"
+        let write = statsValid && operationsWritten > 0 ? String(format: "%.2f ms", avgWriteLatencyMs) : "N/A"
+        return "\(read) Read / \(write) Write"
+    }
+}
+
+/// Shared register table. Only show counters supplied by the drive's SMART source.
 struct SmartAttributesTableView: View {
     let disk: DiskHealthSnapshot
     let warningTempC: Int
@@ -264,20 +272,30 @@ struct SmartAttributesTableView: View {
     var body: some View {
         if disk.smartValid {
             VStack(spacing: compact ? 5 : 6) {
-                row(id: "01", name: "Critical Warning Byte", raw: String(format: "0x%02X", disk.criticalWarning), status: disk.criticalWarning == 0 ? "OK" : "ALERT", isGood: disk.criticalWarning == 0)
-                row(id: "02", name: "Composite Temperature", raw: disk.temperatureKelvin > 0 ? "\(disk.temperatureCelsius) °C (\(disk.temperatureKelvin) K) • Peak: \(disk.peakTemperatureCelsius) °C" : "\(disk.temperatureCelsius) °C • Peak: \(disk.peakTemperatureCelsius) °C", status: "\(disk.temperatureCelsius)°C", isGood: disk.temperatureCelsius < warningTempC)
-                row(id: "03", name: "Available Spare Capacity", raw: "\(disk.availableSpare)% (Threshold: \(disk.availableSpareThreshold)%)", status: "\(disk.availableSpare)%", isGood: disk.availableSpare > disk.availableSpareThreshold)
-                row(id: "04", name: "Percentage Used (Wear Indicator)", raw: "\(disk.percentageUsed)% Used (\(disk.lifeRemainingPercent)% Remaining)", status: "\(disk.lifeRemainingPercent)% Left", isGood: disk.percentageUsed < 80)
-                row(id: "05", name: "Data Units Read (512B x 1000)", raw: String(format: "%llu units (%.2f TB)", disk.dataUnitsRead, disk.totalTerabytesRead), status: "Info", isGood: true)
-                row(id: "06", name: "Data Units Written (TBW)", raw: String(format: "%llu units (%.2f TB)", disk.dataUnitsWritten, disk.totalTerabytesWritten), status: "Info", isGood: true)
-                row(id: "07", name: "Host Read Commands", raw: "\(disk.hostReadCommands)", status: "Info", isGood: true)
-                row(id: "08", name: "Host Write Commands", raw: "\(disk.hostWriteCommands)", status: "Info", isGood: true)
-                row(id: "09", name: "Controller Busy Time", raw: "\(disk.controllerBusyTime) min", status: "Info", isGood: true)
+                if disk.smartSourceType == 1 {
+                    row(id: "01", name: "Critical Warning Byte", raw: String(format: "0x%02X", disk.criticalWarning), status: disk.criticalWarning == 0 ? "OK" : "ALERT", isGood: disk.criticalWarning == 0)
+                }
+                if disk.hasTemperature {
+                    row(id: "02", name: disk.smartSourceType == 2 ? "ATA Temperature" : "Composite Temperature", raw: disk.temperatureKelvin > 0 ? "\(disk.temperatureCelsius) °C (\(disk.temperatureKelvin) K) • Peak: \(disk.peakTemperatureCelsius) °C" : "\(disk.temperatureCelsius) °C • Peak: \(disk.peakTemperatureCelsius) °C", status: "\(disk.temperatureCelsius)°C", isGood: disk.temperatureCelsius < warningTempC)
+                } else {
+                    Text("Temperature unavailable").foregroundColor(.secondary)
+                }
+                if disk.smartSourceType == 1 {
+                    row(id: "03", name: "Available Spare Capacity", raw: "\(disk.availableSpare)% (Threshold: \(disk.availableSpareThreshold)%)", status: "\(disk.availableSpare)%", isGood: disk.availableSpare > disk.availableSpareThreshold)
+                    row(id: "04", name: "Percentage Used (Wear Indicator)", raw: "\(disk.percentageUsed)% Used (\(disk.lifeRemainingPercent)% Remaining)", status: "\(disk.lifeRemainingPercent)% Left", isGood: disk.percentageUsed < 80)
+                    row(id: "05", name: "Data Units Read (512B x 1000)", raw: String(format: "%llu units (%.2f TB)", disk.dataUnitsRead, disk.totalTerabytesRead), status: "Info", isGood: true)
+                    row(id: "06", name: "Data Units Written (TBW)", raw: String(format: "%llu units (%.2f TB)", disk.dataUnitsWritten, disk.totalTerabytesWritten), status: "Info", isGood: true)
+                    row(id: "07", name: "Host Read Commands", raw: "\(disk.hostReadCommands)", status: "Info", isGood: true)
+                    row(id: "08", name: "Host Write Commands", raw: "\(disk.hostWriteCommands)", status: "Info", isGood: true)
+                    row(id: "09", name: "Controller Busy Time", raw: "\(disk.controllerBusyTime) min", status: "Info", isGood: true)
+                }
                 row(id: "0A", name: "Power Cycles", raw: "\(disk.powerCycles) cycles", status: "Info", isGood: true)
                 row(id: "0B", name: "Power-On Hours (POH)", raw: "\(disk.powerOnHours) hours (\(disk.powerOnHours / 24) days)", status: "Info", isGood: true)
                 row(id: "0C", name: "Unsafe Shutdowns", raw: "\(disk.unsafeShutdowns) events", status: disk.unsafeShutdowns == 0 ? "0" : "\(disk.unsafeShutdowns)", isGood: true)
-                row(id: "0D", name: "Media & Data Integrity Errors", raw: "\(disk.mediaErrors) errors", status: disk.mediaErrors == 0 ? "0 Errors" : "FAIL", isGood: disk.mediaErrors == 0)
-                row(id: "0E", name: "Error Information Log Entries", raw: "\(disk.errorInfoLogEntries) entries", status: "\(disk.errorInfoLogEntries)", isGood: disk.errorInfoLogEntries == 0)
+                if disk.smartSourceType == 1 {
+                    row(id: "0D", name: "Media & Data Integrity Errors", raw: "\(disk.mediaErrors) errors", status: disk.mediaErrors == 0 ? "0 Errors" : "FAIL", isGood: disk.mediaErrors == 0)
+                    row(id: "0E", name: "Error Information Log Entries", raw: "\(disk.errorInfoLogEntries) entries", status: "\(disk.errorInfoLogEntries)", isGood: disk.errorInfoLogEntries == 0)
+                }
             }
         } else if disk.hasTemperature {
             VStack(alignment: .leading, spacing: 6) {

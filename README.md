@@ -15,7 +15,7 @@ Directly built on **IOKit**, **DiskArbitration**, **CoreFoundation**, and **Secu
 
 The menu displays the latest snapshot immediately. Use the deep check for an immediate refresh. With the default automation rules, polling stays at the configured interval. Eligible healthy, idle drives can use longer intervals when no poll-dependent rules or other scheduled work require the base cadence. Deferred checks during sleep leave some data unavailable. Raw free space can be lower than the usual estimate including purgeable space.
 
-Full scans now read files as they are discovered. Statistics reuses unchanged history while keeping current rates and alerts live. See [measurements and limitations](docs/performance.md).
+Full scans now read files as they are discovered. History reuses unchanged chart data while keeping current rates and alerts live. See [measurements and limitations](docs/performance.md).
 
 <p align="center">
   <img src="assets/MainWindow.png" alt="Universal Disk Health Monitor Telemetry View" width="380">
@@ -34,7 +34,7 @@ Full scans now read files as they are discovered. Statistics reuses unchanged hi
 - **Zero-Dependency Native IOKit & C11 NVMe Bridge**: Direct kernel communication via `IONVMeSMARTUserClient`, SAT ATA / USB pass-through (`BRIDGE-07`), and `IOBlockStorageDriver`. Decodes full 128-bit little-endian NVMe counters without integer truncation.
 - **Lock-Split Parallel Probing & 3s Circuit Breaker (`CONC-03`)**: Bounded worker pool (max 4 concurrent probers) with per-drive 3-second timeout circuit breakers. Isolates hung USB controllers into quarantine (`IO_CONTROLLER_UNRESPONSIVE`) so dying drives never freeze fleet polling.
 - **Open File Blocker Inspector & Safe Eject (`DA-01`)**: Darwin `<libproc.h>` vnode file descriptor resolver identifying active processes and file paths locking a disk (`--who-blocks`, UI popover), eliminating unmount stalls and unsafe eject warnings.
-- **APFS Local Snapshot Inventory & Cleaner (`APFS-02`)**: Discover and thin APFS local snapshots (`--snapshots`, `--thin-snapshots`) directly from the CLI or the Statistics & Insights tab (`⌘S`) with system volume protection guards.
+- **APFS Local Snapshot Inventory & Cleaner (`APFS-02`)**: Discover and thin APFS local snapshots (`--snapshots`, `--thin-snapshots`) directly from the CLI or the History section (`⌘S`) with system volume protection guards.
 - **Dark Wake Awareness & Sleep Prevention Assertions (`PWR-01`)**: Detects macOS Dark Wake (`DiskIsDarkWakeActive`) to defer heavy background tasks, and takes `IOPMAssertion` power locks (`kIOPMAssertionTypePreventUserIdleSystemSleep`) during deep surface scans and volume verification.
 - **Prometheus & OpenMetrics HTTP Server (`METRICS-01`)**: Built-in loopback HTTP server (`127.0.0.1:<port>`) exposing standard `/metrics` for Prometheus/Grafana, `/status.json` live telemetry, and `/healthz`, with UI toggle and port selection.
 - **Subprocess-Group Isolation (`PROC-02`)**: Spawns external tools (`diskutil`, `tmutil`, scripts) into isolated process groups (`POSIX_SPAWN_SETPGROUP`) with async pipe draining and clean group termination (`kill(-pid)`).
@@ -62,7 +62,9 @@ Overview lists critical drives first, followed by warnings and healthy drives. S
 
 Expand an event in the 90-day incident timeline to see its codes without switching drives. “Recovery unconfirmed” means a previous fault still needs a successful check.
 
-Use ⌘1 for Overview, ⌘2 for Health, ⌘3 for Diagnostics, ⌘4 for Automation and ⌘5 for Settings. Select a section below the toolbar. ⌘I opens SMART, ⌘S opens Statistics and ⌘, opens General. In the status menu, ⌘A opens Rules. In text fields, ⌘A selects all text.
+Use ⌘1 for Overview, ⌘2 for Health, ⌘3 for Diagnostics, ⌘4 for Automation and ⌘5 for Settings. Select a section below the toolbar. ⌘I opens SMART, ⌘S opens History and ⌘, opens General. In the status menu, ⌘A opens Rules. In text fields, ⌘A selects all text.
+
+Health keeps the same drive selected across SMART, History and Advice. History compares hourly temperatures over 1, 7, 30 and 90 days. Each row shows both reading times. A missing or stale endpoint shows “Insufficient history”. The chart range changes the sparklines independently. Advice contains backup guidance and sustained trends.
 
 ## System Architecture
 

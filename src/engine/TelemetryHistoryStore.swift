@@ -77,11 +77,14 @@ struct TelemetryHistoryPoint: Codable, Sendable, Equatable, Identifiable {
     var readThroughputOpsPerSec: Double? = nil
     var writeThroughputOpsPerSec: Double? = nil
 
+    // A merged bucket may carry a valid reading from an earlier sample in the same hour.
+    var temperatureSampleTime: TimeInterval? = nil
+
     private enum CodingKeys: String, CodingKey {
         case timestamp, overallSeverity, healthScore, temperatureCelsius
         case freeBytes, usedPercent, totalTerabytesWritten
         case avgReadLatencyMs, avgWriteLatencyMs
-        case smartFreshness, temperatureValid, temperatureFromHid
+        case smartFreshness, temperatureValid, temperatureFromHid, temperatureSampleTime
         case readThroughputMBps, writeThroughputMBps
         case intervalDurationSeconds, intervalReadOps, intervalWriteOps
         case percentageUsed, sessionId, probeFailed
@@ -104,6 +107,7 @@ extension TelemetryHistoryPoint {
         avgWriteLatencyMs = try c.decode(Double.self, forKey: .avgWriteLatencyMs)
         smartFreshness = try c.decodeIfPresent(SmartFreshness.self, forKey: .smartFreshness)
         temperatureValid = try c.decodeIfPresent(Bool.self, forKey: .temperatureValid)
+        temperatureSampleTime = try c.decodeIfPresent(TimeInterval.self, forKey: .temperatureSampleTime)
         temperatureFromHid = try c.decodeIfPresent(Bool.self, forKey: .temperatureFromHid)
         readThroughputMBps = try c.decodeIfPresent(Double.self, forKey: .readThroughputMBps)
         writeThroughputMBps = try c.decodeIfPresent(Double.self, forKey: .writeThroughputMBps)
@@ -184,6 +188,14 @@ extension TelemetryHistoryPoint {
 
     var isTemperatureEligible: Bool {
         !isProbeFailed && temperatureValid == true && (smartFreshness != .cached || temperatureFromHid == true)
+    }
+
+    var eligibleTemperatureTime: TimeInterval? {
+        let time = temperatureSampleTime ?? timestamp
+        guard isTemperatureEligible, time.isFinite, time <= timestamp,
+              Self.utcHourBucket(for: time) == Self.utcHourBucket(for: timestamp),
+              (-40...150).contains(temperatureCelsius) else { return nil }
+        return time
     }
 
     var isSmartEligible: Bool {
@@ -490,8 +502,69 @@ extension TelemetryHistoryPoint {
             readLatencyOpsPerSec: readLatOpsPerSec,
             writeLatencyOpsPerSec: writeLatOpsPerSec,
             readThroughputOpsPerSec: readThrOpsPerSec,
-            writeThroughputOpsPerSec: writeThrOpsPerSec
+            writeThroughputOpsPerSec: writeThrOpsPerSec,
+            temperatureSampleTime: newer.isTemperatureEligible ? newer.temperatureSampleTime :
+                (older.isTemperatureEligible ? (older.temperatureSampleTime ?? older.timestamp) : nil)
         )
+    }
+}
+
+struct HealthComparison: Equatable, Sendable {
+    static let windows = [1, 7, 30, 90]
+    let startTime: TimeInterval
+    let endTime: TimeInterval
+    let startTemperature: Int
+    let endTemperature: Int
+    var delta: Int { endTemperature - startTemperature }
+
+    static func make(points: [TelemetryHistoryPoint], now: TimeInterval, days: Int) -> Self? {
+        guard now.isFinite, windows.contains(days) else { return nil }
+        let start = now - Double(days) * 86400
+        var first: (time: TimeInterval, value: Int)?
+        var last: (time: TimeInterval, value: Int)?
+        for point in points where point.timestamp >= start && point.timestamp <= now {
+            guard let time = point.eligibleTemperatureTime, time >= start else { continue }
+            if time < start + 86400, time < (first?.time ?? .infinity) {
+                first = (time, point.temperatureCelsius)
+            }
+            if time >= now - 3600, time > (last?.time ?? -.infinity) {
+                last = (time, point.temperatureCelsius)
+            }
+        }
+        guard let first, let last, first.time < last.time else { return nil }
+        return Self(startTime: first.time, endTime: last.time,
+                    startTemperature: first.value, endTemperature: last.value)
+    }
+}
+
+/// Hourly evidence used by History, independent of the sparkline range.
+struct HealthArchiveSummary: Sendable, Equatable {
+    let comparisons: [Int: HealthComparison]
+    let p95Temperature: Int?
+    let p95WriteLatency: Double?
+
+    init(buckets: [TelemetryHistoryPoint], now: TimeInterval) {
+        var results: [Int: HealthComparison] = [:]
+        for days in HealthComparison.windows {
+            results[days] = HealthComparison.make(points: buckets, now: now, days: days)
+        }
+        comparisons = results
+        let cutoff = now - HistoryTimeRange.ninetyDays.windowSeconds
+        var temperatures: [Int] = []
+        var latencies: [Double] = []
+        for point in buckets where point.timestamp >= cutoff && point.timestamp <= now {
+            if let sample = point.eligibleTemperatureTime, sample >= cutoff {
+                temperatures.append(point.temperatureCelsius)
+            }
+            if point.isWriteLatencyEligible { latencies.append(point.avgWriteLatencyMs) }
+        }
+        p95Temperature = Self.percentile95(temperatures)
+        p95WriteLatency = Self.percentile95(latencies)
+    }
+
+    private static func percentile95<T: Comparable>(_ values: [T]) -> T? {
+        guard !values.isEmpty else { return nil }
+        return values.sorted()[Int(Double(values.count - 1) * 0.95)]
     }
 }
 
@@ -499,6 +572,9 @@ extension TelemetryHistoryPoint {
 struct HistoryRateMetrics: Sendable, Equatable {
     let freeSpaceDropGBPerHour: Double
     let terabytesWrittenLast24h: Double
+
+    var hasSpaceBaseline = false
+    var hasWriteBaseline = false
 
     static let zero = HistoryRateMetrics(freeSpaceDropGBPerHour: 0.0, terabytesWrittenLast24h: 0.0)
 }
@@ -782,6 +858,13 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         return container.pointsByDriveKey[key] ?? []
     }
 
+    func healthArchive(for key: String, now: TimeInterval) -> HealthArchiveSummary {
+        lock.lock()
+        let buckets = loadArchiveHistoryLocked(for: key, nowTs: now)
+        lock.unlock()
+        return HealthArchiveSummary(buckets: buckets, now: now)
+    }
+
     /// Computes rate-of-change metrics (GB/hour free space drop over last 60m and 24h TBW burn) for a drive.
     func computeRateMetrics(for snapshot: DiskHealthSnapshot) -> HistoryRateMetrics {
         let nowTs = snapshot.timestamp
@@ -791,9 +874,12 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         lock.unlock()
 
         // 1. Free Space Drop Rate (GB / hour) over the most recent 1m..60m window (never diluted across 6h)
+        var hasSpaceBaseline = false
+        var hasWriteBaseline = false
         var freeSpaceDropGBPerHour = 0.0
         if snapshot.isMounted {
             if let baselinePoint = inMem.first(where: { (60...3600).contains(nowTs - $0.timestamp) }) {
+                hasSpaceBaseline = !baselinePoint.isProbeFailed
                 let dtHours = (nowTs - baselinePoint.timestamp) / 3600.0
                 if dtHours >= (1.0 / 60.0) && baselinePoint.freeBytes > snapshot.freeBytes {
                     let droppedBytes = Double(baselinePoint.freeBytes - snapshot.freeBytes)
@@ -814,6 +900,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             if let oldestIn24h = archived ?? inMem.first(where: eligible) {
                 let dtDays = (nowTs - oldestIn24h.timestamp) / 86400.0
                 if dtDays > 0 && snapshot.totalTerabytesWritten >= oldestIn24h.totalTerabytesWritten {
+                    hasWriteBaseline = oldestIn24h.isSmartEligible && snapshot.smartFreshness == .live
                     let deltaTB = snapshot.totalTerabytesWritten - oldestIn24h.totalTerabytesWritten
                     tbw24h = deltaTB / dtDays
                 }
@@ -822,7 +909,9 @@ final class TelemetryHistoryStore: @unchecked Sendable {
 
         return HistoryRateMetrics(
             freeSpaceDropGBPerHour: max(0.0, freeSpaceDropGBPerHour),
-            terabytesWrittenLast24h: max(0.0, tbw24h)
+            terabytesWrittenLast24h: max(0.0, tbw24h),
+            hasSpaceBaseline: hasSpaceBaseline,
+            hasWriteBaseline: hasWriteBaseline
         )
     }
 
