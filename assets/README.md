@@ -13,8 +13,11 @@ This directory contains the visual branding assets, icons, and UI preview media 
 | [`MainWindow.png`](MainWindow.png) | 770×506 PNG | Menu bar with two monitored drives |
 | [`SMART.png`](SMART.png) | 1640×1400 PNG | Health report for a sample SSD |
 | [`Thresholds.png`](Thresholds.png) | 1640×1400 PNG | Temperature, capacity, free space, and USB limits |
+| [`Rules.png`](Rules.png) | 1640×1400 PNG | Automation presets, simulation and audit log |
+| [`Notifications.png`](Notifications.png) | 1640×1400 PNG | Alert destinations and metrics |
+| [`Tools.png`](Tools.png) | 1640×1400 PNG | Diagnostics, scans and snapshots |
 
-The [README](../README.md) uses captures of the app’s SwiftUI views with sample data. Keep personal drive identifiers and credentials out of screenshots.
+The [README](../README.md) uses dark-mode captures of the app’s SwiftUI views with sample data. Keep personal drive identifiers and credentials out of screenshots.
 
 ---
 
