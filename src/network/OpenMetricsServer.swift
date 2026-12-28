@@ -855,14 +855,14 @@ public final class OpenMetricsServer: @unchecked Sendable {
         lines.append("# HELP disk_canary_latency_ms Active filesystem canary probe round-trip latency in milliseconds")
         lines.append("# TYPE disk_canary_latency_ms gauge")
         for (i, drive) in drives.enumerated() where drive.isMounted {
-            guard drive.canaryStatus != .skippedSleep else { continue }
+            guard drive.canaryStatus.hasResult else { continue }
             lines.append("disk_canary_latency_ms{\(driveLabels[i])} \(formatPromFloat(drive.canaryLatencyMs, decimals: 2))")
         }
 
         lines.append("# HELP disk_canary_ok Active filesystem canary probe health status (1 = OK, 0 = failed)")
         lines.append("# TYPE disk_canary_ok gauge")
         for (i, drive) in drives.enumerated() where drive.isMounted {
-            guard drive.canaryStatus != .skippedSleep else { continue }
+            guard drive.canaryStatus.hasResult else { continue }
             lines.append("disk_canary_ok{\(driveLabels[i])} \(drive.canaryOk ? 1 : 0)")
         }
 

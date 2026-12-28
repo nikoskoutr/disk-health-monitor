@@ -2398,6 +2398,16 @@ func runDiagnosticsAndUITests() {
 }
 
 private func testWarmMenu() {
+    let normal = makeSharedNormalSnap()
+    assertTrue(AppDelegate.diskMenuStatus(normal) == "36°C", "Keep measured menu temperature")
+    assertTrue(AppDelegate.diskMenuStatus(makeSharedDummyHtmlSnap(from: normal)) == "WARNING",
+               "Missing temperature must not mask warning severity")
+    var skipped = normal
+    skipped.canaryStatus = .skippedRotational
+    let report = HealthOutput.formatSingleStatusReport(snapshot: skipped, backup: nil, config: DiskHealthConfig())
+    assertTrue(!report.contains(skipped.canaryStatus.displayLabel + " ("),
+               "Skipped rotational canary must omit latency")
+
     func countStarts(lastPoll: TimeInterval?, busy: Bool = false) -> Int {
         var starts = 0
         for _ in 0..<20 {

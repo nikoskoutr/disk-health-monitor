@@ -38,6 +38,7 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ### v3.9 branch review
 
+- Every probe result requires an explicit canary status. Overlap and pool or protected-drive timeouts use `SKIPPED_BUSY` when enabled. These probes cannot resolve canary incidents or extend idle polling. CLI, Statistics and OpenMetrics use `CanaryStatus.hasResult` to omit unmeasured canary values. Disk selection shows severity when temperature is unavailable. See `ARCHITECTURE.md` for the status contract.
 - Recovery requires current path and APFS evidence for their respective incidents. Unresolved active incidents pause healthy-poll counting and severity updates. OpenMetrics omits both canary latency and success during sleep deferral. Regression cases cover disabled canaries and two deferred polls followed by real recovery.
 - See `docs/performance.md` for the Phase 5 profile, Build 19 readback, universal build warning and remaining release evidence.
 

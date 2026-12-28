@@ -36,7 +36,8 @@ struct ProbeSchedule {
         let eligible = !urgent && !fixed && !disks.isEmpty && disks.allSatisfy {
             $0.overallSeverity == .healthy && $0.issues.isEmpty && $0.hardwareFound && $0.isMounted &&
             !$0.identityUnresolved && !$0.isControllerUnresponsive && $0.statsValid && $0.smartValid &&
-            $0.smartFreshness == .live && $0.canaryStatus != .skippedSleep && $0.canaryStatus != .failed
+            $0.smartFreshness == .live && $0.canaryStatus != .skippedSleep &&
+            $0.canaryStatus != .skippedBusy && $0.canaryStatus != .failed
         }
         let samples = eligible ? disks.map {
             Observation(key: $0.driveKey, reads: $0.operationsRead, writes: $0.operationsWritten,
@@ -71,9 +72,7 @@ struct DriveProbeResult: Sendable {
     let canaryResult: CanaryProbeResult?
     let timedOut: Bool
     let isQuarantined: Bool
-    /// True when the prober completed inspection cleanly and intentionally skipped canary (e.g. Dark Wake, sleep, HDD, or RO mount).
-    var canaryWasSkipped: Bool = false
-    var canaryStatus: CanaryStatus = .ok
+    let canaryStatus: CanaryStatus
 }
 
 /// Decoupled bounded parallel drive prober replacing monolithic serialized polling.
@@ -226,7 +225,7 @@ final class ParallelDriveProber: @unchecked Sendable {
                     canaryResult: nil,
                     timedOut: markQuarantined,
                     isQuarantined: markQuarantined,
-                    canaryWasSkipped: true
+                    canaryStatus: target.runCanary ? .skippedBusy : .disabled
                 ))
                 continue
             }
@@ -321,7 +320,6 @@ final class ParallelDriveProber: @unchecked Sendable {
                     canaryResult: canaryRes,
                     timedOut: false,
                     isQuarantined: false,
-                    canaryWasSkipped: canaryRes == nil,
                     canaryStatus: resolvedCanaryStatus
                 ))
                 if !stored { return }
@@ -370,7 +368,7 @@ final class ParallelDriveProber: @unchecked Sendable {
                                 canaryResult: nil,
                                 timedOut: true,
                                 isQuarantined: false,
-                                canaryWasSkipped: true
+                                canaryStatus: target.runCanary ? .skippedBusy : .disabled
                             )
                         )
                         group.leave()
@@ -404,7 +402,7 @@ final class ParallelDriveProber: @unchecked Sendable {
                                 canaryResult: nil,
                                 timedOut: true,
                                 isQuarantined: false,
-                                canaryWasSkipped: true
+                                canaryStatus: target.runCanary ? .skippedBusy : .disabled
                             )
                         )
                         self.healthyExternalSemaphore.signal()
@@ -452,7 +450,7 @@ final class ParallelDriveProber: @unchecked Sendable {
                         canaryResult: nil,
                         timedOut: true,
                         isQuarantined: shouldQuarantine,
-                        canaryWasSkipped: true
+                        canaryStatus: target.runCanary ? .skippedBusy : .disabled
                     )
                 )
 

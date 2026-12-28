@@ -26,6 +26,8 @@ The compact status menu card (`DashboardMenuView`) presents fleet severity, a Se
 
 The following updates supersede the corresponding Build 19 descriptions below. The menu agent shares one live physical inventory with Phase A. Disk Arbitration invalidates menu identities and mount descriptors by generation. A warm menu open does not enqueue another evaluation. The existing timer adjusts its next firing for eligible idle polls and earlier deadlines. The standalone exporter retains fixed polling.
 
+The canary status distinguishes a completed check from a deferred one. With active checks enabled, an overlapping probe or a timeout without quarantine produces `SKIPPED_BUSY`. A sleeping device or Dark Wake produces `SKIPPED_SLEEP`. Neither supplies recovery evidence. Consumers must check `canaryStatus` before interpreting the legacy `canaryOk` and latency fields. OpenMetrics omits both canary gauges for disabled and skipped checks.
+
 Full surface scans visit candidates directly during FTS traversal. The descriptor must match the enumerated device, inode and size. Sampled scans use bounded pools. Existing monitor-level validation controls damage retention.
 
 The History section owns the lifetime of an asynchronous history request. Each request snapshots the selected range and disk set. The worker reuses series until the stored timestamp, revision or visible time window changes. Rates are evaluated independently against live snapshots. Main-thread publication requires the latest generation. Tab exit and window closure discard cached data. Live dashboard publication remains independent of chart work.

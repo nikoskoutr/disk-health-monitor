@@ -360,9 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 !bsd.isEmpty && $0.bsdName == bsd && $0.serialNumber == serial &&
                     DriveIdentity.normalizeUUID($0.mediaUUID) == DriveIdentity.normalizeUUID(d.uuid)
             }) {
-                let statusText = dSnap.hasTemperature
-                    ? "\(dSnap.temperatureCelsius)°C"
-                    : "OK"
+                let statusText = Self.diskMenuStatus(dSnap)
                 label += " [\(dSnap.overallSeverity.emoji) \(statusText)]"
             }
 
@@ -473,6 +471,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    static func diskMenuStatus(_ disk: DiskHealthSnapshot) -> String {
+        disk.hasTemperature ? "\(disk.temperatureCelsius)°C" : disk.overallSeverity.rawValue
+    }
+
     static func shouldRefreshOnOpen(lastPoll: TimeInterval?, now: TimeInterval,
                                     interval: TimeInterval, isRefreshing: Bool = false) -> Bool {
         guard !isRefreshing else { return false }
@@ -550,8 +552,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func systemWillSleep(_ note: Notification) {
-        pollTimer?.invalidate()
     /// Triggers a coalesced manual health refresh from menu UI controls.
     static func triggerManualRefresh() {
         let trigger: () -> Void = {
@@ -570,6 +570,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func systemWillSleep(_ note: Notification) {
+        pollTimer?.invalidate()
         pendingMountCanary = false
         mountDebounceWorkItem?.cancel()
         wakeWorkItem?.cancel()

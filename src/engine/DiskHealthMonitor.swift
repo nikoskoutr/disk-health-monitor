@@ -1214,7 +1214,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
                                 canaryStatus = .skippedReadOnly
                             }
                         }
-                    } else if probe.canaryWasSkipped {
+                    } else if !probe.canaryStatus.hasResult {
                         canaryOk = true
                         canaryError = probe.canaryStatus.displayLabel
                     }

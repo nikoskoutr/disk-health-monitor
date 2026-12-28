@@ -884,7 +884,7 @@ private func testSemaphoreWaitTimeoutIsolation() {
     let hungTargets = hungMounts.enumerated().map { idx, m in
         DriveProbeTarget(driveKey: "sem_hung_\(idx + 1)", mountPath: m, isInternal: false, runCanary: false)
     }
-    let queuedTarget = DriveProbeTarget(driveKey: "sem_5", mountPath: queuedMount, isInternal: false, runCanary: false)
+    let queuedTarget = DriveProbeTarget(driveKey: "sem_5", mountPath: queuedMount, isInternal: false, runCanary: true)
 
     let hungBatchDone = DispatchGroup()
     hungBatchDone.enter()
@@ -898,6 +898,7 @@ private func testSemaphoreWaitTimeoutIsolation() {
     // 5th drive times out waiting on healthyExternalSemaphore while all 4 slots are held
     let queuedRes = prober.probeAll(targets: [queuedTarget], timeoutSeconds: 0.15, telemetry: FastQueuedProvider())
     assertTrue(queuedRes["sem_5"] != nil, "5th drive timing out on semaphore wait must be present in probeAll results (never omitted)")
+    assertTrue(queuedRes["sem_5"]?.canaryStatus == .skippedBusy, "Pool timeout cannot report a passed canary")
     assertTrue(queuedRes["sem_5"]?.timedOut == true, "5th drive timing out on semaphore wait must report timedOut == true")
     assertTrue(queuedRes["sem_5"]?.isQuarantined == false, "5th drive waiting on busy pool must not be falsely quarantined")
     assertTrue(!prober.isMountQuarantined(queuedMount), "5th drive mount must remain unquarantined")
@@ -1110,6 +1111,12 @@ private func testMixedIncident() {
     )
     let deferredRes = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: [], evidence: sleepDeferEvidence, nowTs: t0 + 360.0, state: &st)
     assertTrue(deferredRes.isEmpty && st.activeIncidentsByDrive[driveA]?[IncidentCategory.surface.rawValue] != nil, "Canary incident must not resolve when canary was deferred for sleep")
+
+    var busyEvidence = sleepDeferEvidence
+    busyEvidence.canaryStatus = .skippedBusy
+    let busyRes = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: [], evidence: busyEvidence, nowTs: t0 + 361, state: &st)
+    assertTrue(busyRes.isEmpty && st.activeIncidentsByDrive[driveA]?[IncidentCategory.surface.rawValue] != nil,
+               "A busy probe provides no recovery evidence")
 
     var deferredState = DiskPersistentState()
     let pendingIssues = canaryIssues + [

@@ -3191,6 +3191,8 @@ func runHealthRulesTests() {
         assertTrue(metricsKnown.contains("disk_smart_valid{"), "OpenMetrics must keep disk_smart_valid")
         assertTrue(metricsKnown.contains("disk_smart_age_seconds{") && metricsKnown.contains("1.000"), "OpenMetrics must emit disk_smart_age_seconds when known")
 
+        assertTrue(!metricsKnown.contains("disk_canary_latency_ms{") && !metricsKnown.contains("disk_canary_ok{"),
+                   "Disabled canary must omit both gauges")
         cfgMgr.updateConfig { $0.enableActiveCanary = true }
         mock.darkWakeActive = true
         let deferred = monitor.evaluateHealthAt(nowTs: baseTs + 552, telemetryProvider: mock)

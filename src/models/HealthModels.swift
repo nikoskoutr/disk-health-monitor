@@ -67,15 +67,24 @@ enum CanaryStatus: String, Codable, Sendable, Equatable {
     case skippedRotational = "SKIPPED_ROTATIONAL"
     case skippedReadOnly = "SKIPPED_READ_ONLY"
     case skippedSleep = "SKIPPED_SLEEP"
+    case skippedBusy = "SKIPPED_BUSY"
     case ok = "OK"
     case fallbackReadDir = "FALLBACK_READDIR"
     case failed = "FAILED"
+
+    var hasResult: Bool {
+        switch self {
+        case .ok, .fallbackReadDir, .failed: return true
+        case .disabled, .skippedRotational, .skippedReadOnly, .skippedSleep, .skippedBusy: return false
+        }
+    }
 
     var displayLabel: String {
         switch self {
         case .disabled: return "Disabled"
         case .skippedRotational: return "Skipped (Rotational HDD)"
         case .skippedReadOnly: return "Skipped (Read-Only Mount)"
+        case .skippedBusy: return "Deferred (Probe Busy or Timed Out)"
         case .skippedSleep: return "Deferred (Sleep / Dark Wake)"
         case .ok: return "Passed"
         case .fallbackReadDir: return "Read-Only Fallback (readdir)"

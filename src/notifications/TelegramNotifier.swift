@@ -245,7 +245,7 @@ final class TelegramNotifier {
             canaryStr = String(format: "✅ OK (%.2f ms)", snapshot.canaryLatencyMs)
         case .fallbackReadDir:
             canaryStr = String(format: "✅ Read-Only Dir Probe (%.2f ms)", snapshot.canaryLatencyMs)
-        case .disabled, .skippedReadOnly, .skippedSleep, .skippedRotational:
+        case .disabled, .skippedReadOnly, .skippedSleep, .skippedBusy, .skippedRotational:
             canaryStr = "⚪️ \(escapeHTML(snapshot.canaryStatus.displayLabel))"
         case .failed:
             canaryStr = "❌ FAILED (\(escapeHTML(snapshot.canaryError)))"

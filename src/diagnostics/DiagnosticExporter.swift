@@ -561,7 +561,7 @@ final class DiagnosticExporter: @unchecked Sendable {
                 return String(format: "PASSED (%.2f ms)", snap.canaryLatencyMs)
             case .fallbackReadDir:
                 return String(format: "Read-Only Dir Probe (%.2f ms)", snap.canaryLatencyMs)
-            case .disabled, .skippedReadOnly, .skippedSleep, .skippedRotational:
+            case .disabled, .skippedReadOnly, .skippedSleep, .skippedBusy, .skippedRotational:
                 return esc(snap.canaryStatus.displayLabel)
             case .failed:
                 return "FAILED (\(esc(snap.canaryError)))"

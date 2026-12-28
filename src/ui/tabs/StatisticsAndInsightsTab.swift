@@ -296,7 +296,7 @@ struct StatisticsAndInsightsTab: View {
                         Text("\(disk.vendorName) \(disk.productName) (\(disk.bsdName))")
                             .font(.system(size: 12, weight: .semibold))
                         Spacer()
-                        if disk.canaryStatus == .skippedSleep {
+                        if !disk.canaryStatus.hasResult {
                             Text(disk.canaryStatus.displayLabel)
                                 .foregroundColor(.secondary)
                         } else if disk.canaryOk {
