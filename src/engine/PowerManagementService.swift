@@ -150,7 +150,11 @@ public final class PowerManagementService {
     }
 
     @discardableResult
-    public func shieldExternalDrivesBeforeSleep(deadlineUptime: TimeInterval? = nil) -> Int {
+    public func shieldExternalDrivesBeforeSleep(
+        deadlineUptime: TimeInterval? = nil,
+        candidateMountsOverride: [String]? = nil,
+        unmountHandler: ((String, TimeInterval) -> SubprocessResult)? = nil
+    ) -> Int {
         var mountCandidates: [String] = []
         var seen = Set<String>()
 
@@ -162,15 +166,21 @@ public final class PowerManagementService {
             mountCandidates.append(norm)
         }
 
-        if let multi = DiskHealthMonitor.shared.currentMultiSnapshot {
-            for d in multi.disks where !d.isInternal && d.isMounted {
-                addCandidate(d.mountPoint)
+        if let overrideMounts = candidateMountsOverride {
+            for rawPath in overrideMounts {
+                addCandidate(rawPath)
             }
-        }
-        for dev in IOKitTelemetryProvider.shared.listAllDevices(maxCount: 32) where dev.found && !dev.isInternal {
-            let bsd = cStringToSwift(dev.bsdName)
-            if !bsd.isEmpty, let mnt = IOKitTelemetryProvider.shared.findMountPoint(forBsdName: bsd) {
-                addCandidate(mnt)
+        } else {
+            if let multi = DiskHealthMonitor.shared.currentMultiSnapshot {
+                for d in multi.disks where !d.isInternal && d.isMounted {
+                    addCandidate(d.mountPoint)
+                }
+            }
+            for dev in IOKitTelemetryProvider.shared.listAllDevices(maxCount: 32) where dev.found && !dev.isInternal {
+                let bsd = cStringToSwift(dev.bsdName)
+                if !bsd.isEmpty, let mnt = IOKitTelemetryProvider.shared.findMountPoint(forBsdName: bsd) {
+                    addCandidate(mnt)
+                }
             }
         }
 
@@ -188,9 +198,16 @@ public final class PowerManagementService {
             }
             let perDriveTimeout = min(6.0, remaining)
             ConfigManager.shared.log("Pre-Sleep Shield: Safely unmounting external volume '\(mount)'...")
-            let res = OpenFileBlockerInspector.shared.unmountVolume(mountPath: mount, force: false, timeoutSeconds: perDriveTimeout)
+            let res: SubprocessResult
+            if let customUnmount = unmountHandler {
+                res = customUnmount(mount, perDriveTimeout)
+            } else {
+                res = OpenFileBlockerInspector.shared.unmountVolume(mountPath: mount, force: false, timeoutSeconds: perDriveTimeout)
+            }
             if res.exitCode == 0 {
-                DiskArbitrationMonitor.shared.recordCleanUnmount(bsdName: "", mountPoint: mount)
+                if unmountHandler == nil {
+                    DiskArbitrationMonitor.shared.recordCleanUnmount(bsdName: "", mountPoint: mount)
+                }
                 ConfigManager.shared.log("Pre-Sleep Shield: Safely unmounted '\(mount)'.")
                 unmountedCount += 1
             } else {

@@ -416,9 +416,21 @@ func runActionRuleEngineTests() {
             pwr.startPreSleepShield()
             assertTrue(pwr.isShieldRegistered, "PowerManagementService pre-sleep shield must be registered after startPreSleepShield()")
 
-            // shieldExternalDrivesBeforeSleep must safely execute without unmounting root volume
-            let unmountedCount = pwr.shieldExternalDrivesBeforeSleep()
-            assertTrue(unmountedCount >= 0, "Unmounted drive count must be non-negative")
+            // shieldExternalDrivesBeforeSleep must filter protected paths, deduplicate mounts,
+            // and never touch live host external volumes during tests
+            var attemptedMounts: [String] = []
+            let unmountedCount = pwr.shieldExternalDrivesBeforeSleep(
+                candidateMountsOverride: ["/", "/System/Volumes/Data", "/Volumes/FakeExt65A", "/Volumes/FakeExt65A/", "/Volumes/FakeExt65B"],
+                unmountHandler: { mount, _ in
+                    attemptedMounts.append(mount)
+                    return SubprocessResult(exitCode: 0, stdout: "mock unmounted \(mount)", stderr: "", timedOut: false)
+                }
+            )
+            assertTrue(unmountedCount == 2, "Expected 2 mocked external volumes unmounted, got \(unmountedCount)")
+            assertTrue(attemptedMounts == ["/Volumes/FakeExt65A", "/Volumes/FakeExt65B"], "shieldExternalDrivesBeforeSleep must reject protected paths and deduplicate external mounts, got \(attemptedMounts)")
+            if !prevSetting {
+                pwr.stopPreSleepShield()
+            }
 
             print("  [OK] Pre-Sleep External Drive Shield lifecycle, configuration persistence, and safety guards verified")
         }
