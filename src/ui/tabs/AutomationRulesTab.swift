@@ -103,8 +103,8 @@ struct AutomationRulesTab: View {
                         }
                         Divider()
                         Button("Restore Default Starter Rules") {
-                            viewModel.commitConfigAsync {
-                                $0.actionRules = ActionRule.defaultStarterRules
+                            viewModel.commitConfigAsync(syncSleepListener: true) { cfg in
+                                cfg.actionRules = ActionRule.defaultStarterRules
                             }
                         }
                     } label: {
@@ -381,12 +381,11 @@ struct AutomationRulesTab: View {
                                     get: { rule.isEnabled },
                                     set: { val in
                                         let ruleId = rule.id
-                                        viewModel.commitConfigAsync { cfg in
+                                        viewModel.commitConfigAsync(syncSleepListener: true) { cfg in
                                             if let idx = cfg.actionRules.firstIndex(where: { $0.id == ruleId }) {
                                                 cfg.actionRules[idx].isEnabled = val
                                             }
                                         }
-                                        PowerManagementService.shared.syncSleepListener(config: ConfigManager.shared.currentConfig)
                                     }
                                 ))
                                 .labelsHidden()
@@ -459,7 +458,7 @@ struct AutomationRulesTab: View {
                                             message: "This rule will be permanently removed from your configuration.",
                                             confirmButtonTitle: "Delete Rule"
                                         ) {
-                                            viewModel.commitConfigAsync { cfg in
+                                            viewModel.commitConfigAsync(syncSleepListener: true) { cfg in
                                                 cfg.actionRules.removeAll { $0.id == rule.id }
                                             }
                                         }
@@ -556,14 +555,13 @@ struct AutomationRulesTab: View {
         guard !cleaned.name.isEmpty else { return }
 
         let existingId = viewModel.editingAutomationRuleId
-        viewModel.commitConfigAsync { cfg in
+        viewModel.commitConfigAsync(syncSleepListener: true) { cfg in
             if let existingId = existingId,
                let idx = cfg.actionRules.firstIndex(where: { $0.id == existingId }) {
                 cfg.actionRules[idx] = cleaned
             } else {
                 cfg.actionRules.append(cleaned)
             }
-            PowerManagementService.shared.syncSleepListener(config: cfg)
         }
         viewModel.isEditingAutomationRule = false
         viewModel.editingAutomationRuleId = nil
@@ -573,9 +571,8 @@ struct AutomationRulesTab: View {
         var copy = preset
         copy.id = "\(preset.id)-\(UUID().uuidString.prefix(8))"
         copy.isEnabled = true
-        viewModel.commitConfigAsync { cfg in
+        viewModel.commitConfigAsync(syncSleepListener: true) { cfg in
             cfg.actionRules.append(copy)
-            PowerManagementService.shared.syncSleepListener(config: cfg)
         }
     }
 

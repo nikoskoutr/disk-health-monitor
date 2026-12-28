@@ -63,11 +63,20 @@ final class ProcessIoInspector: @unchecked Sendable {
 
     private static let exemptThrottleProcessNames: Set<String> = [
         "kernel_task", "launchd", "WindowServer", "loginwindow", "Finder", "backupd", "fsck_apfs",
-        "DiskHealthMonitor", "diskutil", "syslogd", "opendirectoryd"
+        "DiskHealthMonitor", "diskutil", "syslogd", "opendirectoryd",
+        "mds", "mds_stores", "fseventsd", "diskarbitrationd", "storagekitd", "tmutil"
     ]
 
     private let throttleLock = NSLock()
     private var throttledProcesses: [Int32: (name: String, startTimeSec: UInt64)] = [:]
+
+    private static func currentStartTimeSec(for pid: Int32) -> UInt64? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard ret == size else { return nil }
+        return info.pbi_start_tvsec
+    }
 
     /// Captures a raw snapshot of all accessible processes with disk I/O via C11 bridge (up to 2048 PIDs).
     func captureRawSamples(maxCount: Int = 2048) -> [Int32: RawSample] {
@@ -188,7 +197,7 @@ final class ProcessIoInspector: @unchecked Sendable {
             guard found > 0 else { continue }
             let blockers = Array(cList.prefix(min(Int(found), cList.count)))
 
-            if culprit.pid <= 100 || culprit.pid == selfPid {
+            guard culprit.pid > 100 && culprit.pid != selfPid else {
                 if firstSkippedReason == nil {
                     firstSkippedReason = (culprit, "Process \(culprit.processName) (PID \(culprit.pid)) is a protected system or self process")
                 }
@@ -200,14 +209,14 @@ final class ProcessIoInspector: @unchecked Sendable {
                 }
                 continue
             }
+            guard DiskIsSafeUserSpaceProcess(culprit.pid) else {
+                if firstSkippedReason == nil {
+                    firstSkippedReason = (culprit, "Throttling '\(culprit.processName)' (PID \(culprit.pid)) is prohibited (system UID or system binary)")
+                }
+                continue
+            }
 
             if isDataFirmlinkRoot {
-                guard DiskIsSafeUserSpaceProcess(culprit.pid) else {
-                    if firstSkippedReason == nil {
-                        firstSkippedReason = (culprit, "Throttling '\(culprit.processName)' (PID \(culprit.pid)) on root volume is prohibited (system UID or system binary)")
-                    }
-                    continue
-                }
                 let hasUserWritePath = blockers.contains { b in
                     let fPath = cStringToSwift(b.filePath)
                     return fPath.hasPrefix("/Users/") ||
@@ -226,7 +235,8 @@ final class ProcessIoInspector: @unchecked Sendable {
 
             // Re-verify process identity and ownership right before throttling (PID-reuse guard)
             var isZombie = false
-            let capturedStartSec = blockers.first?.startTimeSec ?? 0
+            let blockerStartSec = blockers.first?.startTimeSec ?? 0
+            let capturedStartSec = blockerStartSec > 0 ? blockerStartSec : (Self.currentStartTimeSec(for: culprit.pid) ?? 0)
             guard DiskVerifyProcessForSignal(culprit.pid, culprit.processName, true, &isZombie) else {
                 continue
             }
@@ -264,11 +274,12 @@ final class ProcessIoInspector: @unchecked Sendable {
         guard DiskVerifyProcessForSignal(pid, processName, true, &isZombie) else {
             return (false, "Process '\(processName)' (PID \(pid)) is no longer active or changed identity.")
         }
+        let capturedStartSec = Self.currentStartTimeSec(for: pid) ?? 0
         var mode: Int32 = 0
         let res = DiskThrottleProcess(pid, true, &mode)
         if res == 0 {
             throttleLock.lock()
-            throttledProcesses[pid] = (processName, 0)
+            throttledProcesses[pid] = (processName, capturedStartSec)
             throttleLock.unlock()
             let modeText = (mode == 2) ? "background I/O tier (PRIO_DARWIN_BG)" : "low CPU priority (nice +20; disk I/O tier requires sudo)"
             return (true, "Throttled \(processName) (PID \(pid)) to \(modeText).")
@@ -288,6 +299,18 @@ final class ProcessIoInspector: @unchecked Sendable {
                 throttledProcesses.removeValue(forKey: pid)
                 throttleLock.unlock()
                 return (false, "Process \(e.name) (PID \(pid)) exited.")
+            }
+            if e.startTimeSec > 0 {
+                guard let liveStartSec = Self.currentStartTimeSec(for: pid), liveStartSec == e.startTimeSec else {
+                    throttleLock.lock()
+                    throttledProcesses.removeValue(forKey: pid)
+                    throttleLock.unlock()
+                    return (false, "Process \(e.name) (PID \(pid)) changed identity (PID reused).")
+                }
+            }
+        } else {
+            guard pid > 100 && pid != getpid() && DiskIsSafeUserSpaceProcess(pid) else {
+                return (false, "Refused by safety guard: PID \(pid) is protected or not owned by current user.")
             }
         }
         var mode: Int32 = 0

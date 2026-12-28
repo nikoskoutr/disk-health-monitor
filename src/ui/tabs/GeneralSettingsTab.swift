@@ -200,64 +200,7 @@ struct GeneralSettingsTab: View {
                 }
 
                 // Per-Drive Profiles (Expected Connected, Offline Grace, Exclude)
-                if let multi = DiskHealthMonitor.shared.publishedMultiSnapshot, !multi.disks.isEmpty {
-                    SettingsCard(title: "Per-Drive Profiles & Disconnect Guard", icon: "externaldrive.badge.timemachine", iconColor: .teal) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Pin critical drives as 'Expected Connected' to alert on unexpected cable pulls or overdue unmounts.")
-                                .font(.system(size: 11))
-                                .foregroundColor(.secondary)
-                            ForEach(multi.disks) { disk in
-                                let prof = configMgr.config.driveProfiles[disk.driveKey] ?? DriveProfile()
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text("\(disk.productName) (\(disk.bsdName))")
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                        Text(disk.mountPoint.isEmpty ? disk.driveKey : disk.mountPoint)
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundColor(.secondary)
-                                    }
-                                    Spacer()
-                                    Toggle("Expected", isOn: Binding(
-                                        get: { prof.expectedConnected },
-                                        set: { val in
-                                            viewModel.updateDriveProfileAsync(driveKey: disk.driveKey) {
-                                                $0.expectedConnected = val
-                                            }
-                                        }
-                                    ))
-                                    .toggleStyle(.checkbox)
-                                    .font(.system(size: 11))
-
-                                    Toggle("Critical if Missing", isOn: Binding(
-                                        get: { prof.criticalIfMissing },
-                                        set: { val in
-                                            viewModel.updateDriveProfileAsync(driveKey: disk.driveKey) {
-                                                $0.criticalIfMissing = val
-                                            }
-                                        }
-                                    ))
-                                    .toggleStyle(.checkbox)
-                                    .font(.system(size: 11))
-                                    .disabled(!prof.expectedConnected)
-
-                                    Toggle("Exclude", isOn: Binding(
-                                        get: { prof.excluded },
-                                        set: { val in
-                                            viewModel.updateDriveProfileAsync(driveKey: disk.driveKey) {
-                                                $0.excluded = val
-                                            }
-                                        }
-                                    ))
-                                    .toggleStyle(.checkbox)
-                                    .font(.system(size: 11))
-                                }
-                                if disk.id != multi.disks.last?.id {
-                                    Divider()
-                                }
-                            }
-                        }
-                    }
-                }
+                PerDriveProfilesCard(monitor: DiskHealthMonitor.shared, configMgr: configMgr, viewModel: viewModel)
 
                 SettingsCard(title: "Permissions & System Status", icon: "checkmark.shield.fill", iconColor: .indigo) {
                     SettingsRow(
@@ -445,6 +388,73 @@ struct GeneralSettingsTab: View {
         }
         .onDisappear {
             viewModel.flushPendingTextFieldCommitsAsync()
+        }
+    }
+}
+
+private struct PerDriveProfilesCard: View {
+    @ObservedObject var monitor: DiskHealthMonitor
+    @ObservedObject var configMgr: ConfigManager
+    @ObservedObject var viewModel: SettingsViewModel
+
+    var body: some View {
+        if let multi = monitor.publishedMultiSnapshot, !multi.disks.isEmpty {
+            SettingsCard(title: "Per-Drive Profiles & Disconnect Guard", icon: "externaldrive.badge.timemachine", iconColor: .teal) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Pin critical drives as 'Expected Connected' to alert on unexpected cable pulls or overdue unmounts.")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    ForEach(multi.disks) { disk in
+                        let prof = configMgr.config.driveProfiles[disk.driveKey] ?? DriveProfile()
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("\(disk.productName) (\(disk.bsdName))")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text(disk.mountPoint.isEmpty ? disk.driveKey : disk.mountPoint)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Toggle("Expected", isOn: Binding(
+                                get: { prof.expectedConnected },
+                                set: { val in
+                                    viewModel.updateDriveProfileAsync(driveKey: disk.driveKey) {
+                                        $0.expectedConnected = val
+                                    }
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11))
+
+                            Toggle("Critical if Missing", isOn: Binding(
+                                get: { prof.criticalIfMissing },
+                                set: { val in
+                                    viewModel.updateDriveProfileAsync(driveKey: disk.driveKey) {
+                                        $0.criticalIfMissing = val
+                                    }
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11))
+                            .disabled(!prof.expectedConnected)
+
+                            Toggle("Exclude", isOn: Binding(
+                                get: { prof.excluded },
+                                set: { val in
+                                    viewModel.updateDriveProfileAsync(driveKey: disk.driveKey) {
+                                        $0.excluded = val
+                                    }
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11))
+                        }
+                        if disk.id != multi.disks.last?.id {
+                            Divider()
+                        }
+                    }
+                }
+            }
         }
     }
 }

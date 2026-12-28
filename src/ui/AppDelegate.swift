@@ -675,11 +675,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     static func formatStatusBarTitle(for multi: MultiDiskHealthSnapshot) -> String {
         if multi.disks.count > 1 {
-            var maxTemp = 0
-            for d in multi.disks where d.hasTemperature && d.temperatureCelsius > maxTemp {
-                maxTemp = d.temperatureCelsius
-            }
-            let tempStr = maxTemp > 0 ? " \(maxTemp)°C" : ""
+            let maxTemp = multi.disks.filter(\.hasTemperature).map(\.temperatureCelsius).max()
+            let tempStr = maxTemp.map { " \($0)°C" } ?? ""
             if multi.overallSeverity == .critical {
                 return " \(multi.disks.count) Disks 🚨\(tempStr)"
             } else if multi.overallSeverity == .warning {

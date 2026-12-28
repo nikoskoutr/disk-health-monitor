@@ -81,12 +81,22 @@ final class DiagnosticExporter: @unchecked Sendable {
 
     private static func adviceItemJSON(
         _ item: DriveAdvice,
+        driveKey: String,
         serial: String,
-        maskDriveKey: (String, String) -> String,
+        bsdName: String,
+        maskDriveKey: (String, String, String) -> String,
+        scrubTokens: (String) -> String,
         maskPath: (String) -> String
     ) -> [String: Any] {
+        let maskedDriveKey = maskDriveKey(driveKey, serial, bsdName)
+        let rawId: String
+        if !driveKey.isEmpty && maskedDriveKey != driveKey && item.id.contains(driveKey) {
+            rawId = item.id.replacingOccurrences(of: driveKey, with: maskedDriveKey)
+        } else {
+            rawId = item.id
+        }
         return [
-            "id": maskPath(maskDriveKey(item.id, serial)),
+            "id": maskPath(scrubTokens(rawId)),
             "priority": item.priority.rawValue,
             "priorityLabel": item.priority.displayLabel,
             "action": item.action.rawValue,
@@ -168,6 +178,13 @@ final class DiagnosticExporter: @unchecked Sendable {
         return out
     }
 
+    private static func isBsdIdentifier(_ value: String) -> Bool {
+        guard value.hasPrefix("disk"), value.count > 4 else { return false }
+        let suffix = value.dropFirst(4)
+        guard let first = suffix.first, first.isNumber else { return false }
+        return suffix.allSatisfy { $0.isNumber || $0 == "s" }
+    }
+
     func generateDiagnosticReport(snapshot: DiskHealthSnapshot? = nil, redact: Bool = false) -> [String: Any] {
         let snap = snapshot ?? DiskHealthMonitor.shared.evaluateHealth(forceCanary: true, allowNotifications: false, persistState: false)
         let multi = DiskHealthMonitor.shared.currentMultiSnapshot
@@ -176,6 +193,42 @@ final class DiagnosticExporter: @unchecked Sendable {
         let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
         let hostName = redact ? "[REDACTED_HOST]" : ProcessInfo.processInfo.hostName
 
+        // Enumerate all detected block storage devices for topology diagnostics
+        let rawDevices = IOKitTelemetryProvider.shared.listAllDevices(maxCount: 32)
+
+        let sensitiveTokens: [String] = {
+            guard redact else { return [] }
+            var tokens = Set<String>()
+            let addToken: (String?) -> Void = { raw in
+                guard let value = raw, !value.isEmpty else { return }
+                tokens.insert(value)
+            }
+            let snapshots = [snap] + (multi?.disks ?? [])
+            for d in snapshots {
+                addToken(d.serialNumber)
+                addToken(d.usbSerialNumber)
+                addToken(d.mediaUUID)
+                if !d.driveKey.isEmpty && d.driveKey != d.bsdName && !Self.isBsdIdentifier(d.driveKey) {
+                    tokens.insert(d.driveKey)
+                }
+            }
+            for d in rawDevices {
+                addToken(cStringToSwift(d.serialNumber))
+                addToken(cStringToSwift(d.usbSerialNumber))
+                addToken(cStringToSwift(d.mediaUUID))
+            }
+            return tokens.sorted { $0.count > $1.count }
+        }()
+
+        let scrubTokens: (String) -> String = { text in
+            guard redact, !text.isEmpty else { return text }
+            var out = text
+            for token in sensitiveTokens {
+                out = out.replacingOccurrences(of: token, with: "[REDACTED_SERIAL]")
+            }
+            return out
+        }
+
         let maskSerial: (String) -> String = { s in
             guard redact, !s.isEmpty else { return s }
             return "[REDACTED_SERIAL]"
@@ -183,16 +236,17 @@ final class DiagnosticExporter: @unchecked Sendable {
         let maskPath: (String) -> String = { p in
             redact ? Self.redactUserPaths(p) : p
         }
-        let maskDriveKey: (String, String) -> String = { key, serial in
+        let maskDriveKey: (String, String, String) -> String = { key, serial, bsdName in
             guard redact else { return key }
             if !serial.isEmpty && key.contains(serial) {
-                return key.replacingOccurrences(of: serial, with: "[REDACTED_SERIAL]")
+                return scrubTokens(key.replacingOccurrences(of: serial, with: "[REDACTED_SERIAL]"))
             }
-            return key
+            if !key.isEmpty && (key == bsdName || Self.isBsdIdentifier(key)) {
+                return key
+            }
+            return bsdName.isEmpty ? "[REDACTED_DRIVE]" : bsdName
         }
 
-        // Enumerate all detected block storage devices for topology diagnostics
-        let rawDevices = IOKitTelemetryProvider.shared.listAllDevices(maxCount: 32)
         var detectedDevicesList: [[String: Any]] = []
         for d in rawDevices {
             let bsd = cStringToSwift(d.bsdName)
@@ -219,10 +273,7 @@ final class DiagnosticExporter: @unchecked Sendable {
         // Capture up to the last 100 lines of health.log
         let rawLogLines = DiagnosticExporter.readLastLogLines(path: ConfigManager.shared.logFilePath, maxLines: 100)
         let recentLogLines = redact ? rawLogLines.map { line in
-            var cleaned = Self.redactUserPaths(line)
-            if !snap.serialNumber.isEmpty {
-                cleaned = cleaned.replacingOccurrences(of: snap.serialNumber, with: "[REDACTED_SERIAL]")
-            }
+            var cleaned = scrubTokens(Self.redactUserPaths(line))
             let realHost = ProcessInfo.processInfo.hostName
             if !realHost.isEmpty {
                 cleaned = cleaned.replacingOccurrences(of: realHost, with: "[REDACTED_HOST]")
@@ -304,15 +355,15 @@ final class DiagnosticExporter: @unchecked Sendable {
             ],
             "target": [
                 "volumePath": maskPath(cfg.targetVolumePath ?? "auto"),
-                "deviceQuery": cfg.targetDeviceQuery ?? "auto",
+                "deviceQuery": scrubTokens(maskPath(cfg.targetDeviceQuery ?? "auto")),
                 "targetMode": cfg.targetMode.rawValue,
                 "monitorAllDisks": cfg.monitorAllDisks,
-                "monitoredTargets": cfg.monitoredTargets.map(maskPath)
+                "monitoredTargets": cfg.monitoredTargets.map { scrubTokens(maskPath($0)) }
             ],
             "monitoredFleet": (multi?.disks ?? [snap]).map { d in
                 let dAdvice = d.advice ?? DriveAdvice.make(snapshot: d, backup: resolvedBackup, staleThresholdHours: cfg.timeMachineStaleWarningHours)
                 return [
-                    "driveKey": maskDriveKey(d.driveKey, d.serialNumber),
+                    "driveKey": maskDriveKey(d.driveKey, d.serialNumber, d.bsdName),
                     "bsdName": d.bsdName,
                     "vendorName": d.vendorName,
                     "productName": d.productName,
@@ -337,7 +388,7 @@ final class DiagnosticExporter: @unchecked Sendable {
                     "p95TemperatureCelsius": d.p95TemperatureCelsius,
                     "isControllerUnresponsive": d.isControllerUnresponsive,
                     "issuesCount": d.issues.count,
-                    "advice": dAdvice.map { Self.adviceItemJSON($0, serial: d.serialNumber, maskDriveKey: maskDriveKey, maskPath: maskPath) }
+                    "advice": dAdvice.map { Self.adviceItemJSON($0, driveKey: d.driveKey, serial: d.serialNumber, bsdName: d.bsdName, maskDriveKey: maskDriveKey, scrubTokens: scrubTokens, maskPath: maskPath) }
                 ]
             },
             "fleetIssues": fleetIssuesList,
@@ -433,7 +484,7 @@ final class DiagnosticExporter: @unchecked Sendable {
                     "severity": $0.severity.rawValue
                 ]}
             ],
-            "advice": snapAdvice.map { Self.adviceItemJSON($0, serial: snap.serialNumber, maskDriveKey: maskDriveKey, maskPath: maskPath) },
+            "advice": snapAdvice.map { Self.adviceItemJSON($0, driveKey: snap.driveKey, serial: snap.serialNumber, bsdName: snap.bsdName, maskDriveKey: maskDriveKey, scrubTokens: scrubTokens, maskPath: maskPath) },
             "baselines": baselinesSummary,
             "recentActionExecutions": recentActionsList,
             "configuration": [

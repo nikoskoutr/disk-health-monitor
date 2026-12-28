@@ -1389,15 +1389,16 @@ enum IncidentTransitionEngine {
                     !evidence.canResolve(category: inc.category, activeCodes: [code])
                 }
                 let codes = Set(inc.codes).union(pending).sorted()
-                if existing.severity != inc.severity {
+                let nextSeverity = (!pending.isEmpty && inc.severity.rank < existing.severity.rank) ? existing.severity : inc.severity
+                if existing.severity != nextSeverity {
                     let ev = IncidentEvent(
                         timestamp: nowTs,
                         category: inc.category,
                         codes: codes,
                         transition: .severityChanged,
-                        severity: inc.severity
+                        severity: nextSeverity
                     )
-                    existing.severity = inc.severity
+                    existing.severity = nextSeverity
                     existing.lastChangedAt = nowTs
                     events.append(ev)
                     appended.append(ev)

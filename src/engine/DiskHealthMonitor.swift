@@ -680,6 +680,19 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
 
         // Case 1: Fresh live SMART read from hardware.
         if hw.smartValid && !hw.smartFromCache {
+            if hw.smartReadUptimeNs > 0 && !uptimeNsOverridden {
+                engineLock.lock()
+                let wakeInvalidated = lastWakeUptimeNs > 0 && hw.smartReadUptimeNs < lastWakeUptimeNs
+                if wakeInvalidated {
+                    Self.clearSmartPayloadFields(&hw)
+                    if let originKey {
+                        lastLiveSmartOrigins.removeValue(forKey: originKey)
+                    }
+                    engineLock.unlock()
+                    return (.unavailable, nil)
+                }
+                engineLock.unlock()
+            }
             let ageSeconds: Double?
             let acquiredUptimeNs: UInt64
             let acquiredAtTs: TimeInterval
@@ -829,7 +842,7 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
         }
         engineLock.unlock()
 
-        guard prevSnap != nil || origin.temperatureCelsius > 0 else {
+        guard prevSnap != nil || origin.temperatureValid else {
             return (.unavailable, nil)
         }
 
@@ -1192,9 +1205,15 @@ final class DiskHealthMonitor: ObservableObject, @unchecked Sendable {
             var canaryStatus: CanaryStatus = effDriveCfg.enableActiveCanary ? .skippedReadOnly : .disabled
             if isQuarantined {
                 canaryOk = false
-                canaryLatencyMs = 3000.0
-                canaryError = probe?.canaryResult?.error ?? "CONTROLLER_UNRESPONSIVE_CIRCUIT_OPEN"
-                canaryStatus = .failed
+                if effDriveCfg.enableActiveCanary {
+                    canaryLatencyMs = 3000.0
+                    canaryError = probe?.canaryResult?.error ?? "CONTROLLER_UNRESPONSIVE_CIRCUIT_OPEN"
+                    canaryStatus = .failed
+                } else {
+                    canaryLatencyMs = 0.0
+                    canaryError = "Canary disabled"
+                    canaryStatus = .disabled
+                }
             } else if fsMetrics.isMounted && effDriveCfg.enableActiveCanary {
                 if isSystemSleeping {
                     canaryOk = true

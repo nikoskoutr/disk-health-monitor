@@ -2886,4 +2886,32 @@ private func testMenuSummary() {
                "Menu rows must order Critical then Warning then Healthy")
     assertTrue(DashboardMenuView.visibleRowCount(for: ordered32.count) == 5,
                "Menu initial view must cap visible rows at 5")
+
+    // Multi-disk status bar title must preserve valid 0°C
+    let zeroFleet = MultiDiskHealthSnapshot(
+        timestamp: normal.timestamp, formattedTime: "", formattedShortTime: "12:00:00",
+        overallSeverity: .healthy, worstHealthScore: 100, averageHealthScore: 100,
+        totalIssuesCount: 0, disks: [validZero, missingTemp]
+    )
+    assertTrue(AppDelegate.formatStatusBarTitle(for: zeroFleet).contains("0°C"),
+               "Multi-disk status bar title must preserve valid 0°C")
+
+    // Over-arity inline multi-arg flag must exit 64 instead of falling through
+    switch CLIFlagSpec.parse(args: ["disk-health", "--snooze=disk1,CODE,4h,extra"]) {
+    case .success:
+        assertTrue(false, "Over-arity inline --snooze must fail with exit 64")
+    case .failure(let err):
+        assertTrue(err.exitCode == 64, "Over-arity inline --snooze must return exit 64")
+    }
+
+    // 1-day HealthComparison must not match two points both inside the last hour
+    let baseNow = 1_800_000_000.0
+    let p1 = TelemetryHistoryPoint(timestamp: baseNow - 1800, overallSeverity: .healthy, healthScore: 100,
+                                   temperatureCelsius: 30, freeBytes: 0, usedPercent: 0, totalTerabytesWritten: 0,
+                                   avgReadLatencyMs: 0, avgWriteLatencyMs: 0, smartFreshness: .live, temperatureValid: true)
+    let p2 = TelemetryHistoryPoint(timestamp: baseNow - 60, overallSeverity: .healthy, healthScore: 100,
+                                   temperatureCelsius: 35, freeBytes: 0, usedPercent: 0, totalTerabytesWritten: 0,
+                                   avgReadLatencyMs: 0, avgWriteLatencyMs: 0, smartFreshness: .live, temperatureValid: true)
+    assertTrue(HealthComparison.make(points: [p1, p2], now: baseNow, days: 1) == nil,
+               "1-day comparison must not match two readings both inside the final hour")
 }

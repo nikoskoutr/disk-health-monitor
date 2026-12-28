@@ -1118,6 +1118,15 @@ private func testMixedIncident() {
     assertTrue(busyRes.isEmpty && st.activeIncidentsByDrive[driveA]?[IncidentCategory.surface.rawValue] != nil,
                "A busy probe provides no recovery evidence")
 
+    // Unresolved critical code in pending must prevent severity downgrade when a warning fires in the same category
+    var downgradeState = st
+    let warnSurface = DriveIncident.group(driveKey: driveA, issues: [
+        HealthIssue(code: "VOLUME_READONLY", severity: .warning, title: "Read-only", detail: "")
+    ])
+    let downgradeRes = IncidentTransitionEngine.applyPoll(driveKey: driveA, incidents: warnSurface, evidence: busyEvidence, nowTs: t0 + 362, state: &downgradeState)
+    assertTrue(downgradeRes.isEmpty && downgradeState.activeIncidentsByDrive[driveA]?[IncidentCategory.surface.rawValue]?.severity == .critical,
+               "Unresolved critical code in pending must prevent severity downgrade")
+
     var deferredState = DiskPersistentState()
     let pendingIssues = canaryIssues + [
         HealthIssue(code: "REQUIRED_PATH_MISSING", severity: .critical, title: "Missing", detail: ""),

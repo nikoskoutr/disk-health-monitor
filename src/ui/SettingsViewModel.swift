@@ -190,6 +190,7 @@ final class SettingsViewModel: ObservableObject {
     private var snapshotRequestGen: Int = 0
     private var blockerRequestGen: Int = 0
     private var processIoRequestGen: Int = 0
+    private var preserveUnmountSuccessBannerOnce: Bool = false
     private let configCommitQueue = DispatchQueue(label: "io.github.disk-health-monitor.settings-commit", qos: .userInitiated)
     private enum Edit: CaseIterable { case slider, chatID, script, subpaths, token, webhook, metricsToken }
     private let debounceLock = NSLock()
@@ -275,30 +276,65 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    init() {
-        applyConfigFieldsOnMain()
+    private struct EditableConfigSnapshot {
+        let botToken: String
+        let webhookUrl: String
+        let telegramChatIdText: String
+        let alertScriptPathText: String
+        let metricsServerEnabled: Bool
+        let metricsServerPortString: String
+        let metricsServerBindAddress: String
+        let metricsServerAuthToken: String
+        let metricsServerRunning: Bool
+        let metricsServerError: String?
+        let requiredSubpathsText: String
+        let keychainState: KeychainIntegrationState
+
+        static func capture() -> EditableConfigSnapshot {
+            let cfg = ConfigManager.shared.currentConfig
+            return EditableConfigSnapshot(
+                botToken: ConfigManager.shared.resolvedTelegramBotToken,
+                webhookUrl: ConfigManager.shared.resolvedWebhookUrl,
+                telegramChatIdText: cfg.telegramChatId.isEmpty ? ConfigManager.shared.resolvedTelegramChatId : cfg.telegramChatId,
+                alertScriptPathText: cfg.alertScriptPath,
+                metricsServerEnabled: cfg.metricsServerEnabled,
+                metricsServerPortString: String(cfg.metricsServerPort),
+                metricsServerBindAddress: cfg.metricsServerBindAddress,
+                metricsServerAuthToken: ConfigManager.shared.resolvedMetricsServerAuthToken,
+                metricsServerRunning: OpenMetricsServer.shared.running,
+                metricsServerError: OpenMetricsServer.shared.lastStartError,
+                requiredSubpathsText: cfg.requiredSubpaths.joined(separator: ", "),
+                keychainState: SecretStore.shared.keychainState
+            )
+        }
     }
 
-    private func applyConfigFieldsOnMain() {
-        let cfg = ConfigManager.shared.currentConfig
-        self.botToken = ConfigManager.shared.resolvedTelegramBotToken
-        self.webhookUrl = ConfigManager.shared.resolvedWebhookUrl
-        self.telegramChatIdText = cfg.telegramChatId.isEmpty ? ConfigManager.shared.resolvedTelegramChatId : cfg.telegramChatId
-        self.alertScriptPathText = cfg.alertScriptPath
-        self.metricsServerEnabled = cfg.metricsServerEnabled
-        self.metricsServerPortString = String(cfg.metricsServerPort)
-        self.metricsServerBindAddress = cfg.metricsServerBindAddress
-        self.metricsServerAuthToken = ConfigManager.shared.resolvedMetricsServerAuthToken
-        self.metricsServerRunning = OpenMetricsServer.shared.running
-        self.metricsServerError = OpenMetricsServer.shared.lastStartError
-        self.requiredSubpathsText = cfg.requiredSubpaths.joined(separator: ", ")
-        self.keychainState = SecretStore.shared.keychainState
+    init() {
+        applyConfigFieldsOnMain(EditableConfigSnapshot.capture())
+    }
+
+    private func applyConfigFieldsOnMain(_ snapshot: EditableConfigSnapshot) {
+        self.botToken = snapshot.botToken
+        self.webhookUrl = snapshot.webhookUrl
+        self.telegramChatIdText = snapshot.telegramChatIdText
+        self.alertScriptPathText = snapshot.alertScriptPathText
+        self.metricsServerEnabled = snapshot.metricsServerEnabled
+        self.metricsServerPortString = snapshot.metricsServerPortString
+        self.metricsServerBindAddress = snapshot.metricsServerBindAddress
+        self.metricsServerAuthToken = snapshot.metricsServerAuthToken
+        self.metricsServerRunning = snapshot.metricsServerRunning
+        self.metricsServerError = snapshot.metricsServerError
+        self.requiredSubpathsText = snapshot.requiredSubpathsText
+        self.keychainState = snapshot.keychainState
     }
 
     /// Dispatches a configuration mutation off the main thread onto the serialized commit queue.
-    func commitConfigAsync(_ updater: @escaping (inout DiskHealthConfig) -> Void) {
+    func commitConfigAsync(syncSleepListener: Bool = false, _ updater: @escaping (inout DiskHealthConfig) -> Void) {
         configCommitQueue.async {
             ConfigManager.shared.updateConfig(updater)
+            if syncSleepListener {
+                PowerManagementService.shared.syncSleepListener(config: ConfigManager.shared.currentConfig)
+            }
         }
     }
 
@@ -503,6 +539,7 @@ final class SettingsViewModel: ObservableObject {
         throttleStatusMessage = nil
         isEditingAutomationRule = false
         editingAutomationRuleId = nil
+        preserveUnmountSuccessBannerOnce = false
         resetDriveInspections()
     }
 
@@ -511,7 +548,11 @@ final class SettingsViewModel: ObservableObject {
         snapshotRequestGen += 1
         isLoadingBlockers = false
         isLoadingSnapshots = false
-        unmountStatusMessage = nil
+        if preserveUnmountSuccessBannerOnce {
+            preserveUnmountSuccessBannerOnce = false
+        } else {
+            unmountStatusMessage = nil
+        }
         snapshotThinningStatus = nil
         openFileBlockers = []
         inspectingBlockerTarget = nil
@@ -523,8 +564,9 @@ final class SettingsViewModel: ObservableObject {
     /// Synchronizes editable text fields after any queued async config commits finish on `configCommitQueue`.
     func syncEditableFieldsFromConfig() {
         configCommitQueue.async { [weak self] in
+            let snapshot = EditableConfigSnapshot.capture()
             DispatchQueue.main.async {
-                self?.applyConfigFieldsOnMain()
+                self?.applyConfigFieldsOnMain(snapshot)
             }
         }
     }
@@ -871,10 +913,16 @@ final class SettingsViewModel: ObservableObject {
             diagnosticsStatusMsg = "Selected drive is not eligible for volume verification."
             return
         }
+        let targetMount = disk.mountPoint
+        let driveKey = disk.driveKey
         isVerifyingVolumeInSettings = true
         diagnosticsStatusMsg = "Running diskutil verifyVolume on active target..."
         DispatchQueue.global(qos: .userInitiated).async {
-            DiskHealthMonitor.shared.runVolumeVerification(sendTelegram: false) { _, summary in
+            DiskHealthMonitor.shared.runVolumeVerification(
+                targetMountOverride: targetMount,
+                driveKeyOverride: driveKey,
+                sendTelegram: false
+            ) { _, summary in
                 DispatchQueue.main.async {
                     self.isVerifyingVolumeInSettings = false
                     self.diagnosticsStatusMsg = "Volume Verification: \(summary)"
@@ -988,10 +1036,11 @@ final class SettingsViewModel: ObservableObject {
                     }
                     PowerManagementService.shared.syncSleepListener(config: cfg)
                 }
+                let snapshot = ok ? EditableConfigSnapshot.capture() : nil
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    if ok {
-                        self.applyConfigFieldsOnMain()
+                    if let snapshot {
+                        self.applyConfigFieldsOnMain(snapshot)
                         self.configStatusMsg = "Imported configuration from \(url.lastPathComponent)"
                     } else {
                         self.configStatusMsg = "Failed to decode configuration file."
@@ -1191,9 +1240,6 @@ final class SettingsViewModel: ObservableObject {
         unmountStatusMessage = force ? "Force unmounting '\(norm)'..." : "Unmounting '\(norm)'..."
         DispatchQueue.global(qos: .userInitiated).async {
             let res = OpenFileBlockerInspector.shared.unmountVolume(mountPath: norm, force: force)
-            if res.isSuccess {
-                _ = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: true)
-            }
             DispatchQueue.main.async {
                 self.isUnmountingVolume = false
                 guard self.blockerRequestGen == gen else { return }
@@ -1204,6 +1250,13 @@ final class SettingsViewModel: ObservableObject {
                 self.unmountStatusIsError = !res.isSuccess
                 if res.isSuccess {
                     self.openFileBlockers = []
+                    self.preserveUnmountSuccessBannerOnce = true
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        _ = DiskHealthMonitor.shared.evaluateAllMonitoredDisks(forceCanary: true)
+                        DispatchQueue.main.async {
+                            self.preserveUnmountSuccessBannerOnce = false
+                        }
+                    }
                 } else {
                     self.inspectOpenFileBlockers(mountPath: norm, driveKey: resolvedKey)
                 }
@@ -1274,6 +1327,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         if let section { viewModel.section = section }
         SettingsWindowController.sharedVM.refreshDiskList()
         SettingsWindowController.sharedVM.checkLaunchAgent()
+        SettingsWindowController.sharedVM.flushPendingTextFieldCommitsAsync()
         SettingsWindowController.sharedVM.syncEditableFieldsFromConfig()
         let window = ensureWindowCreated()
         NSApp.activate(ignoringOtherApps: true)

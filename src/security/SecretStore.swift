@@ -275,12 +275,13 @@ final class SecretStore: @unchecked Sendable {
                     _ = saveFallbackSecrets(secrets)
                 }
                 return true
+            } else if status == errSecInteractionNotAllowed {
+                _isKeychainLockedWarning = true
+                _keychainState = .keychainLockedOrUnverified
+                return false
             } else {
                 // Fail closed in Keychain-only mode: never leak plaintext into .secrets.json while optIn == true
                 _ = handleKeychainFailureStatusLocked(status)
-                if status == errSecInteractionNotAllowed {
-                    _isKeychainLockedWarning = true
-                }
                 return false
             }
         }
@@ -530,10 +531,20 @@ final class SecretStore: @unchecked Sendable {
         }
         lock.unlock()
 
+        var keychainOk = true
         if (allowInteractiveKeychain || optIn) && optIn && !customOverride && simulated == nil {
-            _ = deleteSecretFromKeychainRaw(key: key)
+            let status = deleteSecretFromKeychainRaw(key: key, allowInteractive: allowInteractiveKeychain)
+            if status != errSecSuccess && status != errSecItemNotFound {
+                keychainOk = false
+                if status == errSecInteractionNotAllowed {
+                    lock.lock()
+                    _isKeychainLockedWarning = true
+                    _keychainState = .keychainLockedOrUnverified
+                    lock.unlock()
+                }
+            }
         }
-        return localOk
+        return localOk && keychainOk
     }
 
     // MARK: - Private Keychain Helpers
@@ -592,14 +603,18 @@ final class SecretStore: @unchecked Sendable {
         }
     }
 
-    private func deleteSecretFromKeychainRaw(key: String) -> Bool {
-        let query: [String: Any] = [
+    private func deleteSecretFromKeychainRaw(key: String, allowInteractive: Bool = false) -> OSStatus {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: key
         ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        if !allowInteractive {
+            let ctx = LAContext()
+            ctx.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = ctx
+        }
+        return SecItemDelete(query as CFDictionary)
     }
 
     private func loadFallbackSecrets(forMutation: Bool) -> [String: String]? {

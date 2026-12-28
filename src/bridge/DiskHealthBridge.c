@@ -1392,16 +1392,6 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
                 (void)tryRestoreFreshSmartFromCache(entryId, kSmartFallbackMaxAgeNs, outMetrics);
             }
 
-            // Apple Silicon Die Thermal Fallback: populate only when SMART temperature is absent
-            if (outMetrics->isInternal && !isVirtualDiskDevice(outMetrics) && !outMetrics->temperatureValid) {
-                int32_t dieTemp = DiskReadAppleSiliconStorageDieTemperature();
-                if (dieTemp > 0) {
-                    outMetrics->temperatureCelsius = dieTemp;
-                    outMetrics->temperatureKelvin = dieTemp + 273;
-                    outMetrics->temperatureValid = true;
-                }
-            }
-
             if (!outMetrics->smartValid) {
                 if (outMetrics->protocolType[0] == '\0') {
                     strlcpy(outMetrics->protocolType, "SCSI/Block", sizeof(outMetrics->protocolType));
@@ -1410,10 +1400,21 @@ static void populateMetricsFromBlockStorageDeviceEx(io_service_t service, DiskHa
                 outMetrics->smartFromCache = false;
                 outMetrics->smartReadUptimeNs = 0;
                 outMetrics->smartSampleAgeNs = 0;
+                outMetrics->ataThresholdExceeded = false;
             }
         }
     } else if (!freshSmartHit && outMetrics->protocolType[0] == '\0') {
         strlcpy(outMetrics->protocolType, "Virtual/Block", sizeof(outMetrics->protocolType));
+    }
+
+    // Apple Silicon Die Thermal Fallback: populate only when SMART temperature is absent
+    if (outMetrics->isInternal && !isVirtualDiskDevice(outMetrics) && !outMetrics->temperatureValid) {
+        int32_t dieTemp = DiskReadAppleSiliconStorageDieTemperature();
+        if (dieTemp > 0) {
+            outMetrics->temperatureCelsius = dieTemp;
+            outMetrics->temperatureKelvin = dieTemp + 273;
+            outMetrics->temperatureValid = true;
+        }
     }
 }
 

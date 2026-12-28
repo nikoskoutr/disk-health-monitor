@@ -317,7 +317,9 @@ extension TelemetryHistoryPoint {
             totalTBW = older.totalTerabytesWritten
             pctUsed = older.percentageUsed
         } else {
-            smartFresh = newer.smartFreshness
+            smartFresh = (!newer.isTemperatureEligible && older.isTemperatureEligible)
+                ? older.smartFreshness
+                : newer.smartFreshness
             totalTBW = newer.totalTerabytesWritten
             pctUsed = newer.percentageUsed
         }
@@ -522,9 +524,10 @@ struct HealthComparison: Equatable, Sendable {
         let start = now - Double(days) * 86400
         var first: (time: TimeInterval, value: Int)?
         var last: (time: TimeInterval, value: Int)?
+        let firstWindowEnd = min(start + 86400, now - 3600)
         for point in points where point.timestamp >= start && point.timestamp <= now {
             guard let time = point.eligibleTemperatureTime, time >= start else { continue }
-            if time < start + 86400, time < (first?.time ?? .infinity) {
+            if time < firstWindowEnd, time < (first?.time ?? .infinity) {
                 first = (time, point.temperatureCelsius)
             }
             if time >= now - 3600, time > (last?.time ?? -.infinity) {
@@ -643,6 +646,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
     }
 
     private var archiveHourlyByDriveKey: [String: [TelemetryHistoryPoint]] = [:]
+    private var archiveClearGeneration: UInt64 = 0
     private var forecastCacheByDriveKey: [String: (lastPointTs: TimeInterval, metrics: RollingForecastMetrics)] = [:]
     private var lastPruneAttemptByKey: [String: TimeInterval] = [:]
     private var customFilePath: String?
@@ -774,14 +778,16 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             for key in keys {
                 self.lock.lock()
                 let alreadyLoaded = (self.archiveHourlyByDriveKey[key] != nil)
+                let startGen = self.archiveClearGeneration
                 self.lock.unlock()
                 if !alreadyLoaded {
                     let sanitizedKey = self.sanitizeArchiveKey(key)
                     let filePath = "\(self.archiveDirectoryPath)/\(sanitizedKey).jsonl"
                     let buckets = self.parseArchiveBucketsFromDisk(filePath: filePath, nowTs: nowTs)
                     self.lock.lock()
-                    if self.archiveHourlyByDriveKey[key] == nil {
+                    if self.archiveHourlyByDriveKey[key] == nil && self.archiveClearGeneration == startGen {
                         self.archiveHourlyByDriveKey[key] = buckets
+                        self.forecastCacheByDriveKey.removeValue(forKey: key)
                     }
                     self.lock.unlock()
                 }
@@ -987,7 +993,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
         let rolling30d = computeOlsSlope(windowSeconds: 30 * 86400)
 
         // Percentiles: p95 of valid non-negative write latency and positive operating temperature
-        let writeLatencies = series.map(\.avgWriteLatencyMs).filter { $0.isFinite && $0 >= 0 }.sorted()
+        let writeLatencies = series.filter { $0.isWriteLatencyEligible }.map(\.avgWriteLatencyMs).sorted()
         let p95Lat: Double = {
             guard !writeLatencies.isEmpty else {
                 return (snapshot.avgWriteLatencyMs.isFinite && snapshot.avgWriteLatencyMs >= 0) ? snapshot.avgWriteLatencyMs : 0.0
@@ -996,9 +1002,9 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             return writeLatencies[idx]
         }()
 
-        let temps = series.map(\.temperatureCelsius).filter { $0 > 0 }.sorted()
+        let temps = series.filter { $0.isTemperatureEligible }.map(\.temperatureCelsius).sorted()
         let p95Tmp: Int = {
-            guard !temps.isEmpty else { return snapshot.temperatureCelsius }
+            guard !temps.isEmpty else { return snapshot.temperatureValid ? snapshot.temperatureCelsius : 0 }
             let idx = min(temps.count - 1, Int(Double(temps.count - 1) * 0.95))
             return temps[idx]
         }()
@@ -1235,6 +1241,7 @@ final class TelemetryHistoryStore: @unchecked Sendable {
             NotificationCenter.default.post(name: Self.didClear, object: self)
         }
         revisions.removeAll()
+        archiveClearGeneration &+= 1
         container = TelemetryHistoryContainer()
         archiveHourlyByDriveKey.removeAll()
         forecastCacheByDriveKey.removeAll()

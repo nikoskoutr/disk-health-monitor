@@ -877,11 +877,17 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
             if SecretStore.shared.setSecret(self.persistedConfig.telegramBotToken, forKey: "telegramBotToken", allowInteractiveKeychain: false) {
                 self.dotEnvTelegramToken = nil
                 self.persistedConfig.telegramBotToken = "REDACTED_IN_KEYCHAIN"
+            } else {
+                fputs("ConfigManager: updateConfig failed to store telegramBotToken in SecretStore; preserving redacted placeholder\n", stderr)
+                self.persistedConfig.telegramBotToken = "REDACTED_IN_KEYCHAIN"
             }
         }
         if ConfigManager.isRealSecretToken(self.persistedConfig.webhookUrl) {
             if SecretStore.shared.setSecret(self.persistedConfig.webhookUrl, forKey: "webhookUrl", allowInteractiveKeychain: false) {
                 self.dotEnvWebhookUrl = nil
+                self.persistedConfig.webhookUrl = "REDACTED_IN_KEYCHAIN"
+            } else {
+                fputs("ConfigManager: updateConfig failed to store webhookUrl in SecretStore; preserving redacted placeholder\n", stderr)
                 self.persistedConfig.webhookUrl = "REDACTED_IN_KEYCHAIN"
             }
         }
@@ -912,18 +918,20 @@ final class ConfigManager: ObservableObject, @unchecked Sendable {
         var sanitized = cfg
         if !sanitized.telegramBotToken.isEmpty {
             if ConfigManager.isRealSecretToken(sanitized.telegramBotToken) {
-                if SecretStore.shared.setSecret(sanitized.telegramBotToken, forKey: "telegramBotToken", allowInteractiveKeychain: false) {
-                    sanitized.telegramBotToken = "REDACTED_IN_KEYCHAIN"
+                if !SecretStore.shared.setSecret(sanitized.telegramBotToken, forKey: "telegramBotToken", allowInteractiveKeychain: false) {
+                    fputs("ConfigManager: saveSanitizedConfigFile failed to store telegramBotToken in SecretStore; preserving redacted placeholder\n", stderr)
                 }
+                sanitized.telegramBotToken = "REDACTED_IN_KEYCHAIN"
             } else {
                 sanitized.telegramBotToken = "REDACTED_IN_KEYCHAIN"
             }
         }
         if !sanitized.webhookUrl.isEmpty {
             if ConfigManager.isRealSecretToken(sanitized.webhookUrl) {
-                if SecretStore.shared.setSecret(sanitized.webhookUrl, forKey: "webhookUrl", allowInteractiveKeychain: false) {
-                    sanitized.webhookUrl = "REDACTED_IN_KEYCHAIN"
+                if !SecretStore.shared.setSecret(sanitized.webhookUrl, forKey: "webhookUrl", allowInteractiveKeychain: false) {
+                    fputs("ConfigManager: saveSanitizedConfigFile failed to store webhookUrl in SecretStore; preserving redacted placeholder\n", stderr)
                 }
+                sanitized.webhookUrl = "REDACTED_IN_KEYCHAIN"
             } else {
                 sanitized.webhookUrl = "REDACTED_IN_KEYCHAIN"
             }

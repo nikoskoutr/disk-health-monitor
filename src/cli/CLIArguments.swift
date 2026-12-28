@@ -177,6 +177,12 @@ enum CLIFlagSpec {
                         exitCode: 64
                     ))
                 }
+                if collected.count > range.upperBound {
+                    return .failure(CLIParseError(
+                        message: "Error: Option '\(flagName)' accepts at most \(range.upperBound) argument(s), got \(collected.count).\n",
+                        exitCode: 64
+                    ))
+                }
                 parsed.extraArgs[flagName] = collected
                 if let first = collected.first {
                     parsed.values[flagName] = first
