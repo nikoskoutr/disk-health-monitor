@@ -17,7 +17,6 @@ struct DashboardMenuView: View {
     @ObservedObject var monitor: DiskHealthMonitor
     @ObservedObject var configMgr: ConfigManager = ConfigManager.shared
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static let maxInitialVisibleRows = 5
     static let emptyMessage = "No monitored drives"
@@ -27,6 +26,10 @@ struct DashboardMenuView: View {
     static func orderedDisks(for fleet: MultiDiskHealthSnapshot?) -> [DiskHealthSnapshot] {
         guard let fleet else { return [] }
         return OverviewTab.orderedDisks(fleet)
+    }
+
+    static func monitoringBadge(for disk: DiskHealthSnapshot) -> String? {
+        OverviewTab.isOffline(disk) ? nil : "Monitored"
     }
 
     static func visibleRowCount(for diskCount: Int) -> Int {
@@ -77,13 +80,6 @@ struct DashboardMenuView: View {
             if let multi { return Self.orderedDisks(for: multi) }
             if let single = monitor.publishedSnapshot { return [single] }
             return []
-        }()
-        let selectedKey: String = {
-            if !monitor.selectedDashboardDriveKey.isEmpty,
-               disks.contains(where: { $0.driveKey == monitor.selectedDashboardDriveKey }) {
-                return monitor.selectedDashboardDriveKey
-            }
-            return disks.first?.driveKey ?? ""
         }()
 
         VStack(alignment: .leading, spacing: 10) {
@@ -170,21 +166,16 @@ struct DashboardMenuView: View {
                 let visibleRows = Self.visibleRowCount(for: disks.count)
                 let listHeight = CGFloat(visibleRows) * Self.approxRowHeight + CGFloat(max(0, visibleRows - 1)) * Self.rowSpacing + 4
 
-                ScrollViewReader { proxy in
-                    ScrollView(.vertical, showsIndicators: disks.count > Self.maxInitialVisibleRows) {
-                        LazyVStack(alignment: .leading, spacing: Self.rowSpacing) {
-                            ForEach(disks) { disk in
-                                driveRow(disk, isSelected: disk.driveKey == selectedKey)
-                                    .id(disk.driveKey)
-                            }
+                ScrollView(.vertical, showsIndicators: disks.count > Self.maxInitialVisibleRows) {
+                    LazyVStack(alignment: .leading, spacing: Self.rowSpacing) {
+                        ForEach(disks) { disk in
+                            driveRow(disk)
+                                .id(disk.driveKey)
                         }
-                        .padding(.vertical, 1)
                     }
-                    .frame(height: listHeight)
-                    .task(id: selectedKey) {
-                        scrollToSelected(proxy, key: selectedKey)
-                    }
+                    .padding(.vertical, 1)
                 }
+                .frame(height: listHeight)
 
                 if disks.count > Self.maxInitialVisibleRows {
                     Text("Showing \(Self.maxInitialVisibleRows) of \(disks.count) drives · Scroll for more")
@@ -231,18 +222,8 @@ struct DashboardMenuView: View {
         .frame(width: 385)
     }
 
-    private func scrollToSelected(_ proxy: ScrollViewProxy, key: String) {
-        guard !key.isEmpty else { return }
-        if reduceMotion {
-            proxy.scrollTo(key, anchor: .center)
-        } else {
-            withAnimation(.easeInOut(duration: 0.15)) {
-                proxy.scrollTo(key, anchor: .center)
-            }
-        }
-    }
-
-    private func driveRow(_ disk: DiskHealthSnapshot, isSelected: Bool) -> some View {
+    private func driveRow(_ disk: DiskHealthSnapshot) -> some View {
+        let badge = Self.monitoringBadge(for: disk)
         let offline = OverviewTab.isOffline(disk)
         let summary = Self.rowSummary(for: disk)
         let sevText = Self.severityDisplayText(disk.overallSeverity)
@@ -261,13 +242,13 @@ struct DashboardMenuView: View {
                         .accessibilityHidden(true)
 
                     Text(disk.displayLabel)
-                        .font(.system(size: 12, weight: isSelected ? .bold : .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    if isSelected {
-                        Text("Selected")
+                    if let badge {
+                        Text(badge)
                             .font(.system(size: 9, weight: .bold))
                             .foregroundColor(.accentColor)
                             .padding(.horizontal, 5)
@@ -304,11 +285,11 @@ struct DashboardMenuView: View {
             .frame(maxWidth: .infinity, minHeight: Self.approxRowHeight, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(colorSchemeContrast == .increased ? 0.20 : 0.11) : Color.primary.opacity(0.05))
+                    .fill(Color.primary.opacity(0.05))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(isSelected ? Color.accentColor : Color.primary.opacity(borderOpacity), lineWidth: isSelected ? 1.5 : 1)
+                    .stroke(Color.primary.opacity(borderOpacity), lineWidth: 1)
             )
             .contentShape(Rectangle())
         }
@@ -316,9 +297,8 @@ struct DashboardMenuView: View {
         .disabled(offline)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(disk.displayLabel)
-        .accessibilityValue(summary)
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
-        .accessibilityHint(offline ? "Reconnect this drive to open Health." : "Selects this drive and opens Health.")
+        .accessibilityValue(badge.map { "\($0) · \(summary)" } ?? summary)
+        .accessibilityHint(offline ? "Reconnect this drive to open Health." : "Opens Health for this drive.")
     }
 
     private struct CompactRowButtonStyle: ButtonStyle {

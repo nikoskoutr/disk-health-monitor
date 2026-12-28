@@ -2,11 +2,15 @@
 > # CRITICAL AGENT DIRECTIVE: ALWAYS KEEP THIS DOCUMENT UP TO DATE
 > Every AI agent or developer modifying this repository MUST synchronize and update this document (`AGENTS.md`) immediately upon completing any code, architecture, configuration, or documentation changes. Never leave this file stale.
 
-# AGENTS.md — Universal Disk Health Monitor (`v4.0.1` Build `23`)
+# AGENTS.md — Universal Disk Health Monitor (`v4.0.2` Build `24`)
 
 Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero fluff.
 
 ---
+
+### v4.0.2 (Build 24) patch release
+
+- Menu rows show Monitored for every connected drive. Opening Health does not change monitoring targets.
 
 ### v4.0.1 (Build 23) patch release
 
@@ -18,7 +22,7 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ### v4.0 work in progress — Phase 5
 
-- `DashboardMenuView` renders the compact menu card (title, fleet severity, Settings button, scrollable per-drive rows capped at 5 initially visible, last checked time, Refresh, and Diagnostics). Clicking a connected row selects the drive and opens Health (`.smart`); confirmed offline rows stay readable and disabled with reconnection guidance.
+- `DashboardMenuView` renders the compact menu card (title, fleet severity, Settings button, scrollable per-drive rows capped at 5 initially visible, last checked time, Refresh, and Diagnostics). Connected rows show Monitored equally in the menu and VoiceOver. No selection highlight or automatic scrolling follows the dashboard drive. Clicking a connected row leaves monitoring targets unchanged and opens that drive in Health (`.smart`); confirmed offline rows stay readable and disabled with reconnection guidance.
 - `DashboardMenuView.rowSummary(for:)` is shared by visible rows and VoiceOver accessibility values: conveys severity text without relying on color, distinguishes valid `0°C` from unavailable temperature, separates `SMART live` / `SMART cached` / `SMART unavailable`, and summarizes multi-alert counts.
 - `SettingsComponents` and `SettingsView` adapt borders/pills for increased contrast, preserve reduced-motion scroll behavior, and provide non-color status text in compact `SmartAttributeRow`. `AppDelegate.resizeDashboardHostingView(in:)` sizes the compact card between 160pt and 540pt while preserving advanced menu commands, shortcuts, and warm-menu caching. See `testMenuSummary` in DiagnosticsAndUI.
 
@@ -91,7 +95,7 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 ## 1. PROJECT IDENTITY & CORE CONSTRAINTS
 
 - **Name**: Universal Disk Health Monitor (`DiskHealthMonitor.app` / `./disk-health` CLI symlink)
-- **Version**: `v4.0.1` (Build `23`), Bundle ID: `io.github.disk-health-monitor`
+- **Version**: `v4.0.2` (Build `24`), Bundle ID: `io.github.disk-health-monitor`
 - **Platform**: macOS 13.0+ (Ventura through macOS 15+ Sequoia). Universal Mach-O Binary (`arm64` Apple Silicon + `x86_64` Intel).
 - **Zero External Dependencies**: Compiled directly via `build_and_install.sh` using `clang` (`-std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration -Wshadow -fstack-protector-strong`) and `swiftc` (`-O -whole-module-optimization -strict-concurrency=targeted -Xlinker -dead_strip`). Links only native Apple frameworks (`Cocoa`, `SwiftUI`, `IOKit`, `CoreFoundation`, `DiskArbitration`, `Network`, `UserNotifications`, `Security`, `LocalAuthentication`, `UniformTypeIdentifiers`) and Darwin/POSIX libc. No SwiftPM, no CocoaPods, no Swift 5.9+ macro plugins (`@Observable` and `@State` prohibited in standalone `swiftc` builds; use `ObservableObject` / `@Published`).
 - **Dual-Mode Single Binary**:
@@ -138,7 +142,7 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ### Layer 2: Domain Models, Config & Security (`src/models/`, `src/config/`, `src/security/`)
 - **`src/models/HealthModels.swift` & `src/models/AutomationModels.swift`**:
-  - Defines `kAppVersion = "4.0.1"`, `kAppBuildNumber = "23"`, `HealthSeverity` (`.healthy` rank 0, `.warning` rank 1, `.critical` rank 2), `HealthIssue` (`id` = `"\(code):\(detail)"`), `DriveBaselineState` (`firstSeenTimestamp`, `damagedExtents`, `activeIssueCodes`, `lastAlertedMediaErrors`, `baselineAtaReallocatedSectors`, `baselineBusErrors`, `baselineBusResets`), `KnownDriveRecord`, `TimeMachineStatus`, `CanaryStatus`, `DiskPersistentState` (schema v2 with `knownDrives`, `acknowledgedFaults`, `snoozedAlerts`), `DiskHealthSnapshot` (`hasTemperature`, `temperatureValid`, `isRotational`, `rotationRateRpm`, native ATA SMART fields), and `MultiDiskHealthSnapshot` (`fleetIssues`, `timeMachineStatus`).
+  - Defines `kAppVersion = "4.0.2"`, `kAppBuildNumber = "24"`, `HealthSeverity` (`.healthy` rank 0, `.warning` rank 1, `.critical` rank 2), `HealthIssue` (`id` = `"\(code):\(detail)"`), `DriveBaselineState` (`firstSeenTimestamp`, `damagedExtents`, `activeIssueCodes`, `lastAlertedMediaErrors`, `baselineAtaReallocatedSectors`, `baselineBusErrors`, `baselineBusResets`), `KnownDriveRecord`, `TimeMachineStatus`, `CanaryStatus`, `DiskPersistentState` (schema v2 with `knownDrives`, `acknowledgedFaults`, `snoozedAlerts`), `DiskHealthSnapshot` (`hasTemperature`, `temperatureValid`, `isRotational`, `rotationRateRpm`, native ATA SMART fields), and `MultiDiskHealthSnapshot` (`fleetIssues`, `timeMachineStatus`).
   - **SMART Source, Freshness, Signal & Bad Extent Models (`v3.0.0`, `v3.7`, `v3.8`)**: Tracks `smartSourceType` (0 = Unavailable/None, 1 = Native NVMe, 2 = SAT ATA, 3 = USB Vendor Pass-Through), `SmartFreshness` (`live`, `cached`, `unavailable`), optional `smartFreshness` and `smartAgeSeconds: Double?` (decoded via `decodeIfPresent` so legacy Build 19 snapshots keep `nil` without assuming freshness), optional advisory `trendAssessment: TrendAssessment? = nil` (`TrendState`, `TrendConfidence`, `TrendMetric`, `MetricTrendResult`, decoded via `decodeIfPresent` so legacy Build 19/20 snapshots keep `nil`), optional `wearForecast: WearForecast? = nil` (`WearForecastStatus`, `WearForecastConfidence`, finite JSON sanitization in `init`/`encode`/`decode`, `isWearForecastSupported`, `effectiveWearForecast`, whole-month/year `formattedEstimate`, `evidenceLabel`, `qualifiedDisplaySummary`, decoded via `decodeIfPresent`), optional `incidents: [DriveIncident]? = nil` (`IncidentCategory`, `IncidentContext`, `DriveIncident`, `IncidentTransitionKind`, `ActiveIncidentState`, privacy-safe metadata-only `IncidentEvent` with 90-day / 256-event-per-drive retention cap, plus `activeIncidentsByDrive` and `incidentEventsByDrive` on `DiskPersistentState` decoded via `decodeIfPresent`), optional `advice: [DriveAdvice]? = nil` (`AdvicePriority`, `AdviceAction`, `BackupCoverageStatus`, `HostBackupState`, `BackupEvidence`, `AdviceConfidence`, `DriveAdvice`, decoded via `decodeIfPresent`), `smartAvailabilityLabel` (strictly separates `"SMART unavailable"` / `"SMART live"` / `"SMART cached"` from `overallSeverity`), `busErrorCount`, `busResetCount`, `damagedExtents: [DamagedPhysicalExtent]`, and `apfsContainer: ApfsContainerFleetMetrics?`.
   - **Declarative Rule Engine Models (`AutomationModels.swift`)**: Defines `ActionTriggerMetric` (14 metrics including event-driven `.systemWillSleep` with `usesNumericThreshold == false`), `ActionConditionOperator` (`>=`, `<=`, `>`, `<`, `==`), `ActionDriveScope` (6 scopes), `ActionExecutionType` (14 actions including `.throttleTopIoProcess` and `.preSleepShield`), `ActionRule` (with resilient `decodeIfPresent` decoder and 5 starter presets `ActionRule.defaultStarterRules`), `ActionExecutionStatus`, and `ActionExecutionRecord`.
   - **Composite `driveKey` & Conservative Replug Identity (`STATE-03`, `RULE-05`, `v3.7`)**: `DiskHealthSnapshot.isPlaceholderSerial(_:)` rejects empty/dummy serials (`00000000`, `0123456789abcdef`, `none`, `n/a`, `unknown`, `generic`, `default`, repeating chars). `KnownDriveRecord` stores optional `mediaUUID` (`decodeIfPresent` for Build 19 compatibility). `DriveIdentity.resolve(serial:bsd:mediaUUID:known:serialCount:)` prefers an unambiguous `(serial, mediaUUID)` match reusing original `driveKey` across BSD renumbering, preserves unique valid serial keys when `mediaUUID == nil` and `serialCount == 1` (only when `existing.driveKey == cleanSerial`), and returns `nil` on ambiguous clones, legacy UUID-less composite keys (`existing.driveKey != cleanSerial`), placeholder serials without UUID, conflicting serial/UUID evidence, or multiple matches (never inferring continuity from path/product name). Unresolved devices carry `identityUnresolved = true`, session-only `session:` identifier, and `IDENTITY_UNRESOLVED` warning issue.

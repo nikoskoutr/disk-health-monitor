@@ -119,8 +119,8 @@ func runDiagnosticsAndUITests() {
         assertTrue(!kAppArchitecture.isEmpty, "kAppArchitecture must not be empty")
         assertTrue(!kAppArchShort.isEmpty, "kAppArchShort must not be empty")
         assertTrue(kAppArchShort == "arm64" || kAppArchShort == "x86_64", "kAppArchShort must be either arm64 or x86_64")
-        assertTrue(kAppVersion == "4.0.1", "kAppVersion must match 4.0.1")
-        assertTrue(kAppBuildNumber == "23", "kAppBuildNumber must match 23")
+        assertTrue(kAppVersion == "4.0.2", "kAppVersion must match 4.0.2")
+        assertTrue(kAppBuildNumber == "24", "kAppBuildNumber must match 24")
 
         let diag = DiagnosticExporter.shared.generateDiagnosticReport()
         guard let sys = diag["system"] as? [String: Any] else {
@@ -2842,6 +2842,10 @@ private func testMenuSummary() {
         ]
     )
 
+    for disk in [normal, validZero, criticalDisk] {
+        assertTrue(DashboardMenuView.monitoringBadge(for: disk) == "Monitored",
+                   "All connected drives must show Monitored regardless of dashboard focus or severity")
+    }
     let validSummary = DashboardMenuView.rowSummary(for: validZero)
     let missingSummary = DashboardMenuView.rowSummary(for: missingTemp)
     let cachedSummary = DashboardMenuView.rowSummary(for: cachedSmart)
