@@ -8,6 +8,10 @@ Definitive LLM/Agent reference for `disk-health-monitor`. Token-optimized. Zero 
 
 ---
 
+### Release CI
+
+- Branch pushes, pull requests and manual runs test and package on macOS. A version-tag push uses Ubuntu to select the successful main push run for the exact tagged commit, download its unexpired universal artifact and verify its complete checksum manifest before publishing. No duplicate macOS build or unverified release fallback. If matching CI did not succeed or the artifact expired, rerun the matching main CI and retry the tag workflow. Resolver regression: `bash tests/test_release_build.sh`.
+
 ### v4.1.2 (Build 27) patch release
 
 - Overview and the menu share `OverviewTab.monitoringBadge(for:)` and `MonitoringBadge`. Connected rows show Monitored equally. Keyboard focus and Health navigation leave monitoring targets unchanged. Offline rows keep reconnection guidance. See `testOverviewOrdering` and `testMenuSummary`.

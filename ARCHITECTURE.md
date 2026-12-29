@@ -437,6 +437,8 @@ When executed with the `--package` flag, `build_and_install.sh` produces verifie
 - `disk-health-universal`: Signed standalone universal Mach-O CLI binary.
 - `SHA256SUMS.txt`: Cryptographic SHA-256 checksums of all release packages.
 
+GitHub Actions (`.github/workflows/ci-release.yml`) tests and packages branch/PR/manual builds on macOS and uploads the distribution artifact. For a version-tag push, an Ubuntu job waits for a successful main push run for the exact tagged commit, downloads that run’s unexpired artifact, checks all distribution hashes, and publishes the existing binaries. A missing or unsuccessful main build blocks publishing; rerun that build before retrying the tag.
+
 ---
 
 ## 8. Cross-Cutting Concepts
